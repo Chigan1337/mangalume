@@ -1,0 +1,445 @@
+//! JSON API layer: one `Core` owns the global application state (SQLite
+//! connection). Every response is a JSON envelope:
+//!   `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`
+//! Panics are caught at this boundary and turned into error envelopes.
+
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use rusqlite::Connection;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::filter::{evaluate_item, resolve_filter};
+use crate::model::null_default;
+use crate::model::{ChapterDto, EvaluationDto, FilterDto, SavedSearchDto, TitleDto};
+use crate::store;
+use crate::tags;
+use crate::ApiResult;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NOT_INITIALIZED: &str = "Ядро не инициализировано. Сначала вызовите метод init.";
+
+// ---------------------------------------------------------------------------
+// Envelope helpers
+// ---------------------------------------------------------------------------
+
+/// Wrap already serialized data in the success envelope.
+pub fn ok_envelope(data_json: &str) -> String {
+    format!("{{\"ok\":true,\"data\":{data_json}}}")
+}
+
+/// Build the error envelope with a properly escaped message.
+pub fn error_envelope(message: &str) -> String {
+    let encoded = serde_json::to_string(message).unwrap_or_else(|_| "\"internal error\"".to_string());
+    format!("{{\"ok\":false,\"error\":{encoded}}}")
+}
+
+/// Extract a readable message from a panic payload.
+pub fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "неизвестная паника".to_string()
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> ApiResult<String> {
+    serde_json::to_string(value).map_err(|e| format!("Ошибка сериализации ответа: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+struct AppState {
+    db_path: String,
+    conn: Connection,
+}
+
+/// One independent core instance (its own state mutex). Production uses the
+/// process-wide `global_core()`; tests create fresh instances.
+pub struct Core {
+    state: Mutex<Option<AppState>>,
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Core {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, Option<AppState>> {
+        // A panic while holding the lock must not brick the core: recover the
+        // guard and keep serving; SQLite rolled back any open transaction.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Handle one `(method, paramsJson)` call and return a JSON envelope.
+    /// Never panics: panics become `{"ok":false,"error":...}`.
+    pub fn call(&self, method: &str, params_json: &str) -> String {
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.dispatch(method, params_json)));
+        match outcome {
+            Ok(Ok(data_json)) => ok_envelope(&data_json),
+            Ok(Err(message)) => error_envelope(&message),
+            Err(payload) => error_envelope(&format!(
+                "Внутренняя ошибка ядра: {}",
+                panic_text(payload.as_ref())
+            )),
+        }
+    }
+
+    fn dispatch(&self, method: &str, params_json: &str) -> ApiResult<String> {
+        match method {
+            "ping" => {
+                let _: EmptyParams = parse_params(params_json)?;
+                to_json(&PingData { version: VERSION })
+            }
+            "init" => self.init(params_json),
+            _ => {
+                let mut guard = self.lock_state();
+                let state = guard.as_mut().ok_or_else(|| NOT_INITIALIZED.to_string())?;
+                dispatch_with_conn(&mut state.conn, method, params_json)
+            }
+        }
+    }
+
+    fn init(&self, params_json: &str) -> ApiResult<String> {
+        let params: InitParams = parse_params(params_json)?;
+        let db_path = params.db_path.trim().to_string();
+        if db_path.is_empty() {
+            return Err("Не указан путь к базе данных (dbPath)".to_string());
+        }
+        let mut guard = self.lock_state();
+        if let Some(state) = guard.as_ref() {
+            if state.db_path == db_path {
+                // Idempotent: same database already open and migrated.
+                return to_json(&InitData {
+                    version: VERSION,
+                    db_path,
+                });
+            }
+        }
+        let conn = store::open_db(&db_path)?;
+        *guard = Some(AppState {
+            db_path: db_path.clone(),
+            conn,
+        });
+        to_json(&InitData {
+            version: VERSION,
+            db_path,
+        })
+    }
+}
+
+fn dispatch_with_conn(conn: &mut Connection, method: &str, params_json: &str) -> ApiResult<String> {
+    match method {
+        "tags.aliases" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            to_json(&TagsData {
+                tags: tags::alias_entries(),
+            })
+        }
+        "library.list" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let items = store::library_list(conn)?;
+            to_json(&ItemsData { items })
+        }
+        "library.add" => {
+            let p: TitleParams = parse_params(params_json)?;
+            require_non_empty(&p.title.key, "title.key")?;
+            store::library_add(conn, &p.title)?;
+            to_json(&AddedData { added: true })
+        }
+        "library.remove" => {
+            let p: KeyParams = parse_params(params_json)?;
+            require_non_empty(&p.key, "key")?;
+            store::library_remove(conn, &p.key)?;
+            to_json(&RemovedData { removed: true })
+        }
+        "library.contains" => {
+            let p: KeyParams = parse_params(params_json)?;
+            require_non_empty(&p.key, "key")?;
+            let contains = store::library_contains(conn, &p.key)?;
+            to_json(&ContainsData { contains })
+        }
+        "history.update" => {
+            let p: HistoryUpdateParams = parse_params(params_json)?;
+            require_non_empty(&p.title.key, "title.key")?;
+            store::history_update(
+                conn,
+                &p.title,
+                &p.chapter,
+                p.page,
+                p.total_pages,
+                p.finished,
+                p.read_at,
+            )?;
+            to_json(&AckData { ok: true })
+        }
+        "history.list" => {
+            let p: HistoryListParams = parse_params(params_json)?;
+            let items = store::history_list(conn, p.limit.unwrap_or(50))?;
+            to_json(&ItemsData { items })
+        }
+        "history.remove" => {
+            let p: KeyParams = parse_params(params_json)?;
+            require_non_empty(&p.key, "key")?;
+            store::history_remove(conn, &p.key)?;
+            to_json(&AckData { ok: true })
+        }
+        "history.clear" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            store::history_clear(conn)?;
+            to_json(&AckData { ok: true })
+        }
+        "catalog.index" => {
+            let p: CatalogIndexParams = parse_params(params_json)?;
+            let indexed = store::index_titles(conn, &p.titles)?;
+            to_json(&IndexedData { indexed })
+        }
+        "catalog.search" => {
+            let p: CatalogSearchParams = parse_params(params_json)?;
+            let limit = p.limit.unwrap_or(100);
+            let outcome = store::search_catalog(conn, &p.query, &p.filter, limit)?;
+            to_json(&SearchData {
+                items: outcome.items,
+                total: outcome.total,
+                index_size: outcome.index_size,
+            })
+        }
+        "filter.evaluate" => {
+            let p: FilterEvaluateParams = parse_params(params_json)?;
+            let resolved = resolve_filter(&p.filter);
+            let items: Vec<EvaluationDto> =
+                p.items.iter().map(|title| evaluate_item(title, &resolved)).collect();
+            to_json(&ItemsData { items })
+        }
+        "saved.list" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let items = store::saved_list(conn)?;
+            to_json(&ItemsData { items })
+        }
+        "saved.save" => {
+            let p: SavedSaveParams = parse_params(params_json)?;
+            let item = store::saved_save(conn, p.id.as_deref(), &p.name, &p.query, &p.filter)?;
+            to_json(&SavedItemData { item })
+        }
+        "saved.delete" => {
+            let p: IdParams = parse_params(params_json)?;
+            require_non_empty(&p.id, "id")?;
+            store::saved_delete(conn, &p.id)?;
+            to_json(&AckData { ok: true })
+        }
+        _ => Err(format!("Неизвестный метод: {method}")),
+    }
+}
+
+/// The process-wide core used by the JNI entry point.
+pub fn global_core() -> &'static Core {
+    static GLOBAL: OnceLock<Core> = OnceLock::new();
+    GLOBAL.get_or_init(Core::new)
+}
+
+/// Entry point shared by JNI and tests: calls the global core.
+pub fn handle_call(method: &str, params_json: &str) -> String {
+    global_core().call(method, params_json)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter parsing
+// ---------------------------------------------------------------------------
+
+fn parse_params<T: DeserializeOwned + Default>(params_json: &str) -> ApiResult<T> {
+    let trimmed = params_json.trim();
+    if trimmed.is_empty() {
+        return Ok(T::default());
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Некорректный JSON параметров: {e}"))?;
+    match value {
+        Value::Null => Ok(T::default()),
+        Value::Object(_) => serde_json::from_value(value)
+            .map_err(|e| format!("Некорректные параметры запроса: {e}")),
+        _ => Err("Параметры запроса должны быть JSON-объектом".to_string()),
+    }
+}
+
+fn require_non_empty(value: &str, field: &str) -> ApiResult<()> {
+    if value.trim().is_empty() {
+        Err(format!("Не указано обязательное поле {field}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct EmptyParams {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct InitParams {
+    #[serde(default, deserialize_with = "null_default")]
+    db_path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TitleParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title: TitleDto,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct KeyParams {
+    #[serde(default, deserialize_with = "null_default")]
+    key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct IdParams {
+    #[serde(default, deserialize_with = "null_default")]
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HistoryUpdateParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title: TitleDto,
+    #[serde(default, deserialize_with = "null_default")]
+    chapter: ChapterDto,
+    #[serde(default, deserialize_with = "null_default")]
+    page: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    total_pages: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    finished: bool,
+    #[serde(default)]
+    read_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HistoryListParams {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CatalogIndexParams {
+    #[serde(default, deserialize_with = "null_default")]
+    titles: Vec<TitleDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CatalogSearchParams {
+    #[serde(default, deserialize_with = "null_default")]
+    query: String,
+    #[serde(default, deserialize_with = "null_default")]
+    filter: FilterDto,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FilterEvaluateParams {
+    #[serde(default, deserialize_with = "null_default")]
+    items: Vec<TitleDto>,
+    #[serde(default, deserialize_with = "null_default")]
+    filter: FilterDto,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedSaveParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    query: String,
+    #[serde(default, deserialize_with = "null_default")]
+    filter: FilterDto,
+}
+
+// ---------------------------------------------------------------------------
+// Response payloads (field order matches docs/CONTRACTS.md)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct PingData {
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitData {
+    version: &'static str,
+    db_path: String,
+}
+
+#[derive(Serialize)]
+struct TagsData {
+    tags: Vec<tags::TagAliasDto>,
+}
+
+#[derive(Serialize)]
+struct ItemsData<T> {
+    items: Vec<T>,
+}
+
+#[derive(Serialize)]
+struct AddedData {
+    added: bool,
+}
+
+#[derive(Serialize)]
+struct RemovedData {
+    removed: bool,
+}
+
+#[derive(Serialize)]
+struct ContainsData {
+    contains: bool,
+}
+
+#[derive(Serialize)]
+struct AckData {
+    ok: bool,
+}
+
+#[derive(Serialize)]
+struct IndexedData {
+    indexed: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchData {
+    items: Vec<TitleDto>,
+    total: i64,
+    index_size: i64,
+}
+
+#[derive(Serialize)]
+struct SavedItemData {
+    item: SavedSearchDto,
+}

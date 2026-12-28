@@ -1,0 +1,511 @@
+package com.mangalume.reader.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mangalume.reader.data.ADULT_FILTER_TAG_IDS
+import com.mangalume.reader.data.ADULT_TYPE_VALUES
+import com.mangalume.reader.data.FilterDto
+import com.mangalume.reader.data.RATING_OPTIONS
+import com.mangalume.reader.data.SORT_OPTIONS
+import com.mangalume.reader.data.STATUS_OPTIONS
+import com.mangalume.reader.data.TagInfo
+import com.mangalume.reader.data.TYPE_OPTIONS
+import com.mangalume.reader.data.buildTagLabelMap
+import com.mangalume.reader.data.expression
+import com.mangalume.reader.data.normalizeTag
+import com.mangalume.reader.data.pluralTitles
+import com.mangalume.reader.data.sanitized
+import com.mangalume.reader.ui.components.ChipFlow
+import com.mangalume.reader.ui.components.ErrorCard
+import com.mangalume.reader.ui.components.LoadingShimmer
+import com.mangalume.reader.ui.components.MlSegmented
+import com.mangalume.reader.ui.components.Pill
+import java.util.Locale
+import kotlinx.coroutines.delay
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilterSheet(
+    current: FilterDto,
+    tags: List<TagInfo>,
+    tagsError: String?,
+    adultEnabled: Boolean,
+    query: String,
+    scopeLabel: String,
+    previewCount: suspend (String, FilterDto) -> Int?,
+    onDismiss: () -> Unit,
+    onApply: (FilterDto) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var draft by remember { mutableStateOf(current.sanitized(adultEnabled)) }
+    var tagSearch by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<Int?>(null) }
+    var previewLoading by remember { mutableStateOf(true) }
+    val tagLabels = remember(tags) { buildTagLabelMap(tags) }
+
+    LaunchedEffect(draft, query) {
+        previewLoading = true
+        delay(200)
+        preview = previewCount(query, draft)
+        previewLoading = false
+    }
+
+    val visibleTypes = remember(adultEnabled) { TYPE_OPTIONS.filter { adultEnabled || it.value !in ADULT_TYPE_VALUES } }
+    val visibleRatings = remember(adultEnabled) { RATING_OPTIONS.filter { adultEnabled || it.value != "ADULT" } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        dragHandle = {
+            Box(Modifier.padding(top = 10.dp, bottom = 2.dp)) {
+                Box(
+                    Modifier
+                        .width(42.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                )
+            }
+        },
+    ) {
+        // ModalBottomSheet already consumes safeDrawing (system bars + IME) via its default window insets.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.93f)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Фильтры", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        "Проверяются ядром по каждому источнику",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = { draft = FilterDto(); tagSearch = "" }) { Text("Сбросить") }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
+            ) {
+                // ---------------------------------------------------- Genres
+                FilterSection(
+                    title = "Жанры и темы",
+                    subtitle = "Нажмите на жанр: включить ✓ → исключить ⊖ → снять",
+                ) {
+                    SheetTextField(
+                        value = tagSearch,
+                        onValueChange = { tagSearch = it.take(40) },
+                        placeholder = "Найти жанр…",
+                        leadingIcon = Icons.Rounded.Search,
+                        trailing = if (tagSearch.isNotEmpty()) {
+                            {
+                                Box(
+                                    Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .clickable { tagSearch = "" },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Очистить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    when {
+                        tagsError != null && tags.isEmpty() -> {
+                            ErrorCard(
+                                message = tagsError,
+                                title = "Список жанров недоступен",
+                            )
+                        }
+                        tags.isEmpty() -> {
+                            LoadingShimmer(Modifier.fillMaxWidth().height(72.dp), RoundedCornerShape(16.dp))
+                        }
+                        else -> {
+                            val allowedTags = if (adultEnabled) tags else tags.filter { it.id !in ADULT_FILTER_TAG_IDS }
+                            val selectedInclude = draft.includeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                            val selectedExclude = draft.excludeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                            val rest = allowedTags
+                                .filter { it.id !in draft.includeTags && it.id !in draft.excludeTags }
+                                .filter { matchesTag(it, tagSearch) }
+                                .sortedBy { it.label.lowercase(Locale.ROOT) }
+                            val ordered = selectedInclude + selectedExclude + rest
+                            if (ordered.isEmpty()) {
+                                Text(
+                                    text = "Жанр не найден. Проверьте написание или очистите поиск.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                ChipFlow {
+                                    ordered.forEach { tag ->
+                                        val included = tag.id in draft.includeTags
+                                        val excluded = tag.id in draft.excludeTags
+                                        TagTriChip(
+                                            tag = tag,
+                                            included = included,
+                                            excluded = excluded,
+                                            onClick = {
+                                                draft = when {
+                                                    included -> draft.copy(
+                                                        includeTags = draft.includeTags - tag.id,
+                                                        excludeTags = draft.excludeTags + tag.id,
+                                                    )
+                                                    excluded -> draft.copy(excludeTags = draft.excludeTags - tag.id)
+                                                    else -> draft.copy(
+                                                        includeTags = draft.includeTags + tag.id,
+                                                        excludeTags = draft.excludeTags - tag.id,
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Если выбрано несколько жанров",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            MlSegmented(
+                                options = listOf("Все выбранные (И)", "Любой из (ИЛИ)"),
+                                selectedIndex = if (draft.tagMode == "any") 1 else 0,
+                                onSelect = { draft = draft.copy(tagMode = if (it == 1) "any" else "all") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                // ---------------------------------------------------- Status
+                FilterSection(title = "Статус", subtitle = "Несколько значений объединяются по «ИЛИ»") {
+                    ChipFlow {
+                        STATUS_OPTIONS.forEach { opt ->
+                            ToggleChip(
+                                label = opt.label,
+                                selected = opt.value in draft.states,
+                                onClick = { draft = draft.copy(states = toggleValue(draft.states, opt.value)) },
+                            )
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------ Type
+                FilterSection(title = "Тип") {
+                    ChipFlow {
+                        visibleTypes.forEach { opt ->
+                            ToggleChip(
+                                label = opt.label,
+                                selected = opt.value in draft.types,
+                                onClick = { draft = draft.copy(types = toggleValue(draft.types, opt.value)) },
+                            )
+                        }
+                    }
+                }
+
+                // --------------------------------------------------- Content
+                FilterSection(title = "Контент") {
+                    ChipFlow {
+                        visibleRatings.forEach { opt ->
+                            ToggleChip(
+                                label = opt.label,
+                                selected = opt.value in draft.contentRatings,
+                                onClick = { draft = draft.copy(contentRatings = toggleValue(draft.contentRatings, opt.value)) },
+                            )
+                        }
+                    }
+                    if (!adultEnabled) {
+                        Text(
+                            text = "Рейтинг 18+ и взрослые типы скрыты — включите их в настройках.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                // Year filter is intentionally hidden for now: parsers do not expose a reliable
+                // release year, and an unverifiable filter would silently reject every title.
+
+                // ------------------------------------------------------ Sort
+                FilterSection(title = "Сортировка") {
+                    ChipFlow {
+                        SORT_OPTIONS.forEach { opt ->
+                            ToggleChip(
+                                label = opt.label,
+                                selected = draft.sort == opt.value,
+                                onClick = { draft = draft.copy(sort = opt.value) },
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
+                Text(
+                    text = "УСЛОВИЕ ПОИСКА",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    letterSpacing = 0.7.sp,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = draft.expression(tagLabels, query),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = when {
+                        previewLoading -> "Считаю совпадения в локальном кэше…"
+                        preview == null -> "Локальный кэш недоступен — поиск пойдёт по источникам · $scopeLabel"
+                        else -> "В локальном кэше: $preview ${pluralTitles(preview ?: 0)} · $scopeLabel"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            draft = FilterDto()
+                            tagSearch = ""
+                        },
+                        modifier = Modifier.weight(1f).height(52.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                    ) {
+                        Text("Сбросить", maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            var f = draft
+                            val from = f.yearFrom
+                            val to = f.yearTo
+                            if (from != null && to != null && from > to) f = f.copy(yearFrom = to, yearTo = from)
+                            onApply(f)
+                        },
+                        modifier = Modifier.weight(1.6f).height(52.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                    ) {
+                        Text("Применить", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterSection(
+    title: String,
+    subtitle: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+        if (subtitle != null) {
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun TagTriChip(
+    tag: TagInfo,
+    included: Boolean,
+    excluded: Boolean,
+    onClick: () -> Unit,
+) {
+    val container = when {
+        included -> MaterialTheme.colorScheme.primaryContainer
+        excluded -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val content = when {
+        included -> MaterialTheme.colorScheme.onPrimaryContainer
+        excluded -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Pill(
+        text = tag.label,
+        containerColor = container,
+        contentColor = content,
+        leadingIcon = when {
+            included -> Icons.Rounded.Check
+            excluded -> Icons.Rounded.RemoveCircleOutline
+            else -> null
+        },
+        onClick = onClick,
+        textStyle = MaterialTheme.typography.labelMedium,
+    )
+}
+
+@Composable
+private fun ToggleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Pill(
+        text = label,
+        containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        leadingIcon = if (selected) Icons.Rounded.Check else null,
+        onClick = onClick,
+        textStyle = MaterialTheme.typography.labelMedium,
+    )
+}
+
+@Composable
+private fun SheetTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    leadingIcon: ImageVector? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    val focusManager = LocalFocusManager.current
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+        decorationBox = { innerTextField ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (leadingIcon != null) {
+                    Icon(
+                        imageVector = leadingIcon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+                if (trailing != null) trailing()
+            }
+        },
+    )
+}
+
+private fun toggleValue(list: List<String>, value: String): List<String> =
+    if (value in list) list - value else list + value
+
+private fun matchesTag(tag: TagInfo, rawQuery: String): Boolean {
+    val q = rawQuery.trim().lowercase(Locale.ROOT)
+    if (q.isEmpty()) return true
+    if (tag.label.lowercase(Locale.ROOT).contains(q) || tag.id.contains(q)) return true
+    val nq = normalizeTag(rawQuery)
+    if (nq.isNotEmpty() && normalizeTag(tag.label).contains(nq)) return true
+    return tag.aliases.any { alias ->
+        alias.lowercase(Locale.ROOT).contains(q) || (nq.isNotEmpty() && normalizeTag(alias).contains(nq))
+    }
+}

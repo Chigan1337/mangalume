@@ -1,0 +1,224 @@
+package com.mangalume.reader.core
+
+import com.mangalume.reader.data.AddedResponse
+import com.mangalume.reader.data.CatalogSearchParams
+import com.mangalume.reader.data.CatalogSearchResponse
+import com.mangalume.reader.data.ContainsResponse
+import com.mangalume.reader.data.EvaluatedItem
+import com.mangalume.reader.data.FilterDto
+import com.mangalume.reader.data.FilterEvaluateParams
+import com.mangalume.reader.data.FilterEvaluateResponse
+import com.mangalume.reader.data.FilterRelaxation
+import com.mangalume.reader.data.HistoryEntryDto
+import com.mangalume.reader.data.HistoryListResponse
+import com.mangalume.reader.data.HistoryUpdateParams
+import com.mangalume.reader.data.IdParams
+import com.mangalume.reader.data.IndexResponse
+import com.mangalume.reader.data.InitParams
+import com.mangalume.reader.data.InitResponse
+import com.mangalume.reader.data.KeyParams
+import com.mangalume.reader.data.LibraryListResponse
+import com.mangalume.reader.data.LimitParams
+import com.mangalume.reader.data.OkResponse
+import com.mangalume.reader.data.RemovedResponse
+import com.mangalume.reader.data.SavedItemResponse
+import com.mangalume.reader.data.SavedListResponse
+import com.mangalume.reader.data.SavedSaveParams
+import com.mangalume.reader.data.SavedSearchDto
+import com.mangalume.reader.data.TagInfo
+import com.mangalume.reader.data.TagsResponse
+import com.mangalume.reader.data.TitleParams
+import com.mangalume.reader.data.TitlesParams
+import com.mangalume.reader.data.friendlyMessage
+import com.mangalume.reader.sources.ChapterDto
+import com.mangalume.reader.sources.TitleDto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+
+class CoreException(message: String) : Exception(message)
+
+/**
+ * Typed wrapper around the Rust core JNI facade.
+ * Every call runs on Dispatchers.IO, parses the JSON envelope and turns `ok=false` into [CoreException].
+ */
+class CoreRepository(
+    private val json: Json,
+    private val dbPath: String,
+) {
+    private val initLock = Any()
+
+    @Volatile
+    private var initialized = false
+
+    @Volatile
+    var initError: String? = null
+        private set
+
+    @Volatile
+    var coreVersion: String? = null
+        private set
+
+    /** Synchronous, idempotent init. Called from Application.onCreate and lazily before any call. */
+    fun initSync(): String? = try {
+        ensureInit()
+        null
+    } catch (t: Throwable) {
+        t.friendlyMessage()
+    }
+
+    private fun ensureInit() {
+        if (initialized) return
+        synchronized(initLock) {
+            if (initialized) return
+            val params = json.encodeToString(InitParams.serializer(), InitParams(dbPath))
+            val data = try {
+                val raw = NativeCore.call("init", params)
+                decode("init", parseEnvelope("init", raw), InitResponse.serializer())
+            } catch (t: Throwable) {
+                initError = t.friendlyMessage()
+                throw CoreException("Ядро недоступно: ${t.friendlyMessage()}")
+            }
+            coreVersion = data.version
+            initialized = true
+            initError = null
+        }
+    }
+
+    private fun parseEnvelope(method: String, raw: String): JsonElement {
+        val root = try {
+            json.parseToJsonElement(raw)
+        } catch (t: Throwable) {
+            throw CoreException("Некорректный ответ ядра ($method)")
+        }
+        val obj = root as? JsonObject ?: throw CoreException("Некорректный ответ ядра ($method)")
+        val ok = (obj["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
+        if (!ok) {
+            val error = (obj["error"] as? JsonPrimitive)?.contentOrNull
+            throw CoreException(error?.takeIf { it.isNotBlank() } ?: "Ядро вернуло ошибку ($method)")
+        }
+        return obj["data"] ?: throw CoreException("Пустой ответ ядра ($method)")
+    }
+
+    private fun <T> decode(method: String, element: JsonElement, serializer: KSerializer<T>): T = try {
+        json.decodeFromJsonElement(serializer, element)
+    } catch (t: Throwable) {
+        throw CoreException("Не удалось разобрать ответ ядра ($method): ${t.friendlyMessage()}")
+    }
+
+    private suspend fun <T> call(method: String, paramsJson: String, serializer: KSerializer<T>): T =
+        withContext(Dispatchers.IO) {
+            ensureInit()
+            val raw = try {
+                NativeCore.call(method, paramsJson)
+            } catch (t: Throwable) {
+                throw CoreException("Ошибка ядра: ${t.friendlyMessage()}")
+            }
+            decode(method, parseEnvelope(method, raw), serializer)
+        }
+
+    // ------------------------------------------------------------------ tags
+
+    suspend fun tagsAliases(): List<TagInfo> =
+        call("tags.aliases", "{}", TagsResponse.serializer()).tags
+
+    // --------------------------------------------------------------- library
+
+    suspend fun libraryList(): List<TitleDto> =
+        call("library.list", "{}", LibraryListResponse.serializer()).items
+
+    suspend fun libraryAdd(title: TitleDto): Boolean {
+        val params = json.encodeToString(TitleParams.serializer(), TitleParams(title))
+        return call("library.add", params, AddedResponse.serializer()).added
+    }
+
+    suspend fun libraryRemove(key: String): Boolean {
+        val params = json.encodeToString(KeyParams.serializer(), KeyParams(key))
+        return call("library.remove", params, RemovedResponse.serializer()).removed
+    }
+
+    suspend fun libraryContains(key: String): Boolean {
+        val params = json.encodeToString(KeyParams.serializer(), KeyParams(key))
+        return call("library.contains", params, ContainsResponse.serializer()).contains
+    }
+
+    // --------------------------------------------------------------- history
+
+    suspend fun historyUpdate(
+        title: TitleDto,
+        chapter: ChapterDto,
+        page: Int,
+        totalPages: Int,
+        finished: Boolean,
+        readAt: Long,
+    ) {
+        val params = json.encodeToString(
+            HistoryUpdateParams.serializer(),
+            HistoryUpdateParams(title, chapter, page, totalPages, finished, readAt),
+        )
+        call("history.update", params, OkResponse.serializer())
+    }
+
+    suspend fun historyList(limit: Int = 50): List<HistoryEntryDto> {
+        val params = json.encodeToString(LimitParams.serializer(), LimitParams(limit))
+        return call("history.list", params, HistoryListResponse.serializer()).items
+    }
+
+    suspend fun historyRemove(key: String) {
+        val params = json.encodeToString(KeyParams.serializer(), KeyParams(key))
+        call("history.remove", params, OkResponse.serializer())
+    }
+
+    suspend fun historyClear() {
+        call("history.clear", "{}", OkResponse.serializer())
+    }
+
+    // --------------------------------------------------------------- catalog
+
+    suspend fun catalogIndex(titles: List<TitleDto>): Int {
+        if (titles.isEmpty()) return 0
+        val params = json.encodeToString(TitlesParams.serializer(), TitlesParams(titles))
+        return call("catalog.index", params, IndexResponse.serializer()).indexed
+    }
+
+    suspend fun catalogSearch(query: String, filter: FilterDto, limit: Int = 100): CatalogSearchResponse {
+        val params = json.encodeToString(
+            CatalogSearchParams.serializer(),
+            CatalogSearchParams(query, filter, limit),
+        )
+        return call("catalog.search", params, CatalogSearchResponse.serializer())
+    }
+
+    suspend fun filterEvaluate(items: List<TitleDto>, filter: FilterDto): List<EvaluatedItem> {
+        if (items.isEmpty()) return emptyList()
+        val params = json.encodeToString(
+            FilterEvaluateParams.serializer(),
+            FilterEvaluateParams(items, filter),
+        )
+        return call("filter.evaluate", params, FilterEvaluateResponse.serializer()).items
+    }
+
+    // ---------------------------------------------------------------- saved
+
+    suspend fun savedList(): List<SavedSearchDto> =
+        call("saved.list", "{}", SavedListResponse.serializer()).items
+
+    suspend fun savedSave(id: String?, name: String, query: String, filter: FilterDto): SavedSearchDto {
+        val params = json.encodeToString(
+            SavedSaveParams.serializer(),
+            SavedSaveParams(id, name, query, filter),
+        )
+        return call("saved.save", params, SavedItemResponse.serializer()).item
+    }
+
+    suspend fun savedDelete(id: String) {
+        val params = json.encodeToString(IdParams.serializer(), IdParams(id))
+        call("saved.delete", params, OkResponse.serializer())
+    }
+}

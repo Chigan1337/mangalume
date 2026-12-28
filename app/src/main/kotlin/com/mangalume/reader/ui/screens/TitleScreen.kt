@@ -1,0 +1,584 @@
+package com.mangalume.reader.ui.screens
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mangalume.reader.AppViewModel
+import com.mangalume.reader.DownloadStatus
+import com.mangalume.reader.DownloadTask
+import com.mangalume.reader.MainTab
+import com.mangalume.reader.TitleUiState
+import com.mangalume.reader.data.bestCoverUrl
+import com.mangalume.reader.data.buildTagLabelMap
+import com.mangalume.reader.data.buildAliasIndex
+import com.mangalume.reader.data.chapterDisplayTitle
+import com.mangalume.reader.data.contentRatingLabel
+import com.mangalume.reader.data.contentTypeLabel
+import com.mangalume.reader.data.formatChapterNumber
+import com.mangalume.reader.data.formatDate
+import com.mangalume.reader.data.pluralChapters
+import com.mangalume.reader.data.resolvedTagLabels
+import com.mangalume.reader.data.sourceLabel
+import com.mangalume.reader.data.stateLabel
+import com.mangalume.reader.sources.ChapterDto
+import com.mangalume.reader.sources.TitleDto
+import com.mangalume.reader.ui.components.ChipFlow
+import com.mangalume.reader.ui.components.CircleIconButton
+import com.mangalume.reader.ui.components.CoverImage
+import com.mangalume.reader.ui.components.ErrorCard
+import com.mangalume.reader.ui.components.LoadingShimmer
+import com.mangalume.reader.ui.components.Pill
+import com.mangalume.reader.ui.components.RatingBadge
+import com.mangalume.reader.ui.theme.Ml
+
+@Composable
+fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
+    val state by vm.titleState.collectAsStateWithLifecycle()
+    val library by vm.library.collectAsStateWithLifecycle()
+    val history by vm.history.collectAsStateWithLifecycle()
+    val tags by vm.tags.collectAsStateWithLifecycle()
+    val downloads by vm.downloadsState.collectAsStateWithLifecycle()
+
+    val ui: TitleUiState = if (state.key == title.key) state else TitleUiState(key = title.key, title = title)
+    val current = ui.title ?: title
+    val chapters = ui.chapters
+    val inLibrary = library.any { it.key == title.key }
+    val historyEntry = history.firstOrNull { it.title.key == title.key }
+    val aliasIndex = remember(tags) { buildAliasIndex(tags) }
+    val resolvedTags = remember(current.key, current.tags, aliasIndex) { current.resolvedTagLabels(aliasIndex) }
+    var descExpanded by rememberSaveable(title.key) { mutableStateOf(false) }
+    var newestFirst by rememberSaveable(title.key) { mutableStateOf(true) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(title.key) {
+        if (vm.titleState.value.key != title.key) vm.loadTitle(title)
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 32.dp),
+    ) {
+        // ----------------------------------------------------------- Header
+        item(key = "title_header") {
+            Box(Modifier.fillMaxWidth().heightIn(min = 400.dp)) {
+                Box(Modifier.matchParentSize()) {
+                    CoverImage(
+                        url = current.bestCoverUrl(),
+                        title = current.title,
+                        modifier = Modifier.matchParentSize(),
+                        shape = RectangleShape,
+                        contentScale = ContentScale.Crop,
+                    )
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to Color(0x77000000),
+                                        0.30f to Color(0x22000000),
+                                        0.58f to MaterialTheme.colorScheme.background.copy(alpha = 0.74f),
+                                        0.86f to MaterialTheme.colorScheme.background,
+                                        1.0f to MaterialTheme.colorScheme.background,
+                                    )
+                                )
+                            )
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 20.dp, top = 120.dp)
+                ) {
+                    ChipFlow {
+                        stateLabel(current.state)?.let { label ->
+                            Pill(
+                                text = label,
+                                containerColor = Color(0xCC15131E),
+                                contentColor = Color.White,
+                                leadingIcon = null,
+                                textStyle = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        contentTypeLabel(current.contentType)?.let { label ->
+                            Pill(
+                                text = label,
+                                containerColor = Color(0xCC15131E),
+                                contentColor = Color.White.copy(alpha = 0.9f),
+                                textStyle = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        contentRatingLabel(current.contentRating)?.takeIf { current.contentRating.equals("ADULT", true) }?.let { label ->
+                            Pill(
+                                text = label,
+                                containerColor = Ml.Rose.copy(alpha = 0.92f),
+                                contentColor = Color.White,
+                                textStyle = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Pill(
+                            text = current.sourceLabel(),
+                            containerColor = Color(0xCC15131E),
+                            contentColor = Ml.LavenderSoft,
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = current.title,
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    val alt = current.altTitles
+                        .filter { it.isNotBlank() && !it.equals(current.title, ignoreCase = true) }
+                        .take(2)
+                    alt.forEach { altTitle ->
+                        Text(
+                            text = altTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 3.dp),
+                        )
+                    }
+                    val authors = current.authors.filter { it.isNotBlank() }
+                    if (authors.isNotEmpty()) {
+                        Text(
+                            text = "Автор: ${authors.take(3).joinToString(", ")}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RatingBadge(rating = current.rating, large = true)
+                    }
+                }
+                CircleIconButton(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Назад",
+                    onClick = vm::back,
+                    containerColor = Color(0xB30B0A12),
+                    tint = Color.White,
+                    modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 14.dp, top = 10.dp),
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- Actions
+        item(key = "title_actions") {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val primaryLabel = when {
+                        chapters.isEmpty() && ui.chaptersLoading -> "Загрузка…"
+                        historyEntry != null -> "Продолжить"
+                        else -> "Читать"
+                    }
+                    Button(
+                        onClick = { vm.openTitleReader(current, chapters, historyEntry) },
+                        enabled = chapters.isNotEmpty() && !ui.chaptersLoading,
+                        modifier = Modifier.weight(1.25f).height(54.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                    ) {
+                        if (ui.chaptersLoading && chapters.isEmpty()) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (historyEntry != null) Icons.Rounded.PlayArrow else Icons.Rounded.MenuBook,
+                                contentDescription = null,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = primaryLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { vm.toggleLibrary(current) },
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (inLibrary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = if (inLibrary) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = if (inLibrary) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (inLibrary) "В библиотеке" else "В библиотеку",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = { vm.searchOnOtherSources(current) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                ) {
+                    Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Найти на других источниках", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // -------------------------------------------------- Details error
+        if (ui.detailsError != null) {
+            item(key = "title_details_error") {
+                ErrorCard(
+                    message = ui.detailsError ?: "",
+                    title = "Не удалось обновить данные тайтла",
+                    onRetry = vm::retryTitle,
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(top = 12.dp),
+                )
+            }
+        }
+
+        // -------------------------------------------------------- Description
+        val description = current.description?.trim().orEmpty()
+        if (description.isNotEmpty()) {
+            item(key = "title_description") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 16.dp)) {
+                    Text("Описание", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = if (descExpanded) Int.MAX_VALUE else 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
+                    )
+                    if (description.length > 160) {
+                        TextButton(
+                            onClick = { descExpanded = !descExpanded },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                        ) {
+                            Text(if (descExpanded) "Свернуть" else "Читать далее")
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------- Tags
+        if (resolvedTags.isNotEmpty()) {
+            item(key = "title_tags") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 12.dp)) {
+                    Text("Жанры и темы", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
+                    Spacer(Modifier.height(8.dp))
+                    ChipFlow {
+                        resolvedTags.forEach { label ->
+                            Pill(
+                                text = label,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                textStyle = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------- Chapters header
+        item(key = "chapters_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 20.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Главы", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onBackground)
+                    Text(
+                        text = when {
+                            ui.chaptersLoading && chapters.isEmpty() -> "Загружаю список глав…"
+                            chapters.isEmpty() -> "Глав пока нет"
+                            else -> "${chapters.size} ${pluralChapters(chapters.size)} · ${if (newestFirst) "сначала новые" else "сначала старые"}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (chapters.size > 1) {
+                    TextButton(
+                        onClick = { newestFirst = !newestFirst },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.SwapVert, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (newestFirst) "Сначала старые" else "Сначала новые", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+
+        if (ui.chaptersError != null && chapters.isEmpty()) {
+            item(key = "chapters_error") {
+                ErrorCard(
+                    message = ui.chaptersError ?: "",
+                    title = "Не удалось загрузить главы",
+                    onRetry = vm::retryTitle,
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(top = 8.dp),
+                )
+            }
+        } else if (ui.chaptersLoading && chapters.isEmpty()) {
+            item(key = "chapters_shimmer") {
+                Column(
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    repeat(5) {
+                        LoadingShimmer(Modifier.fillMaxWidth().height(58.dp), RoundedCornerShape(18.dp))
+                    }
+                }
+            }
+        } else if (chapters.isEmpty() && ui.loadedOnce) {
+            item(key = "chapters_empty") {
+                Text(
+                    text = "В этом тайтле пока нет глав.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                )
+            }
+        }
+
+        val displayed: List<ChapterDto> = if (newestFirst) chapters.reversed() else chapters
+        items(
+            count = displayed.size,
+            key = { idx -> "chapter_${displayed[idx].key}" },
+            contentType = { "chapter" },
+        ) { idx ->
+            val chapter = displayed[idx]
+            val readingIndex = chapters.indexOfFirst { it.key == chapter.key }.coerceAtLeast(0)
+            ChapterRow(
+                chapter = chapter,
+                position = readingIndex + 1,
+                isCurrent = historyEntry?.chapter?.key == chapter.key,
+                isRead = historyEntry?.chapter?.key == chapter.key && historyEntry.finished,
+                task = downloads.firstOrNull { it.titleKey == title.key && it.chapterKey == chapter.key },
+                onClick = { vm.openTitleReader(current, chapters, historyEntry, chapter.key) },
+                onDownload = { vm.enqueueDownload(current, chapter, readingIndex) },
+                onCancelDownload = { vm.cancelDownload(it) },
+                onRetryDownload = { vm.retryDownload(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChapterRow(
+    chapter: ChapterDto,
+    position: Int,
+    isCurrent: Boolean,
+    isRead: Boolean,
+    task: DownloadTask?,
+    onClick: () -> Unit,
+    onDownload: () -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onRetryDownload: (String) -> Unit,
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 3.dp)
+            .clip(shape)
+            .background(if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 9.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isRead) {
+                    Icon(Icons.Rounded.Check, contentDescription = null, tint = Ml.Mint, modifier = Modifier.size(18.dp))
+                } else {
+                    Text(
+                        text = formatChapterNumber(chapter.number).ifBlank { position.toString() },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(
+                    text = chapterDisplayTitle(chapter),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = ArrayList<String>(3)
+                if (!chapter.scanlator.isNullOrBlank()) meta.add(chapter.scanlator ?: "")
+                if (chapter.volume > 0) meta.add("Том ${chapter.volume}")
+                if (chapter.uploadDate > 0L) meta.add(formatDate(chapter.uploadDate))
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (isCurrent) {
+                    Text(
+                        text = if (isRead) "Последняя прочитанная · дочитана" else "Последняя прочитанная",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            when {
+                task != null && task.status == DownloadStatus.DONE -> {
+                    Icon(
+                        imageVector = Icons.Rounded.DownloadDone,
+                        contentDescription = "Глава скачана",
+                        tint = Ml.Mint,
+                        modifier = Modifier.padding(11.dp).size(22.dp),
+                    )
+                }
+                task != null && task.status.isActive -> {
+                    Box(
+                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable { onCancelDownload(task.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            progress = { task.progress },
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        )
+                    }
+                }
+                task != null && task.status == DownloadStatus.ERROR -> {
+                    Box(
+                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable { onRetryDownload(task.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = "Ошибка загрузки — повторить",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onDownload),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "Скачать главу",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

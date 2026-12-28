@@ -1,0 +1,1061 @@
+//! SQLite storage: schema + append-only migrations, library, history, saved
+//! searches and the FTS5-backed catalog index.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::types::Value;
+use rusqlite::{named_params, params, params_from_iter, Connection, Transaction};
+use uuid::Uuid;
+
+use crate::filter::{
+    item_canonical_tags, normalize_filter_for_storage, resolve_filter, ResolvedFilter, SortKey,
+};
+use crate::model::{ChapterDto, FilterDto, HistoryItemDto, SavedSearchDto, TitleDto};
+use crate::ApiResult;
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Schema & migrations
+// ---------------------------------------------------------------------------
+
+const MIGRATION_1: &str = r#"
+CREATE TABLE IF NOT EXISTS series (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL DEFAULT '',
+    alt_titles TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    raw_tags TEXT NOT NULL DEFAULT '',
+    raw_tag_count INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    rating REAL NOT NULL DEFAULT 0,
+    state_norm TEXT NOT NULL DEFAULT '',
+    content_type_norm TEXT NOT NULL DEFAULT '',
+    content_rating_norm TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    title_lower TEXT NOT NULL DEFAULT '',
+    alt_titles_lower TEXT NOT NULL DEFAULT '',
+    title_json TEXT NOT NULL,
+    indexed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_updated_at ON series(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_series_rating ON series(rating DESC);
+CREATE INDEX IF NOT EXISTS idx_series_year ON series(year);
+
+CREATE TABLE IF NOT EXISTS series_tags (
+    series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL,
+    PRIMARY KEY (series_id, tag_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_series_tags_tag ON series_tags(tag_id, series_id);
+
+-- External-content FTS5 index over series (title, alt titles, authors, raw
+-- tags, description). Column names must match the series columns.
+CREATE VIRTUAL TABLE IF NOT EXISTS series_fts USING fts5(
+    title,
+    alt_titles,
+    authors,
+    raw_tags,
+    description,
+    content='series',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS series_ai AFTER INSERT ON series BEGIN
+    INSERT INTO series_fts(rowid, title, alt_titles, authors, raw_tags, description)
+    VALUES (new.id, new.title, new.alt_titles, new.authors, new.raw_tags, new.description);
+END;
+
+CREATE TRIGGER IF NOT EXISTS series_ad AFTER DELETE ON series BEGIN
+    INSERT INTO series_fts(series_fts, rowid, title, alt_titles, authors, raw_tags, description)
+    VALUES ('delete', old.id, old.title, old.alt_titles, old.authors, old.raw_tags, old.description);
+END;
+
+CREATE TRIGGER IF NOT EXISTS series_au AFTER UPDATE ON series BEGIN
+    INSERT INTO series_fts(series_fts, rowid, title, alt_titles, authors, raw_tags, description)
+    VALUES ('delete', old.id, old.title, old.alt_titles, old.authors, old.raw_tags, old.description);
+    INSERT INTO series_fts(rowid, title, alt_titles, authors, raw_tags, description)
+    VALUES (new.id, new.title, new.alt_titles, new.authors, new.raw_tags, new.description);
+END;
+
+CREATE TABLE IF NOT EXISTS library (
+    key TEXT PRIMARY KEY NOT NULL,
+    title_json TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_added_at ON library(added_at DESC);
+
+CREATE TABLE IF NOT EXISTS history (
+    title_key TEXT PRIMARY KEY NOT NULL,
+    title_json TEXT NOT NULL,
+    chapter_json TEXT NOT NULL,
+    page INTEGER NOT NULL DEFAULT 0,
+    total_pages INTEGER NOT NULL DEFAULT 0,
+    finished INTEGER NOT NULL DEFAULT 0,
+    read_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_history_read_at ON history(read_at DESC);
+
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    query TEXT NOT NULL DEFAULT '',
+    filter_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saved_updated_at ON saved_searches(updated_at DESC);
+"#;
+
+/// Append-only migration list: entry `i` upgrades `user_version` from `i` to
+/// `i + 1`. Never edit or reorder existing entries; only append new ones.
+const MIGRATIONS: &[&str] = &[MIGRATION_1];
+
+/// Open (creating parent directories when needed), configure and migrate the
+/// SQLite database.
+pub fn open_db(db_path: &str) -> ApiResult<Connection> {
+    let is_memory = db_path == ":memory:";
+    if !is_memory {
+        let path = Path::new(db_path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("Не удалось создать каталог «{}»: {e}", parent.display())
+                })?;
+            }
+        }
+    }
+
+    let mut conn = Connection::open(db_path)
+        .map_err(|e| format!("Не удалось открыть базу данных «{db_path}»: {e}"))?;
+
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| format!("Не удалось установить busy_timeout: {e}"))?;
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|e| format!("Не удалось включить режим WAL: {e}"))?;
+    if !is_memory && !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(format!(
+            "Не удалось включить режим WAL (база вернула режим «{journal_mode}»)"
+        ));
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+        .map_err(|e| format!("Не удалось настроить подключение SQLite: {e}"))?;
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(|e| format!("Не удалось проверить foreign_keys: {e}"))?;
+    if foreign_keys != 1 {
+        return Err("Не удалось включить foreign_keys".to_string());
+    }
+
+    run_migrations(&mut conn)?;
+    Ok(conn)
+}
+
+/// Apply pending migrations one by one, each in its own transaction, updating
+/// `PRAGMA user_version` to the migration index. Safe to call repeatedly.
+pub fn run_migrations(conn: &mut Connection) -> ApiResult<()> {
+    loop {
+        let current: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("Не удалось прочитать user_version: {e}"))?;
+        if current < 0 {
+            return Err(format!("Повреждённое значение PRAGMA user_version: {current}"));
+        }
+        let index = current as usize;
+        if index >= MIGRATIONS.len() {
+            return Ok(());
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Не удалось начать транзакцию миграции: {e}"))?;
+        tx.execute_batch(MIGRATIONS[index])
+            .map_err(|e| format!("Ошибка миграции №{}: {e}", index + 1))?;
+        let next = (index + 1) as i64;
+        tx.pragma_update(None, "user_version", next)
+            .map_err(|e| format!("Не удалось обновить user_version: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Не удалось зафиксировать миграцию №{}: {e}", index + 1))?;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn clean_title(title: &TitleDto) -> TitleDto {
+    let mut clean = title.clone();
+    clean.canonical_tags = None;
+    clean
+}
+
+fn clean_title_json(title: &TitleDto) -> ApiResult<String> {
+    serde_json::to_string(&clean_title(title))
+        .map_err(|e| format!("Ошибка сериализации TitleDto: {e}"))
+}
+
+fn parse_title_json(json: &str, context: &str) -> ApiResult<TitleDto> {
+    serde_json::from_str(json)
+        .map_err(|e| format!("Повреждённые данные TitleDto ({context}): {e}"))
+}
+
+fn norm_enum(value: Option<&str>) -> String {
+    value.map(|v| v.trim().to_uppercase()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Library
+// ---------------------------------------------------------------------------
+
+/// Upsert a title into the library. Re-adding an existing key refreshes the
+/// stored JSON but keeps the original `added_at` (library order is stable).
+pub fn library_add(conn: &Connection, title: &TitleDto) -> ApiResult<()> {
+    let now = now_ms();
+    let json = clean_title_json(title)?;
+    conn.execute(
+        "INSERT INTO library (key, title_json, added_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET
+             title_json = excluded.title_json,
+             updated_at = excluded.updated_at",
+        params![title.key, json, now, now],
+    )
+    .map_err(|e| format!("Не удалось добавить тайтл в библиотеку: {e}"))?;
+    Ok(())
+}
+
+/// All library titles, newest added first.
+pub fn library_list(conn: &Connection) -> ApiResult<Vec<TitleDto>> {
+    let mut stmt = conn
+        .prepare("SELECT title_json FROM library ORDER BY added_at DESC, rowid DESC")
+        .map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row.map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+        out.push(parse_title_json(&json, "library")?);
+    }
+    Ok(out)
+}
+
+pub fn library_remove(conn: &Connection, key: &str) -> ApiResult<()> {
+    conn.execute("DELETE FROM library WHERE key = ?1", params![key])
+        .map_err(|e| format!("Не удалось удалить тайтл из библиотеки: {e}"))?;
+    Ok(())
+}
+
+pub fn library_contains(conn: &Connection, key: &str) -> ApiResult<bool> {
+    let found: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM library WHERE key = ?1)",
+            params![key],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Не удалось проверить библиотеку: {e}"))?;
+    Ok(found != 0)
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+/// Upsert reading progress by `title.key`. A missing or non-positive `read_at`
+/// falls back to the current time; `updated_at` is always the current time.
+#[allow(clippy::too_many_arguments)]
+pub fn history_update(
+    conn: &Connection,
+    title: &TitleDto,
+    chapter: &ChapterDto,
+    page: i64,
+    total_pages: i64,
+    finished: bool,
+    read_at: Option<i64>,
+) -> ApiResult<()> {
+    let now = now_ms();
+    let read_at = read_at.filter(|v| *v > 0).unwrap_or(now);
+    let title_json = clean_title_json(title)?;
+    let chapter_json = serde_json::to_string(chapter)
+        .map_err(|e| format!("Ошибка сериализации ChapterDto: {e}"))?;
+    conn.execute(
+        "INSERT INTO history (title_key, title_json, chapter_json, page, total_pages, finished, read_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(title_key) DO UPDATE SET
+             title_json = excluded.title_json,
+             chapter_json = excluded.chapter_json,
+             page = excluded.page,
+             total_pages = excluded.total_pages,
+             finished = excluded.finished,
+             read_at = excluded.read_at,
+             updated_at = excluded.updated_at",
+        params![
+            title.key,
+            title_json,
+            chapter_json,
+            page.max(0),
+            total_pages.max(0),
+            if finished { 1_i64 } else { 0_i64 },
+            read_at,
+            now
+        ],
+    )
+    .map_err(|e| format!("Не удалось сохранить прогресс чтения: {e}"))?;
+    Ok(())
+}
+
+/// History entries, latest read first.
+pub fn history_list(conn: &Connection, limit: i64) -> ApiResult<Vec<HistoryItemDto>> {
+    let limit = limit.clamp(0, 10_000);
+    let mut stmt = conn
+        .prepare(
+            "SELECT title_json, chapter_json, page, total_pages, finished, read_at, updated_at
+             FROM history
+             ORDER BY read_at DESC, updated_at DESC, rowid DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (title_json, chapter_json, page, total_pages, finished, read_at, updated_at) =
+            row.map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+        let title = parse_title_json(&title_json, "history")?;
+        let chapter: ChapterDto = serde_json::from_str(&chapter_json)
+            .map_err(|e| format!("Повреждённые данные ChapterDto (history): {e}"))?;
+        out.push(HistoryItemDto {
+            title,
+            chapter,
+            page,
+            total_pages,
+            finished: finished != 0,
+            read_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+pub fn history_remove(conn: &Connection, key: &str) -> ApiResult<()> {
+    conn.execute("DELETE FROM history WHERE title_key = ?1", params![key])
+        .map_err(|e| format!("Не удалось удалить запись истории: {e}"))?;
+    Ok(())
+}
+
+pub fn history_clear(conn: &Connection) -> ApiResult<()> {
+    conn.execute("DELETE FROM history", [])
+        .map_err(|e| format!("Не удалось очистить историю: {e}"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Saved searches
+// ---------------------------------------------------------------------------
+
+fn saved_row_to_dto(
+    id: String,
+    name: String,
+    query: String,
+    filter_json: String,
+    created_at: i64,
+    updated_at: i64,
+) -> ApiResult<SavedSearchDto> {
+    let filter: FilterDto = serde_json::from_str(&filter_json)
+        .map_err(|e| format!("Повреждённый фильтр сохранённого поиска: {e}"))?;
+    Ok(SavedSearchDto {
+        id,
+        name,
+        query,
+        filter,
+        created_at,
+        updated_at,
+    })
+}
+
+/// All saved searches, most recently updated first.
+pub fn saved_list(conn: &Connection) -> ApiResult<Vec<SavedSearchDto>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, query, filter_json, created_at, updated_at
+             FROM saved_searches
+             ORDER BY updated_at DESC, created_at DESC, rowid DESC",
+        )
+        .map_err(|e| format!("Не удалось прочитать сохранённые поиски: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|e| format!("Не удалось прочитать сохранённые поиски: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, query, filter_json, created_at, updated_at) =
+            row.map_err(|e| format!("Не удалось прочитать сохранённые поиски: {e}"))?;
+        out.push(saved_row_to_dto(id, name, query, filter_json, created_at, updated_at)?);
+    }
+    Ok(out)
+}
+
+/// Insert or update a saved search. `None` / blank id generates a UUID v4;
+/// updating an existing id preserves `createdAt` and refreshes `updatedAt`.
+pub fn saved_save(
+    conn: &Connection,
+    id: Option<&str>,
+    name: &str,
+    query: &str,
+    filter: &FilterDto,
+) -> ApiResult<SavedSearchDto> {
+    let now = now_ms();
+    let normalized = normalize_filter_for_storage(filter);
+    let filter_json = serde_json::to_string(&normalized)
+        .map_err(|e| format!("Ошибка сериализации FilterDto: {e}"))?;
+
+    let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => existing.to_string(),
+        None => loop {
+            let candidate = Uuid::new_v4().to_string();
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM saved_searches WHERE id = ?1)",
+                    params![candidate],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("Не удалось проверить id сохранённого поиска: {e}"))?;
+            if exists == 0 {
+                break candidate;
+            }
+        },
+    };
+
+    conn.execute(
+        "INSERT INTO saved_searches (id, name, query, filter_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             query = excluded.query,
+             filter_json = excluded.filter_json,
+             updated_at = excluded.updated_at",
+        params![id, name, query, filter_json, now, now],
+    )
+    .map_err(|e| format!("Не удалось сохранить поиск: {e}"))?;
+
+    let (id, name, query, filter_json, created_at, updated_at) = conn
+        .query_row(
+            "SELECT id, name, query, filter_json, created_at, updated_at
+             FROM saved_searches WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .map_err(|e| format!("Не удалось прочитать сохранённый поиск: {e}"))?;
+    saved_row_to_dto(id, name, query, filter_json, created_at, updated_at)
+}
+
+pub fn saved_delete(conn: &Connection, id: &str) -> ApiResult<()> {
+    conn.execute("DELETE FROM saved_searches WHERE id = ?1", params![id])
+        .map_err(|e| format!("Не удалось удалить сохранённый поиск: {e}"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Catalog index
+// ---------------------------------------------------------------------------
+
+/// Upsert titles into the catalog index (series, canonical tag links, FTS5).
+/// Validation happens before any write, so a bad batch leaves the index intact.
+pub fn index_titles(conn: &mut Connection, titles: &[TitleDto]) -> ApiResult<usize> {
+    for (i, title) in titles.iter().enumerate() {
+        if title.key.trim().is_empty() {
+            return Err(format!("Не указан ключ тайтла: titles[{i}].key"));
+        }
+    }
+    if titles.is_empty() {
+        return Ok(0);
+    }
+    let indexed_at = now_ms();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Не удалось начать транзакцию индексации: {e}"))?;
+    for title in titles {
+        upsert_series(&tx, title, indexed_at)?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать индексацию: {e}"))?;
+    Ok(titles.len())
+}
+
+fn upsert_series(tx: &Transaction<'_>, title: &TitleDto, indexed_at: i64) -> ApiResult<()> {
+    let alt_titles: String = title
+        .alt_titles
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let alt_titles_lower: String = title
+        .alt_titles
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let authors: String = title
+        .authors
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut raw_parts: Vec<&str> = Vec::new();
+    for tag in &title.tags {
+        let tag_title = tag.title.trim();
+        let tag_key = tag.key.trim();
+        if !tag_title.is_empty() {
+            raw_parts.push(tag_title);
+        }
+        if !tag_key.is_empty() && !tag_key.eq_ignore_ascii_case(tag_title) {
+            raw_parts.push(tag_key);
+        }
+    }
+    let raw_tags = raw_parts.join(" ");
+
+    let description = title.description.clone().unwrap_or_default();
+    let title_lower = title.title.to_lowercase();
+    let title_json = clean_title_json(title)?;
+
+    tx.execute(
+        "INSERT INTO series (
+             key, title, alt_titles, authors, raw_tags, raw_tag_count, description, rating,
+             state_norm, content_type_norm, content_rating_norm, year, updated_at,
+             title_lower, alt_titles_lower, title_json, indexed_at
+         ) VALUES (
+             :key, :title, :alt_titles, :authors, :raw_tags, :raw_tag_count, :description, :rating,
+             :state_norm, :content_type_norm, :content_rating_norm, :year, :updated_at,
+             :title_lower, :alt_titles_lower, :title_json, :indexed_at
+         )
+         ON CONFLICT(key) DO UPDATE SET
+             title = excluded.title,
+             alt_titles = excluded.alt_titles,
+             authors = excluded.authors,
+             raw_tags = excluded.raw_tags,
+             raw_tag_count = excluded.raw_tag_count,
+             description = excluded.description,
+             rating = excluded.rating,
+             state_norm = excluded.state_norm,
+             content_type_norm = excluded.content_type_norm,
+             content_rating_norm = excluded.content_rating_norm,
+             year = excluded.year,
+             updated_at = excluded.updated_at,
+             title_lower = excluded.title_lower,
+             alt_titles_lower = excluded.alt_titles_lower,
+             title_json = excluded.title_json,
+             indexed_at = excluded.indexed_at",
+        named_params! {
+            ":key": title.key,
+            ":title": title.title,
+            ":alt_titles": alt_titles,
+            ":authors": authors,
+            ":raw_tags": raw_tags,
+            ":raw_tag_count": title.tags.len() as i64,
+            ":description": description,
+            ":rating": title.rating as f64,
+            ":state_norm": norm_enum(title.state.as_deref()),
+            ":content_type_norm": norm_enum(title.content_type.as_deref()),
+            ":content_rating_norm": norm_enum(title.content_rating.as_deref()),
+            ":year": title.year,
+            ":updated_at": title.updated_at,
+            ":title_lower": title_lower,
+            ":alt_titles_lower": alt_titles_lower,
+            ":title_json": title_json,
+            ":indexed_at": indexed_at,
+        },
+    )
+    .map_err(|e| format!("Не удалось проиндексировать тайтл «{}»: {e}", title.key))?;
+
+    let series_id: i64 = tx
+        .query_row(
+            "SELECT id FROM series WHERE key = ?1",
+            params![title.key],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Не удалось получить id тайтла «{}»: {e}", title.key))?;
+
+    tx.execute("DELETE FROM series_tags WHERE series_id = ?1", params![series_id])
+        .map_err(|e| format!("Не удалось обновить теги тайтла «{}»: {e}", title.key))?;
+
+    let canonical = item_canonical_tags(title);
+    if !canonical.is_empty() {
+        let mut stmt = tx
+            .prepare("INSERT OR IGNORE INTO series_tags (series_id, tag_id) VALUES (?1, ?2)")
+            .map_err(|e| format!("Не удалось подготовить вставку тегов: {e}"))?;
+        for tag_id in &canonical {
+            stmt.execute(params![series_id, tag_id])
+                .map_err(|e| format!("Не удалось сохранить тег «{tag_id}»: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Catalog search
+// ---------------------------------------------------------------------------
+
+pub struct SearchOutcome {
+    pub items: Vec<TitleDto>,
+    pub total: i64,
+    pub index_size: i64,
+}
+
+fn placeholders(count: usize) -> String {
+    std::iter::repeat("?").take(count).collect::<Vec<_>>().join(",")
+}
+
+fn where_clause(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    }
+}
+
+/// Append the SQL translation of a resolved filter. The generated conditions
+/// are equivalent to `evaluate_item(..).status == "matched"`:
+/// - tag conditions require the series to have at least one raw tag (items
+///   without tags are "unverified", never "matched");
+/// - include all = one EXISTS per canonical tag; include any = one EXISTS over
+///   all tags; exclude = NOT EXISTS over excluded tags;
+/// - states/types/contentRatings compare against pre-normalized columns;
+/// - year range requires a non-NULL year inside the inclusive range.
+fn push_filter_sql(filter: &ResolvedFilter, clauses: &mut Vec<String>, params: &mut Vec<Value>) {
+    if !filter.include.is_empty() || !filter.exclude.is_empty() {
+        clauses.push("s.raw_tag_count > 0".to_string());
+    }
+    if !filter.include.is_empty() {
+        if filter.tag_mode_any {
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id = s.id AND st.tag_id IN ({}))",
+                placeholders(filter.include.len())
+            ));
+            for id in &filter.include {
+                params.push(Value::Text(id.clone()));
+            }
+        } else {
+            for id in &filter.include {
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id = s.id AND st.tag_id = ?)"
+                        .to_string(),
+                );
+                params.push(Value::Text(id.clone()));
+            }
+        }
+    }
+    if !filter.exclude.is_empty() {
+        clauses.push(format!(
+            "NOT EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id = s.id AND st.tag_id IN ({}))",
+            placeholders(filter.exclude.len())
+        ));
+        for id in &filter.exclude {
+            params.push(Value::Text(id.clone()));
+        }
+    }
+    if !filter.states.is_empty() {
+        clauses.push(format!(
+            "s.state_norm IN ({})",
+            placeholders(filter.states.len())
+        ));
+        for value in &filter.states {
+            params.push(Value::Text(value.clone()));
+        }
+    }
+    if !filter.types.is_empty() {
+        clauses.push(format!(
+            "s.content_type_norm IN ({})",
+            placeholders(filter.types.len())
+        ));
+        for value in &filter.types {
+            params.push(Value::Text(value.clone()));
+        }
+    }
+    if !filter.content_ratings.is_empty() {
+        clauses.push(format!(
+            "s.content_rating_norm IN ({})",
+            placeholders(filter.content_ratings.len())
+        ));
+        for value in &filter.content_ratings {
+            params.push(Value::Text(value.clone()));
+        }
+    }
+    if let Some(from) = filter.year_from {
+        clauses.push("(s.year IS NOT NULL AND s.year >= ?)".to_string());
+        params.push(Value::Integer(from as i64));
+    }
+    if let Some(to) = filter.year_to {
+        clauses.push("(s.year IS NOT NULL AND s.year <= ?)".to_string());
+        params.push(Value::Integer(to as i64));
+    }
+}
+
+/// ORDER BY for every sort except FTS relevance (bm25) and LIKE relevance.
+fn base_order(sort: SortKey) -> &'static str {
+    match sort {
+        // Empty-query relevance == popularity/rating desc, then title.
+        SortKey::Relevance | SortKey::Popularity | SortKey::Rating => {
+            "s.rating DESC, s.title COLLATE NOCASE ASC, s.key ASC"
+        }
+        SortKey::Updated => "s.updated_at DESC, s.title COLLATE NOCASE ASC, s.key ASC",
+        SortKey::Newest => {
+            "s.indexed_at DESC, s.updated_at DESC, s.title COLLATE NOCASE ASC, s.key ASC"
+        }
+        SortKey::Alphabetical => "s.title COLLATE NOCASE ASC, s.key ASC",
+    }
+}
+
+/// Split user text into alphanumeric tokens (Unicode-aware). Tokens never
+/// contain FTS5 syntax characters, so quoting them is always safe.
+pub fn fts_tokens(query: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in query.split(|c: char| !c.is_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let token = part.to_lowercase();
+        if seen.insert(token.clone()) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// Build a safe FTS5 MATCH expression: every token is a quoted phrase and
+/// adjacent phrases are ANDed by FTS5.
+pub fn build_fts_query(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn like_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\\' || ch == '%' || ch == '_' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn count_rows(conn: &Connection, sql: &str, params: &[Value]) -> ApiResult<i64> {
+    conn.query_row(sql, params_from_iter(params.iter()), |row| row.get(0))
+        .map_err(|e| format!("Ошибка запроса каталога: {e}"))
+}
+
+fn fetch_titles(conn: &Connection, sql: &str, params: &[Value]) -> ApiResult<Vec<TitleDto>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("Ошибка подготовки запроса каталога: {e}"))?;
+    let rows = stmt
+        .query_map(params_from_iter(params.iter()), |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Ошибка запроса каталога: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row.map_err(|e| format!("Ошибка чтения результата каталога: {e}"))?;
+        out.push(parse_title_json(&json, "catalog")?);
+    }
+    Ok(out)
+}
+
+fn run_fts(
+    conn: &Connection,
+    fts_query: &str,
+    filter: &ResolvedFilter,
+    limit: i64,
+    index_size: i64,
+) -> ApiResult<SearchOutcome> {
+    let mut clauses = vec!["series_fts MATCH ?".to_string()];
+    let mut params = vec![Value::Text(fts_query.to_string())];
+    push_filter_sql(filter, &mut clauses, &mut params);
+    let where_sql = where_clause(&clauses);
+
+    let total = count_rows(
+        conn,
+        &format!(
+            "SELECT COUNT(*) FROM series_fts JOIN series s ON s.id = series_fts.rowid {where_sql}"
+        ),
+        &params,
+    )?;
+    if total == 0 {
+        return Ok(SearchOutcome {
+            items: Vec::new(),
+            total: 0,
+            index_size,
+        });
+    }
+
+    let order = if filter.sort == SortKey::Relevance {
+        "bm25(series_fts) ASC, s.rating DESC, s.title COLLATE NOCASE ASC, s.key ASC"
+    } else {
+        base_order(filter.sort)
+    };
+    let sql = format!(
+        "SELECT s.title_json FROM series_fts JOIN series s ON s.id = series_fts.rowid {where_sql} ORDER BY {order} LIMIT ?"
+    );
+    params.push(Value::Integer(limit));
+    let items = fetch_titles(conn, &sql, &params)?;
+    Ok(SearchOutcome {
+        items,
+        total,
+        index_size,
+    })
+}
+
+/// LIKE prefix fallback on lower-cased title and alt titles (case-insensitive
+/// for Cyrillic too, because both sides are lower-cased in Rust).
+fn run_like(
+    conn: &Connection,
+    query: &str,
+    filter: &ResolvedFilter,
+    limit: i64,
+    index_size: i64,
+) -> ApiResult<SearchOutcome> {
+    let prefix = query.trim().to_lowercase();
+    let escaped = like_escape(&prefix);
+    let pat_title = format!("{escaped}%");
+    // Alt titles are stored newline-separated: a prefix match is either at the
+    // very start of the column (first alt title) or right after a newline.
+    let pat_alt_line = format!("%\n{escaped}%");
+
+    let mut clauses = vec![
+        "(s.title_lower LIKE ? ESCAPE '\\' OR s.alt_titles_lower LIKE ? ESCAPE '\\' OR s.alt_titles_lower LIKE ? ESCAPE '\\')"
+            .to_string(),
+    ];
+    let mut params = vec![
+        Value::Text(pat_title.clone()),
+        Value::Text(pat_title.clone()),
+        Value::Text(pat_alt_line),
+    ];
+    push_filter_sql(filter, &mut clauses, &mut params);
+    let where_sql = where_clause(&clauses);
+
+    let total = count_rows(
+        conn,
+        &format!("SELECT COUNT(*) FROM series s {where_sql}"),
+        &params,
+    )?;
+    if total == 0 {
+        return Ok(SearchOutcome {
+            items: Vec::new(),
+            total: 0,
+            index_size,
+        });
+    }
+
+    let (order, extra): (&str, Vec<Value>) = if filter.sort == SortKey::Relevance {
+        (
+            "CASE WHEN s.title_lower LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END ASC, s.rating DESC, s.title COLLATE NOCASE ASC, s.key ASC",
+            vec![Value::Text(pat_title)],
+        )
+    } else {
+        (base_order(filter.sort), Vec::new())
+    };
+    let sql = format!("SELECT s.title_json FROM series s {where_sql} ORDER BY {order} LIMIT ?");
+    params.extend(extra);
+    params.push(Value::Integer(limit));
+    let items = fetch_titles(conn, &sql, &params)?;
+    Ok(SearchOutcome {
+        items,
+        total,
+        index_size,
+    })
+}
+
+/// Search the local catalog index.
+///
+/// - Empty/whitespace query: every series matching the filter, ordered by sort
+///   (`relevance` behaves as popularity/rating desc).
+/// - Non-empty query: FTS5 MATCH over quoted user tokens, then the filter
+///   applied strictly (matched only). If that yields no rows, fall back to a
+///   LIKE prefix search on titles and alt titles.
+/// - `total` is the match count before `limit`; `indexSize` is the number of
+///   series in the index.
+pub fn search_catalog(
+    conn: &Connection,
+    query: &str,
+    filter: &FilterDto,
+    limit: i64,
+) -> ApiResult<SearchOutcome> {
+    let resolved = resolve_filter(filter);
+    let limit = limit.clamp(0, 10_000);
+    let index_size = count_rows(conn, "SELECT COUNT(*) FROM series", &[])?;
+
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let mut clauses = Vec::new();
+        let mut params = Vec::new();
+        push_filter_sql(&resolved, &mut clauses, &mut params);
+        let where_sql = where_clause(&clauses);
+        let total = count_rows(
+            conn,
+            &format!("SELECT COUNT(*) FROM series s {where_sql}"),
+            &params,
+        )?;
+        if total == 0 {
+            return Ok(SearchOutcome {
+                items: Vec::new(),
+                total: 0,
+                index_size,
+            });
+        }
+        let sql = format!(
+            "SELECT s.title_json FROM series s {where_sql} ORDER BY {} LIMIT ?",
+            base_order(resolved.sort)
+        );
+        params.push(Value::Integer(limit));
+        let items = fetch_titles(conn, &sql, &params)?;
+        return Ok(SearchOutcome {
+            items,
+            total,
+            index_size,
+        });
+    }
+
+    let tokens = fts_tokens(trimmed);
+    if !tokens.is_empty() {
+        let fts_query = build_fts_query(&tokens);
+        let outcome = run_fts(conn, &fts_query, &resolved, limit, index_size)?;
+        if outcome.total > 0 {
+            return Ok(outcome);
+        }
+    }
+    run_like(conn, trimmed, &resolved, limit, index_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts_tokens_strip_syntax_and_quote_safely() {
+        assert_eq!(fts_tokens("Isekai Fantasy!"), vec!["isekai", "fantasy"]);
+        assert_eq!(fts_tokens("isekai isekai"), vec!["isekai"]);
+        assert_eq!(fts_tokens("\"OR\" NEAR(a b) title:x -y * z^"), vec!["or", "near", "a", "b", "title", "x", "y", "z"]);
+        assert!(fts_tokens("!!! *** ___").is_empty());
+        assert_eq!(fts_tokens("Приключения"), vec!["приключения"]);
+        let q = build_fts_query(&["isekai".into(), "fantasy".into()]);
+        assert_eq!(q, "\"isekai\" \"fantasy\"");
+        // A quote can never appear in a token, but the builder escapes anyway.
+        let q = build_fts_query(&["a\"b".into()]);
+        assert_eq!(q, "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn like_escape_escapes_wildcards() {
+        assert_eq!(like_escape("100%_a\\b"), "100\\%\\_a\\\\b");
+        assert_eq!(like_escape("isekai"), "isekai");
+    }
+
+    #[test]
+    fn fts_external_content_stays_consistent_across_upserts() {
+        use crate::model::RawTagDto;
+
+        let mut conn = open_db(":memory:").unwrap();
+        let mut first = TitleDto {
+            key: "S:1".into(),
+            title: "Isekai Chef".into(),
+            alt_titles: vec!["Повар".into()],
+            authors: vec!["Author One".into()],
+            tags: vec![RawTagDto { key: "isekai".into(), title: "Isekai".into() }],
+            description: Some("old words".into()),
+            ..Default::default()
+        };
+        let second = TitleDto {
+            key: "S:2".into(),
+            title: "Second Series".into(),
+            ..Default::default()
+        };
+        assert_eq!(index_titles(&mut conn, &[first.clone(), second.clone()]).unwrap(), 2);
+
+        // Update, clear tags and alt titles, then re-upsert several times.
+        first.title = "Brand New Title".into();
+        first.alt_titles.clear();
+        first.tags.clear();
+        first.description = Some("fresh words".into());
+        index_titles(&mut conn, &[first.clone()]).unwrap();
+        index_titles(&mut conn, &[second.clone(), first.clone()]).unwrap();
+        // Clear -> add a different canonical tag; old links must be gone.
+        first.tags = vec![RawTagDto { key: "fantasy".into(), title: "Fantasy".into() }];
+        index_titles(&mut conn, &[first.clone()]).unwrap();
+
+        // FTS5 external-content integrity check (rank=1 compares index vs content table).
+        conn.execute("INSERT INTO series_fts(series_fts, rank) VALUES('integrity-check', 1)", [])
+            .unwrap();
+
+        let count = |fts: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM series_fts WHERE series_fts MATCH ?1",
+                params![fts],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("\"old\""), 0, "old description token must be gone");
+        assert_eq!(count("\"fresh\""), 1);
+        assert_eq!(count("\"brand\""), 1);
+        assert_eq!(count("\"повар\""), 0, "old alt title must be gone");
+        assert_eq!(count("\"second\""), 1);
+
+        // Canonical tag links were replaced, not duplicated.
+        let mut stmt = conn.prepare("SELECT tag_id FROM series_tags").unwrap();
+        let tag_ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(tag_ids, vec!["fantasy".to_string()]);
+    }
+}

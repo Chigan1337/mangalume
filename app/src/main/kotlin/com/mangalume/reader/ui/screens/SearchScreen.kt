@@ -1,0 +1,1217 @@
+package com.mangalume.reader.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mangalume.reader.AppViewModel
+import com.mangalume.reader.MainTab
+import com.mangalume.reader.SearchScope
+import com.mangalume.reader.SearchState
+import com.mangalume.reader.SourceSearchState
+import com.mangalume.reader.SourceSearchStatus
+import com.mangalume.reader.data.FilterDto
+import com.mangalume.reader.data.QUICK_FILTERS
+import com.mangalume.reader.data.QUICK_TAG_IDS
+import com.mangalume.reader.data.QuickFilter
+import com.mangalume.reader.data.RelaxKind
+import com.mangalume.reader.data.SavedSearchDto
+import com.mangalume.reader.data.buildAliasIndex
+import com.mangalume.reader.data.buildTagLabelMap
+import com.mangalume.reader.data.displayTags
+import com.mangalume.reader.data.expression
+import com.mangalume.reader.data.isQuickActive
+import com.mangalume.reader.data.pluralRecords
+import com.mangalume.reader.data.pluralSources
+import com.mangalume.reader.data.pluralTitles
+import com.mangalume.reader.data.relaxations
+import com.mangalume.reader.data.summary
+import com.mangalume.reader.enabledVisible
+import com.mangalume.reader.pinnedVisible
+import com.mangalume.reader.ui.components.ChipFlow
+import com.mangalume.reader.ui.components.CircleIconButton
+import com.mangalume.reader.ui.components.MlTopHeader
+import com.mangalume.reader.ui.components.Pill
+import com.mangalume.reader.ui.components.SectionHeader
+import com.mangalume.reader.ui.components.TitleCard
+import com.mangalume.reader.ui.components.TitleCardShimmer
+import com.mangalume.reader.ui.theme.Ml
+
+@Composable
+fun SearchScreen(vm: AppViewModel) {
+    val state by vm.searchState.collectAsStateWithLifecycle()
+    val query by vm.searchQuery.collectAsStateWithLifecycle()
+    val filter by vm.searchFilter.collectAsStateWithLifecycle()
+    val scope by vm.searchScope.collectAsStateWithLifecycle()
+    val tags by vm.tags.collectAsStateWithLifecycle()
+    val tagsError by vm.tagsError.collectAsStateWithLifecycle()
+    val saved by vm.savedSearches.collectAsStateWithLifecycle()
+    val srcState by vm.sourcesState.collectAsStateWithLifecycle()
+    val adult by vm.adultEnabled.collectAsStateWithLifecycle()
+
+    var sheetOpen by rememberSaveable { mutableStateOf(false) }
+    var saveDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var sourcesExpanded by rememberSaveable { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val gridState = rememberLazyGridState()
+
+    val aliasIndex = remember(tags) { buildAliasIndex(tags) }
+    val tagLabels = remember(tags) { buildTagLabelMap(tags) }
+    val pinnedCount = remember(srcState, adult) { srcState.pinnedVisible(adult).size }
+    val enabledCount = remember(srcState, adult) { srcState.enabledVisible(adult).size }
+
+    val quickFilters = remember(tagLabels, adult) {
+        val fallback = mapOf(
+            "isekai" to "Исекай",
+            "fantasy" to "Фэнтези",
+            "romance" to "Романтика",
+            "action" to "Экшен",
+            "comedy" to "Комедия",
+            "drama" to "Драма",
+        )
+        val tagChips = QUICK_TAG_IDS.map { id -> QuickFilter(label = tagLabels[id] ?: fallback[id] ?: id, tagId = id) }
+        val extra = QUICK_FILTERS.filter { it.tagId == null && (adult || !it.adultOnly) }
+        tagChips + extra
+    }
+
+    LaunchedEffect(Unit) { vm.onSearchTabEnter() }
+    LaunchedEffect(state.requestId) {
+        if (state.requestId != 0L) {
+            runCatching { gridState.scrollToItem(0) }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        MlTopHeader(
+            title = "Поиск",
+            subtitle = when {
+                enabledCount == 0 -> "Включите источники, чтобы начать поиск"
+                else -> "$enabledCount ${pluralSources(enabledCount)} · закреплено $pinnedCount"
+            },
+            actions = {
+                CircleIconButton(Icons.Rounded.Hub, "Источники", onClick = vm::openSources)
+                CircleIconButton(Icons.Rounded.Settings, "Настройки", onClick = vm::openSettings)
+            },
+        )
+
+        // ------------------------------------------------------------ Search row
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SearchField(
+                query = query,
+                onQueryChange = { vm.searchQuery.value = it },
+                onSubmit = {
+                    focusManager.clearFocus()
+                    vm.submitSearch()
+                },
+                onClear = {
+                    focusManager.clearFocus()
+                    vm.clearSearchQuery()
+                },
+                onSave = { saveDialogOpen = true },
+                modifier = Modifier.weight(1f),
+            )
+            Box {
+                val count = filter.activeCount()
+                CircleIconButton(
+                    icon = Icons.Rounded.Tune,
+                    contentDescription = "Фильтры",
+                    onClick = { sheetOpen = true },
+                    containerColor = if (count > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tint = if (count > 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    size = 56.dp,
+                    iconSize = 24.dp,
+                )
+                if (count > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .size(21.dp)
+                            .clip(CircleShape)
+                            .background(Ml.Amber),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = count.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Ml.OnAmber,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------- Scope row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Pill(
+                text = "Закреплённые ($pinnedCount)",
+                containerColor = if (scope == SearchScope.PINNED) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = if (scope == SearchScope.PINNED) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                borderColor = if (scope == SearchScope.PINNED) null else MaterialTheme.colorScheme.outlineVariant,
+                leadingIcon = if (scope == SearchScope.PINNED) Icons.Rounded.Check else null,
+                onClick = { vm.setSearchScope(SearchScope.PINNED) },
+                textStyle = MaterialTheme.typography.labelMedium,
+            )
+            Pill(
+                text = "Все включённые ($enabledCount)",
+                containerColor = if (scope == SearchScope.ALL) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = if (scope == SearchScope.ALL) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                borderColor = if (scope == SearchScope.ALL) null else MaterialTheme.colorScheme.outlineVariant,
+                leadingIcon = if (scope == SearchScope.ALL) Icons.Rounded.Check else null,
+                onClick = { vm.setSearchScope(SearchScope.ALL) },
+                textStyle = MaterialTheme.typography.labelMedium,
+            )
+        }
+
+        // ------------------------------------------------------ Active filters
+        if (filter.activeCount() > 0) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(count = filter.includeTags.size, key = { "inc_${filter.includeTags[it]}" }) { i ->
+                    val id = filter.includeTags[i]
+                    ActiveFilterChip(
+                        text = tagLabels[id] ?: id,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        leadingIcon = Icons.Rounded.Check,
+                        onRemove = { vm.applySearchFilter(filter.copy(includeTags = filter.includeTags - id)) },
+                    )
+                }
+                if (filter.includeTags.size >= 2 && filter.tagMode != "any") {
+                    item(key = "tag_mode_any") {
+                        ActiveFilterChip(
+                            text = "Все жанры (И)",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            onRemove = { vm.applySearchFilter(filter.copy(tagMode = "any")) },
+                        )
+                    }
+                } else if (filter.tagMode == "any" && filter.includeTags.size >= 2) {
+                    item(key = "tag_mode_all") {
+                        ActiveFilterChip(
+                            text = "Любой из жанров (ИЛИ)",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            onRemove = { vm.applySearchFilter(filter.copy(tagMode = "all")) },
+                        )
+                    }
+                }
+                items(count = filter.excludeTags.size, key = { "exc_${filter.excludeTags[it]}" }) { i ->
+                    val id = filter.excludeTags[i]
+                    ActiveFilterChip(
+                        text = tagLabels[id] ?: id,
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        leadingIcon = Icons.Rounded.RemoveCircleOutline,
+                        onRemove = { vm.applySearchFilter(filter.copy(excludeTags = filter.excludeTags - id)) },
+                    )
+                }
+                items(count = filter.states.size, key = { "state_${filter.states[it]}" }) { i ->
+                    val st = filter.states[i]
+                    val label = com.mangalume.reader.data.STATUS_OPTIONS.firstOrNull { it.value == st }?.label ?: st
+                    ActiveFilterChip(
+                        text = label,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        onRemove = { vm.applySearchFilter(filter.copy(states = filter.states - st)) },
+                    )
+                }
+                items(count = filter.types.size, key = { "type_${filter.types[it]}" }) { i ->
+                    val tp = filter.types[i]
+                    val label = com.mangalume.reader.data.TYPE_OPTIONS.firstOrNull { it.value == tp }?.label ?: tp
+                    ActiveFilterChip(
+                        text = label,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        onRemove = { vm.applySearchFilter(filter.copy(types = filter.types - tp)) },
+                    )
+                }
+                items(count = filter.contentRatings.size, key = { "rating_${filter.contentRatings[it]}" }) { i ->
+                    val rt = filter.contentRatings[i]
+                    val label = com.mangalume.reader.data.RATING_OPTIONS.firstOrNull { it.value == rt }?.label ?: rt
+                    ActiveFilterChip(
+                        text = if (rt == "ADULT") "18+" else label,
+                        containerColor = if (rt == "ADULT") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = if (rt == "ADULT") MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+                        onRemove = { vm.applySearchFilter(filter.copy(contentRatings = filter.contentRatings - rt)) },
+                    )
+                }
+                if (filter.yearFrom != null || filter.yearTo != null) {
+                    item(key = "year_filter") {
+                        val yt = when {
+                            filter.yearFrom != null && filter.yearTo != null -> "Год $filter.yearFrom–${filter.yearTo}"
+                            filter.yearFrom != null -> "Год от ${filter.yearFrom}"
+                            else -> "Год до ${filter.yearTo}"
+                        }
+                        ActiveFilterChip(
+                            text = yt,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            onRemove = { vm.applySearchFilter(filter.copy(yearFrom = null, yearTo = null)) },
+                        )
+                    }
+                }
+                if (filter.sort != "relevance") {
+                    item(key = "sort_filter") {
+                        val label = com.mangalume.reader.data.SORT_OPTIONS.firstOrNull { it.value == filter.sort }?.label ?: filter.sort
+                        ActiveFilterChip(
+                            text = label,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            onRemove = { vm.applySearchFilter(filter.copy(sort = "relevance")) },
+                        )
+                    }
+                }
+                item(key = "reset_filters") {
+                    Pill(
+                        text = "Сбросить",
+                        containerColor = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.primary,
+                        borderColor = MaterialTheme.colorScheme.outlineVariant,
+                        leadingIcon = Icons.Rounded.Refresh,
+                        onClick = { vm.resetSearchFilters() },
+                        textStyle = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------- Results
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 148.dp),
+            state = gridState,
+            modifier = Modifier.fillMaxSize().padding(top = 4.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            val idle = state.requestId == 0L && !state.active && !state.finished
+            if (idle) {
+                // ---------------------------------------------------- Landing
+                item(key = "landing_quick", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SectionHeader(title = "С чего начать", subtitle = "Популярные жанры и статусы")
+                        ChipFlow {
+                            quickFilters.forEach { q ->
+                                val active = filter.isQuickActive(q)
+                                Pill(
+                                    text = q.label,
+                                    leadingIcon = if (active) Icons.Rounded.Check else null,
+                                    containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                    onClick = { vm.toggleQuickFilter(q) },
+                                    textStyle = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                    }
+                }
+                item(key = "landing_saved_header", span = { GridItemSpan(maxLineSpan) }) {
+                    SectionHeader(
+                        title = "Сохранённые поиски",
+                        subtitle = if (saved.isEmpty()) "Пока пусто" else "${saved.size} ${pluralRecords(saved.size)}",
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                if (saved.isEmpty()) {
+                    item(key = "landing_saved_empty", span = { GridItemSpan(maxLineSpan) }) {
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.BookmarkBorder, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(22.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    text = "Сохраняйте удачные запросы и фильтры значком закладки в строке поиска — они появятся здесь.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        count = saved.size,
+                        key = { "landing_saved_$it" },
+                        span = { GridItemSpan(maxLineSpan) },
+                    ) { idx ->
+                        val s = saved[idx]
+                        SavedSearchRow(
+                            saved = s,
+                            tagLabels = tagLabels,
+                            onApply = { vm.applySavedSearch(s) },
+                            onDelete = { vm.deleteSavedSearch(s.id) },
+                        )
+                    }
+                }
+            } else {
+                // ------------------------------------------- Discover suggestions
+                val discover = state.query.isBlank() && state.filter.activeCount() == 0
+                if (discover) {
+                    item(key = "discover_suggestions", span = { GridItemSpan(maxLineSpan) }) {
+                        DiscoverSuggestions(
+                            quick = quickFilters,
+                            saved = saved,
+                            selectedQuick = { q -> filter.isQuickActive(q) },
+                            onQuick = { vm.toggleQuickFilter(it) },
+                            onSaved = { vm.applySavedSearch(it) },
+                        )
+                    }
+                }
+                // -------------------------------------------------- Coverage card
+                item(key = "coverage", span = { GridItemSpan(maxLineSpan) }) {
+                    CoverageCard(
+                        state = state,
+                        expanded = sourcesExpanded,
+                        onToggleExpanded = { sourcesExpanded = !sourcesExpanded },
+                        onRefresh = { vm.refreshSearch() },
+                    )
+                }
+                if (state.fromCache && state.active && state.cachedCount > 0) {
+                    item(key = "cache_banner", span = { GridItemSpan(maxLineSpan) }) {
+                        BannerCard(
+                            icon = Icons.Rounded.History,
+                            text = "Показано из кэша, идёт поиск по источникам…",
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+                if (!state.active && state.finished && state.fromCache && state.liveCount == 0 && state.cachedCount > 0) {
+                    item(key = "cache_only_banner", span = { GridItemSpan(maxLineSpan) }) {
+                        BannerCard(
+                            icon = Icons.Rounded.History,
+                            text = "Источники не дали совпадений — показаны ${state.cachedCount} ${pluralTitles(state.cachedCount)} из локального кэша.",
+                            containerColor = Ml.Amber.copy(alpha = 0.16f),
+                            contentColor = Ml.AmberSoft,
+                        )
+                    }
+                }
+                val message = state.message
+                if (message != null) {
+                    item(key = "state_message", span = { GridItemSpan(maxLineSpan) }) {
+                        MessageCard(
+                            text = message,
+                            actionLabel = if (state.totalSelected == 0) "Открыть источники" else null,
+                            onAction = if (state.totalSelected == 0) ({ vm.openSources() }) else null,
+                        )
+                    }
+                }
+                val error = state.error
+                if (error != null) {
+                    item(key = "state_error", span = { GridItemSpan(maxLineSpan) }) {
+                        com.mangalume.reader.ui.components.ErrorCard(
+                            message = error,
+                            title = "Поиск прерван",
+                            onRetry = { vm.refreshSearch() },
+                        )
+                    }
+                }
+                if (state.isZeroResult && message == null && error == null) {
+                    item(key = "zero_results", span = { GridItemSpan(maxLineSpan) }) {
+                        ZeroResultsCard(
+                            state = state,
+                            tagLabels = tagLabels,
+                            onRelax = { vm.applySearchFilter(it) },
+                            onOpenSources = { vm.openSources() },
+                            onRetry = { vm.refreshSearch() },
+                        )
+                    }
+                }
+                if (state.active && state.items.isEmpty() && message == null) {
+                    items(count = 6, key = { "search_shimmer_$it" }) {
+                        TitleCardShimmer()
+                    }
+                }
+                items(
+                    items = state.items,
+                    key = { "result_${it.key}" },
+                    contentType = { "title" },
+                ) { title ->
+                    TitleCard(
+                        title = title,
+                        onClick = { vm.openTitle(title, MainTab.SEARCH) },
+                        aliasIndex = aliasIndex,
+                        tagsOverride = remember(title.key, aliasIndex) { title.displayTags(aliasIndex, 2) },
+                    )
+                }
+            }
+        }
+    }
+
+    if (sheetOpen) {
+        FilterSheet(
+            current = filter,
+            tags = tags,
+            tagsError = tagsError,
+            adultEnabled = adult,
+            query = query.trim(),
+            scopeLabel = if (scope == SearchScope.PINNED) "Закреплённые источники" else "Все включённые источники",
+            previewCount = { q, f -> vm.previewCacheCount(q, f) },
+            onDismiss = { sheetOpen = false },
+            onApply = { f ->
+                sheetOpen = false
+                vm.applySearchFilter(f)
+            },
+        )
+    }
+
+    if (saveDialogOpen) {
+        val defaultName = remember(query, filter, tagLabels) {
+            when {
+                query.isNotBlank() -> query.trim().take(40)
+                filter.activeCount() > 0 -> filter.summary(tagLabels).take(40)
+                else -> "Поиск"
+            }
+        }
+        SaveSearchDialog(
+            defaultName = defaultName,
+            onDismiss = { saveDialogOpen = false },
+            onSave = { name ->
+                saveDialogOpen = false
+                vm.saveCurrentSearch(name)
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search field
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun SearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onClear: () -> Unit,
+    onSave: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(28.dp)
+    BasicTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        modifier = modifier,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+        decorationBox = { innerTextField ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), shape)
+                    .padding(start = 14.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "Название, автор, жанр…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier.size(30.dp).clip(CircleShape).clickable(onClick = onClear),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Очистить",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier.size(38.dp).clip(CircleShape).clickable(onClick = onSave),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BookmarkBorder,
+                        contentDescription = "Сохранить поиск",
+                        tint = Ml.Amber,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Chips / banners / coverage
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun ActiveFilterChip(
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+    onRemove: () -> Unit,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+) {
+    Pill(
+        text = text,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        leadingIcon = leadingIcon,
+        trailingIcon = Icons.Rounded.Close,
+        onClick = onRemove,
+        textStyle = MaterialTheme.typography.labelMedium,
+    )
+}
+
+@Composable
+private fun BannerCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = containerColor,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(text, style = MaterialTheme.typography.bodySmall, color = contentColor, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun MessageCard(text: String, actionLabel: String?, onAction: (() -> Unit)?) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(Icons.Rounded.Info, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = onAction) { Text(actionLabel) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverSuggestions(
+    quick: List<QuickFilter>,
+    saved: List<SavedSearchDto>,
+    selectedQuick: (QuickFilter) -> Boolean,
+    onQuick: (QuickFilter) -> Unit,
+    onSaved: (SavedSearchDto) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (saved.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(count = saved.size, key = { "dsaved_$it" }) { idx ->
+                    val s = saved[idx]
+                    Pill(
+                        text = s.name,
+                        leadingIcon = Icons.Rounded.Bookmark,
+                        containerColor = Ml.Amber.copy(alpha = 0.14f),
+                        contentColor = Ml.AmberSoft,
+                        onClick = { onSaved(s) },
+                        textStyle = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(count = quick.size, key = { "dquick_${quick[it].label}" }) { idx ->
+                val q = quick[idx]
+                val active = selectedQuick(q)
+                Pill(
+                    text = q.label,
+                    leadingIcon = if (active) Icons.Rounded.Check else null,
+                    containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    onClick = { onQuick(q) },
+                    textStyle = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoverageCard(
+    state: SearchState,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                when {
+                    state.active -> CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                    state.errorCount == 0 -> Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Ml.Mint, modifier = Modifier.size(20.dp))
+                    else -> Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(20.dp))
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = coverageLine(state),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = coverageSubline(state),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                CircleIconButton(
+                    icon = Icons.Rounded.Refresh,
+                    contentDescription = "Повторить поиск",
+                    onClick = onRefresh,
+                    containerColor = Color.Transparent,
+                    tint = MaterialTheme.colorScheme.primary,
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            val fraction = if (state.totalSelected == 0) 0f else (state.sourcesDone.toFloat() / state.totalSelected.toFloat()).coerceIn(0f, 1f)
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth().padding(end = 8.dp).height(5.dp).clip(CircleShape),
+                color = when {
+                    state.active -> MaterialTheme.colorScheme.primary
+                    state.errorCount > 0 -> Ml.Amber
+                    else -> Ml.Mint
+                },
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            )
+            if (state.perSource.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, end = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onToggleExpanded)
+                        .padding(vertical = 6.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (expanded) "Скрыть подробности" else "Подробнее по источникам (${state.perSource.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                AnimatedVisibility(
+                    visible = expanded,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        state.perSource.forEach { src ->
+                            key(src.sourceId) {
+                                SourceStatusRow(src)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun coverageLine(state: SearchState): String {
+    if (state.totalSelected == 0) {
+        return when {
+            state.active -> "Подготовка поиска…"
+            state.finished -> "Источники не выбраны"
+            else -> "Поиск не запущен"
+        }
+    }
+    val found = if (state.items.size >= 240) "показано 240" else "совпадений ${state.items.size}"
+    val errors = if (state.errorCount > 0) " · ошибок ${state.errorCount}" else ""
+    return "Опрошено ${state.sourcesDone} из ${state.totalSelected} · $found$errors"
+}
+
+private fun coverageSubline(state: SearchState): String {
+    val parts = ArrayList<String>()
+    parts.add(state.scope.label)
+    if (state.active) parts.add("ищу по источникам…")
+    if (state.fromCache && state.cachedCount > 0) parts.add("из кэша: ${state.cachedCount}")
+    if (state.indexSize > 0) parts.add("в индексе: ${state.indexSize}")
+    return parts.joinToString(" · ")
+}
+
+@Composable
+private fun SourceStatusRow(src: SourceSearchState) {
+    val tint: Color
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+    val statusText: String
+    when (src.status) {
+        SourceSearchStatus.QUEUED -> {
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+            icon = Icons.Rounded.Schedule
+            statusText = "в очереди"
+        }
+        SourceSearchStatus.SEARCHING -> {
+            tint = MaterialTheme.colorScheme.primary
+            icon = Icons.Rounded.Refresh
+            statusText = "ищу…"
+        }
+        SourceSearchStatus.DONE -> {
+            tint = Ml.Mint
+            icon = Icons.Rounded.CheckCircle
+            statusText = "найдено ${src.found}"
+        }
+        SourceSearchStatus.EMPTY -> {
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+            icon = Icons.Rounded.RemoveCircleOutline
+            statusText = if (src.rejected > 0) "0 совпадений (отклонено ${src.rejected})" else "0 результатов"
+        }
+        SourceSearchStatus.ERROR -> {
+            tint = MaterialTheme.colorScheme.error
+            icon = Icons.Rounded.ErrorOutline
+            statusText = "ошибка"
+        }
+        SourceSearchStatus.UNSUPPORTED -> {
+            tint = Ml.Amber
+            icon = Icons.Rounded.Info
+            statusText = "не поддерживается"
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.padding(top = 1.dp).size(15.dp))
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = src.sourceName,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = " · $statusText",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tint,
+                    maxLines = 1,
+                )
+            }
+            if (src.status == SourceSearchStatus.DONE && (src.rejected > 0 || src.unverified > 0)) {
+                Text(
+                    text = "кандидатов ${src.candidates}: совпало ${src.found}, отклонено ${src.rejected}, не подтверждено ${src.unverified}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (src.isError && !src.message.isNullOrBlank()) {
+                Text(
+                    text = src.message,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero results + relaxations
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun ZeroResultsCard(
+    state: SearchState,
+    tagLabels: Map<String, String>,
+    onRelax: (FilterDto) -> Unit,
+    onOpenSources: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val expr = state.filter.expression(tagLabels, state.query)
+    val relaxList = state.filter.relaxations(tagLabels)
+    val errors = state.perSource.filter { it.isError && !it.message.isNullOrBlank() }
+    val emptySources = state.perSource.filter { it.status == SourceSearchStatus.EMPTY }
+
+    Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.SearchOff, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                }
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text("Ничего не найдено", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = "Проверено источников: ${state.sourcesDone} из ${state.totalSelected}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text("Применённое условие", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = expr,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.height(8.dp))
+            val stats = buildString {
+                append("Совпадений: 0")
+                if (state.rejectedTotal > 0) append(" · отклонено фильтром: ${state.rejectedTotal}")
+                if (state.unverifiedTotal > 0) append(" · не подтверждено: ${state.unverifiedTotal}")
+                if (state.errorCount > 0) append(" · ошибок источников: ${state.errorCount}")
+            }
+            Text(stats, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (emptySources.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Не дали совпадений: ${emptySources.joinToString(", ") { it.sourceName }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (errors.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                errors.take(3).forEach { e ->
+                    Text(
+                        text = "• ${e.sourceName}: ${e.message}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.92f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (errors.size > 3) {
+                    Text(
+                        text = "и ещё ${errors.size - 3} ${pluralSources(errors.size - 3)} с ошибками",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (relaxList.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                Text("Ослабить условие в один тап", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                Spacer(Modifier.height(8.dp))
+                ChipFlow {
+                    relaxList.forEach { r ->
+                        val icon = when (r.kind) {
+                            RelaxKind.REMOVE_EXCLUDE -> Icons.Rounded.RemoveCircleOutline
+                            RelaxKind.ANY_TAG -> Icons.Rounded.Tune
+                            RelaxKind.CLEAR_ALL -> Icons.Rounded.Refresh
+                            else -> Icons.Rounded.Close
+                        }
+                        val primaryChip = r.kind == RelaxKind.CLEAR_ALL
+                        Pill(
+                            text = r.label,
+                            leadingIcon = icon,
+                            containerColor = if (primaryChip) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = if (primaryChip) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            onClick = { onRelax(r.transform(state.filter)) },
+                            textStyle = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onOpenSources) {
+                    Icon(Icons.Rounded.Hub, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Источники")
+                }
+                TextButton(onClick = onRetry) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Повторить поиск")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Saved searches
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun SavedSearchRow(
+    saved: SavedSearchDto,
+    tagLabels: Map<String, String>,
+    onApply: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onApply)
+                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(Ml.Amber.copy(alpha = 0.15f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(19.dp))
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(
+                    text = saved.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = saved.filter.expression(tagLabels, saved.query),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Удалить поиск",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaveSearchDialog(
+    defaultName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(defaultName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Сохранить поиск") },
+        text = {
+            Column {
+                Text(
+                    text = "Название сохранит запрос и все выбранные фильтры.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                BasicTextField(
+                    value = name,
+                    onValueChange = { name = it.take(60) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.fillMaxWidth(),
+                    decorationBox = { inner ->
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            if (name.isEmpty()) {
+                                Text(
+                                    text = "Например, «Исекай без гарема»",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(name) }) { Text("Сохранить") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
+}

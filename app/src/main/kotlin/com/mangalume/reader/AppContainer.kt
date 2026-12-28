@@ -1,0 +1,124 @@
+package com.mangalume.reader
+
+import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
+import coil3.ImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
+import com.mangalume.reader.core.CoreRepository
+import com.mangalume.reader.data.friendlyMessage
+import com.mangalume.reader.sources.ChapterDto
+import com.mangalume.reader.sources.FilterOptionsDto
+import com.mangalume.reader.sources.KotatsuSourcesFacade
+import com.mangalume.reader.sources.NativeFilterRequest
+import com.mangalume.reader.sources.PageDto
+import com.mangalume.reader.sources.SourceDto
+import com.mangalume.reader.sources.SourcePageResult
+import com.mangalume.reader.sources.SourcesFacade
+import com.mangalume.reader.sources.TitleDto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+
+/**
+ * Manual dependency graph for the app (no DI framework).
+ * Created once in [MangaLumeApplication.onCreate].
+ */
+class AppContainer(app: Application) {
+    val application: Application = app
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val prefs: SharedPreferences = app.getSharedPreferences("mangalume_prefs", Context.MODE_PRIVATE)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    val json: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+        coerceInputValues = true
+        isLenient = true
+    }
+
+    val facade: SourcesFacade
+    val facadeError: String?
+    val core: CoreRepository
+    val sourceRepository: SourceRepository
+    val imageLoader: ImageLoader
+    val downloadManager: DownloadManager
+    val searchCoordinator: SearchCoordinator
+
+    init {
+        val pair: Pair<SourcesFacade, String?> = try {
+            KotatsuSourcesFacade(app.applicationContext) to null
+        } catch (t: Throwable) {
+            val message = t.friendlyMessage()
+            UnavailableFacade("Мост источников недоступен: $message") to message
+        }
+        facade = pair.first
+        facadeError = pair.second
+
+        val coreDir = app.filesDir.resolve("core").apply { mkdirs() }
+        core = CoreRepository(json, coreDir.resolve("mangalume.db").absolutePath)
+        core.initSync()
+
+        sourceRepository = SourceRepository(facade, prefs)
+        downloadManager = DownloadManager(app, facade, appScope, json)
+        searchCoordinator = SearchCoordinator(appScope, facade, core, sourceRepository)
+
+        imageLoader = ImageLoader.Builder(app.applicationContext)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { facade.imageHttpClient() }))
+            }
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizeBytes(MEMORY_CACHE_BYTES)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(app.cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(DISK_CACHE_BYTES)
+                    .build()
+            }
+            .crossfade(true)
+            .build()
+
+        if (facadeError == null) {
+            appScope.launch { sourceRepository.load() }
+        }
+    }
+
+    fun clearImageCache() {
+        runCatching { imageLoader.memoryCache?.clear() }
+        runCatching { imageLoader.diskCache?.clear() }
+    }
+
+    companion object {
+        private const val MEMORY_CACHE_BYTES = 40L * 1024L * 1024L
+        private const val DISK_CACHE_BYTES = 200L * 1024L * 1024L
+    }
+}
+
+/** Stand-in facade used only when the parser bridge failed to construct; every call fails readably. */
+private class UnavailableFacade(private val reason: String) : SourcesFacade {
+    private fun fail(): Nothing = throw IllegalStateException(reason)
+
+    override suspend fun listSources(): List<SourceDto> = fail()
+    override suspend fun popular(sourceId: String, page: Int): List<TitleDto> = fail()
+    override suspend fun latest(sourceId: String, page: Int): List<TitleDto> = fail()
+    override suspend fun search(sourceId: String, query: String, nativeFilter: NativeFilterRequest?, page: Int): SourcePageResult = fail()
+    override suspend fun details(sourceId: String, title: TitleDto): TitleDto = fail()
+    override suspend fun chapters(sourceId: String, title: TitleDto): List<ChapterDto> = fail()
+    override suspend fun pages(sourceId: String, chapter: ChapterDto): List<PageDto> = fail()
+    override suspend fun pageUrl(sourceId: String, chapter: ChapterDto, page: PageDto): String = fail()
+    override suspend fun filterOptions(sourceId: String): FilterOptionsDto = fail()
+    override fun imageHttpClient(): OkHttpClient = OkHttpClient.Builder().build()
+    override fun close() = Unit
+}

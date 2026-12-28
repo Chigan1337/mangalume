@@ -1,0 +1,17 @@
+[package]
+name = "mangalume-core"
+version = "0.1.0"
+edition = "2021"
+description = "MangaLume Rust core: SQLite catalog, library, history, saved searches, filter engine and JNI facade"
+publish = false
+
+[lib]
+name = "mangalume_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
