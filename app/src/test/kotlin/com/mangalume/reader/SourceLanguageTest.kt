@@ -165,21 +165,23 @@ class SourceLanguageTest {
     @Test
     fun adultDefaultsAreConsistentAcrossFilterVariants() {
         val adult = SourceRepository.DEFAULT_ADULT_IDS
-        assertEquals(6, adult.size)
+        assertEquals(7, adult.size)
         assertEquals(adult.size, adult.distinct().size)
+        assertEquals("HENCHAN", adult.first())
         val byLang = SourceRepository.DEFAULT_ADULT_IDS_BY_LANGUAGE
         assertTrue(byLang.keys.all { it in SELECTABLE_LANGUAGES })
         for ((lang, ids) in byLang) {
             assertEquals("duplicate adult ids for $lang", ids.size, ids.distinct().size)
             if (lang != "ru") assertTrue("expected adult defaults for $lang", ids.isNotEmpty() || lang in setOf("ja", "ko", "es", "fr", "tr", "ar"))
         }
-        // No verified Russian-language 18+ source exists in the audit.
-        assertTrue(byLang.getValue("ru").isEmpty())
-        // The unfiltered list is covered by the per-language lists (en + other).
-        val covered = (byLang.getValue("en") + byLang.getValue("other")).toSet()
+        // v0.7.0: HENCHAN is the verified Russian-language 18+ default (live search/details/pages work).
+        assertEquals(listOf("HENCHAN"), byLang.getValue("ru"))
+        // The unfiltered list is covered by the per-language lists (en + other + ru).
+        val covered = (byLang.getValue("en") + byLang.getValue("other") + byLang.getValue("ru")).toSet()
         assertTrue(adult.all { it in covered })
         // Russian non-adult defaults must never contain 18+ source types.
         assertFalse("MANGA18" in SourceRepository.DEFAULT_RU_SOURCE_IDS)
         assertFalse("HENCHAN" in SourceRepository.DEFAULT_RU_SOURCE_IDS)
+        assertFalse("HENCHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
     }
 }

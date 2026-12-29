@@ -127,7 +127,7 @@ internal data class AiExamplePrompt(val label: String, val prompt: String)
 /** Example chips: [label] is the short chip caption, [prompt] is the full description inserted into the field. */
 internal val AI_EXAMPLE_PROMPTS = listOf(
     AiExamplePrompt("Мир без мужчин", "манга про то, как в мире почти не осталось мужчин"),
-    AiExamplePrompt("Исекай с оружием", "манга про исекай с оружием, без гарема, атмосферная"),
+    AiExamplePrompt("Исекай с огнестрелом", "манга про исекай с огнестрельным оружием"),
     AiExamplePrompt("Ромком в школе", "лучшие романтические комедии в школе"),
     AiExamplePrompt("Психологическое выживание", "мрачная психологическая манга про выживание, не хоррор"),
     AiExamplePrompt("Злодейка-аристократка", "что-нибудь про злодейку, которая переродилась в аристократку"),
@@ -136,7 +136,7 @@ internal val AI_EXAMPLE_PROMPTS = listOf(
 
 internal val AI_FALLBACK_SUGGESTIONS = listOf(
     "манга про то, как в мире почти не осталось мужчин",
-    "манга про исекай с оружием",
+    "манга про исекай с огнестрельным оружием",
     "лучшие романтические комедии в школе",
     "мрачная психологическая манга про выживание",
 )

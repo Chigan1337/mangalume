@@ -17,17 +17,21 @@ class SourceHealthStoreTest {
 
     @Test
     fun seedMarksAuditVerifiedSourcesHealthy() {
-        assertEquals(402, VerifiedSources.OK_SOURCE_IDS.size)
-        assertEquals(402, VerifiedSources.OK_COUNT)
-        assertEquals(310, VerifiedSources.OK_NON_ADULT_COUNT)
-        assertEquals(92, VerifiedSources.OK_ADULT_COUNT)
-        assertEquals(92, VerifiedSources.OK_ADULT_SOURCE_IDS.size)
-        assertEquals(18, VerifiedSources.OK_RU_COUNT)
-        assertEquals(18, VerifiedSources.OK_RU_SOURCE_IDS.size)
+        assertEquals(404, VerifiedSources.OK_SOURCE_IDS.size)
+        assertEquals(404, VerifiedSources.OK_COUNT)
+        assertEquals(311, VerifiedSources.OK_NON_ADULT_COUNT)
+        assertEquals(93, VerifiedSources.OK_ADULT_COUNT)
+        assertEquals(93, VerifiedSources.OK_ADULT_SOURCE_IDS.size)
+        assertEquals(19, VerifiedSources.OK_RU_COUNT)
+        assertEquals(19, VerifiedSources.OK_RU_SOURCE_IDS.size)
         assertTrue(VerifiedSources.OK_ADULT_SOURCE_IDS.all { it in VerifiedSources.OK_SOURCE_IDS })
         assertTrue(VerifiedSources.OK_RU_SOURCE_IDS.all { it in VerifiedSources.OK_SOURCE_IDS })
         assertTrue("MANGACHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
         assertTrue("SEIMANGA" in VerifiedSources.OK_RU_SOURCE_IDS)
+        assertTrue("YAOICHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
+        assertTrue("HENCHAN" in VerifiedSources.OK_ADULT_SOURCE_IDS)
+        assertFalse("HENCHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
+        assertFalse("HENTAILIB" in VerifiedSources.OK_SOURCE_IDS)
         assertFalse("ALLHENTAI" in VerifiedSources.OK_SOURCE_IDS)
         assertFalse("MANGADEX" in VerifiedSources.OK_SOURCE_IDS)
 

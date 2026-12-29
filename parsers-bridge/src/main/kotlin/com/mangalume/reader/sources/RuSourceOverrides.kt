@@ -1,5 +1,7 @@
 package com.mangalume.reader.sources
 
+import java.util.Locale
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.ResponseBody.Companion.toResponseBody
 
@@ -47,13 +49,58 @@ object RuSourceOverrides {
     }
 
     /**
-     * Adds the missing `Referer` to requests hitting [CDNLIBS_HOST]; everything else (and requests that already
-     * carry a Referer) passes through untouched.
+     * Grouple hosts (v0.7.0): the new Grouple front-end answers **404** to `/list`, search and details unless
+     * `Referer` points to the same host root. The bundled MintMangaParser adds that header in its own
+     * `getRequestHeaders()`, but the shared OkHttp client never installs the parser as an interceptor, so the
+     * requests arrived without it (the same root cause as the LibSocial `Site-Id`). With
+     * `Referer: https://<host>/` lists/search/details return 200.
+     */
+    internal fun groupleRefererFor(host: String): String? {
+        val h = host.lowercase(Locale.ROOT)
+        val exact = h == "web.usagi.one" || h == "3.readmanga.ru" || h == "mintmanga.live" || h == "mintmanga.com"
+        val suffix = h.endsWith(".allhen.online") || h.endsWith(".mintmanga.one")
+        return if (exact || suffix) "https://$h/" else null
+    }
+
+    /** Referer override for [host]: cdnlibs hosts get the shared allowlisted referer, Grouple hosts their own root. */
+    internal fun refererForHost(host: String): String? = when {
+        host.equals(CDNLIBS_HOST, ignoreCase = true) -> CDNLIBS_REFERER
+        else -> groupleRefererFor(host)
+    }
+
+    /**
+     * Adds the missing `Referer` to requests hitting [CDNLIBS_HOST] or a Grouple host; everything else (and
+     * requests that already carry a Referer) passes through untouched.
      */
     fun refererInterceptor(): Interceptor = Interceptor { chain ->
         val request = chain.request()
-        if (request.url.host.equals(CDNLIBS_HOST, ignoreCase = true) && request.header("Referer") == null) {
-            return@Interceptor chain.proceed(request.newBuilder().header("Referer", CDNLIBS_REFERER).build())
+        if (request.header("Referer") == null) {
+            val referer = refererForHost(request.url.host)
+            if (referer != null) {
+                return@Interceptor chain.proceed(request.newBuilder().header("Referer", referer).build())
+            }
+        }
+        chain.proceed(request)
+    }
+
+    /**
+     * v0.7.0: the Grouple new engine no longer accepts the legacy `?mtr=1` reader parameter that the bundled
+     * parser appends when building chapter page URLs — `.../vol1/2?mtr=1` answers 404 while `.../vol1/2`
+     * returns 200 (new-engine HTML with `window.__PAGE_DATA__`). Removes `mtr` on Grouple hosts only;
+     * other query parameters and non-Grouple URLs are preserved.
+     */
+    internal fun cleanGroupleUrl(url: HttpUrl): HttpUrl =
+        if (groupleRefererFor(url.host) != null && url.queryParameterNames.contains("mtr")) {
+            url.newBuilder().removeAllQueryParameters("mtr").build()
+        } else {
+            url
+        }
+
+    fun groupleReaderQueryInterceptor(): Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val cleaned = cleanGroupleUrl(request.url)
+        if (cleaned != request.url) {
+            return@Interceptor chain.proceed(request.newBuilder().url(cleaned).build())
         }
         chain.proceed(request)
     }

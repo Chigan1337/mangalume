@@ -7,9 +7,12 @@ package com.mangalume.reader
  * - OK_SOURCE_IDS: every audit entry with status OK (399), plus Russian deep-check WORKS
  *   entries that failed the single popular probe but passed the full deep check (MANGACHAN),
  *   plus v0.4.0 live-probed Russian sources made usable by the `api.cdnlibs.org` Referer /
- *   Site-Id / summary-shim fixes (MANGALIB, YAOILIB — see docs/RU_SOURCES.md).
- * - OK_RU_SOURCE_IDS: OK entries whose locale is Russian, plus deep-check/live additions.
- * - OK_ADULT_SOURCE_IDS: OK entries flagged isAdult in the audit.
+ *   Site-Id / summary-shim fixes (MANGALIB, YAOILIB — see docs/RU_SOURCES.md),
+ *   plus v0.7.0 live-probed Russian additions: YAOICHAN (non-adult, all operations WORKS) and
+ *   HENCHAN (18+; search/details/pages work, list endpoints are under site maintenance — live search only).
+ * - OK_RU_SOURCE_IDS: OK entries whose locale is Russian, plus deep-check/live additions (non-adult only,
+ *   so adult Russian sources never leak into the default first-run selection).
+ * - OK_ADULT_SOURCE_IDS: OK entries flagged isAdult in the audit (including HENCHAN, 18+ Russian).
  */
 object VerifiedSources {
     const val AUDIT_TESTED: Int = 1015
@@ -18,13 +21,14 @@ object VerifiedSources {
     const val AUDIT_OK_ADULT: Int = 92
     const val AUDIT_OK_RU: Int = 15
 
-    /** Total verified ids in [OK_SOURCE_IDS] (audit OK + deep-check WORKS + v0.4.0 LibSocial additions). */
-    const val OK_COUNT: Int = 402
-    const val OK_NON_ADULT_COUNT: Int = 310
-    const val OK_ADULT_COUNT: Int = 92
-    const val OK_RU_COUNT: Int = 18
+    /** Total verified ids in [OK_SOURCE_IDS] (audit OK + deep-check WORKS + v0.4.0 LibSocial + v0.7.0 RU additions). */
+    const val OK_COUNT: Int = 404
+    const val OK_NON_ADULT_COUNT: Int = 311
+    const val OK_ADULT_COUNT: Int = 93
+    const val OK_RU_COUNT: Int = 19
     const val DEEP_WORKS_ADDED: Int = 1
     const val V04_LIBSOCIAL_ADDED: Int = 2
+    const val V07_RU_ADDED: Int = 2
 
     val OK_SOURCE_IDS: Set<String> = setOf(
         "AINZSCANS", "ALLMANGA", "ANZMANGASHD", "APOLL_COMICS", "AQUAMANGA", "ARABTOONS",
@@ -39,7 +43,7 @@ object VerifiedSources {
         "ENTHUNDERSCANS", "EUPHORIASCAN", "EXHENTAI", "EZMANGA", "FENRIR_REALM", "FLAMECOMICS",
         "FURYOSOCIETY", "GAIATOON", "GALAXSCANS", "GDSCANS", "GEASSCOMICS", "GEDECOMIX",
         "GOURMETSCANS", "GRABBER", "GUYACUBARI", "HACHIRUMI", "HANMAN18", "HECKSCANS",
-        "HENTAI20", "HENTAI3", "HENTAI3ZCC", "HENTAICROT", "HENTAIENVY", "HENTAIERA",
+        "HENCHAN", "HENTAI20", "HENTAI3", "HENTAI3ZCC", "HENTAICROT", "HENTAIENVY", "HENTAIERA",
         "HENTAIFORCE", "HENTAIFOX", "HENTAINEXUS", "HENTAIORIGINES", "HENTAIPAW", "HENTAIREADER",
         "HENTAISEASON", "HENTAISLAYER", "HENTAITOKYO", "HENTAIUKR", "HENTAIXYURI", "HENTALK",
         "HIVECOMIC", "HIZOMANGA", "HMANGABAT", "HOLOEARTH", "HONEYMANGA", "IKIRU",
@@ -91,7 +95,7 @@ object VerifiedSources {
         "XCOMIC_FR", "XCOMIC_HU", "XCOMIC_ID", "XCOMIC_IT", "XCOMIC_JA", "XCOMIC_KO",
         "XCOMIC_MN", "XCOMIC_PL", "XCOMIC_PT", "XCOMIC_PT_BR", "XCOMIC_RO", "XCOMIC_RU",
         "XCOMIC_TH", "XCOMIC_TR", "XCOMIC_UK", "XCOMIC_VI", "XCOMIC_ZH", "XCOMIC_ZH_HK",
-        "XIUTAKU", "XMANHWA", "XOXOCOMICS", "XSANOMANGA", "YAKSHACOMICS", "YAOILIB", "YAOIMANGAONLINE",
+        "XIUTAKU", "XMANHWA", "XOXOCOMICS", "XSANOMANGA", "YAKSHACOMICS", "YAOICHAN", "YAOILIB", "YAOIMANGAONLINE",
         "YCSCAN", "YKMH", "YOKAITEAM", "YURILAB", "YURIMOONSUB", "YURIONAIR",
         "YURIONLINE", "ZENMANGA", "ZINMANGA", "ZLIBRARY",
     )
@@ -99,13 +103,13 @@ object VerifiedSources {
     val OK_RU_SOURCE_IDS: Set<String> = setOf(
         "COMX", "DESUME", "MANGABALL_RU", "MANGABUFF", "MANGACHAN", "MANGALIB", "MANGAPLUSPARSER_RU",
         "READMANGA_RU", "REMANGA", "SEIMANGA", "SELFMANGA", "SENKURO", "TOMILOLIB",
-        "TWOKINDS_RU", "WAMANGA", "XCOMIC_RU", "YAOILIB", "ZENMANGA",
+        "TWOKINDS_RU", "WAMANGA", "XCOMIC_RU", "YAOICHAN", "YAOILIB", "ZENMANGA",
     )
 
     val OK_ADULT_SOURCE_IDS: Set<String> = setOf(
         "ARABTOONS", "ASMHENTAI", "BYMICHIBY", "CAFECOMYAOI", "CAT_300", "CGBUM",
         "COCOMIC", "DECADENCESCANS", "DOJING", "DOUJIN69", "DOUJINZA", "ECCHIDOUJIN",
-        "EUPHORIASCAN", "EXHENTAI", "GEDECOMIX", "HACHIRUMI", "HANMAN18", "HENTAI20",
+        "EUPHORIASCAN", "EXHENTAI", "GEDECOMIX", "HACHIRUMI", "HANMAN18", "HENCHAN", "HENTAI20",
         "HENTAI3", "HENTAI3ZCC", "HENTAICROT", "HENTAIENVY", "HENTAIERA", "HENTAIFORCE",
         "HENTAIFOX", "HENTAINEXUS", "HENTAIORIGINES", "HENTAIPAW", "HENTAIREADER", "HENTAISEASON",
         "HENTAISLAYER", "HENTAITOKYO", "HENTAIUKR", "HENTAIXYURI", "HENTALK", "IMHENTAI",

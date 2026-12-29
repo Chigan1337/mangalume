@@ -325,8 +325,8 @@ class AiSearchController(
             if (!isCurrent(id)) return
 
             val adultSourceIds = if (adultAllowed) emptySet() else loadAdultSourceIds()
-            // Concrete works recalled by the LLM: up to 12 search names for the top 6 candidates, plus all
-            // known names of the same candidates used to fuzzy-match resolved catalog/source/web titles.
+            // Concrete works recalled by the LLM: up to 20 search names for the top 10 candidates, plus all
+            // known names (up to 40) of the same candidates used to fuzzy-match resolved catalog/source/web titles.
             val titleQueries = candidateSearchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_NAMES)
             val titleMatchNames = candidateMatchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_MATCH_NAMES)
 
@@ -384,6 +384,53 @@ class AiSearchController(
                         )
                     }
                 }
+            }
+
+            // Lazy description enrichment: ranks the current pool, fetches full details for up to 40 pooled
+            // titles (AI_TITLE matches first, then top-ranked titles with missing/short description), merges
+            // them into the pool under the same keys and persists the enriched titles to the local catalog
+            // (preserveEnriched = true) so future searches reuse the descriptions. Never throws for details
+            // errors and never penalises source health.
+            suspend fun enrichPoolDescriptions() {
+                if (!isCurrent(id)) return
+                val ranked = AiRanking.rankLocalTitles(poolSnapshot(), plan, rawQuery, tags)
+                if (ranked.isEmpty()) return
+                val knownSources = sources.state.value.sources.map { it.id }.toSet()
+                val visible = ranked.filter { item ->
+                    val t = item.title
+                    t.sourceId.isNotBlank() && (knownSources.isEmpty() || t.sourceId in knownSources) &&
+                        isTitleVisible(t, adultAllowed, adultSourceIds)
+                }
+                val targets = AiRanking.selectDescriptionEnrichmentTargets(
+                    ranked = visible,
+                    maxAiTitles = AI_ENRICH_MAX_AI_TITLES,
+                    maxTotal = AI_ENRICH_MAX_TARGETS,
+                )
+                if (targets.isEmpty() || !isCurrent(id)) return
+                val fetched = fetchTitleDetails(id, targets)
+                if (fetched.isEmpty() || !isCurrent(id)) return
+                val updated = ArrayList<TitleDto>(fetched.size)
+                synchronized(poolLock) {
+                    for ((key, details) in fetched) {
+                        val current = pool[key] ?: continue
+                        val merged = mergeEnrichedTitle(current.title, details)
+                        if (merged == current.title) continue
+                        pool[key] = current.copy(title = merged)
+                        updated.add(merged)
+                    }
+                }
+                if (updated.isEmpty()) return
+                val toIndex = updated.filter { isTitleVisible(it, adultAllowed, adultSourceIds) }
+                if (toIndex.isNotEmpty()) {
+                    try {
+                        withContext(Dispatchers.IO) { core.catalogIndex(toIndex, preserveEnriched = true) }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        // Catalog persistence is best-effort; the in-memory pool is already enriched.
+                    }
+                }
+                publishProvisional()
             }
 
             publishProvisional()
@@ -471,7 +518,21 @@ class AiSearchController(
                     publishProvisional()
                 }
 
-                // The live fan-out is bounded (one wave, 8 sources, 4.5 s per source, 7 s budget).
+                // LAZY DESCRIPTION ENRICHMENT: the local catalog stores almost no plot descriptions, so the
+                // ranking/synthesis LLM cannot judge plot from them. Fetch full details for the pooled titles
+                // (AI_TITLE matches first, then top-ranked candidates) in the background while the live fan-out
+                // and web research finish; bounded to <= 5 s worst case and fully failure-tolerant.
+                val enrichmentDeferred = async {
+                    try {
+                        enrichPoolDescriptions()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        // Best-effort: the unenriched pool stays valid and the search continues.
+                    }
+                }
+
+                // The live fan-out is bounded (one wave, 12 sources, 4.5 s per source, 8.5 s budget).
                 liveDeferred.await()
                 liveDone.set(true)
                 publishProvisional()
@@ -528,9 +589,12 @@ class AiSearchController(
                     }
                 }
 
-                // Final local ranking over catalog + live + web-resolved titles.
+                // Wait for lazy description enrichment (already running in parallel with live/web waits),
+                // then run the final local ranking over enriched catalog + live + web-resolved titles.
+                enrichmentDeferred.await()
+                if (!isCurrent(id)) return@coroutineScope
                 val rankedLocal = AiRanking.rankLocalTitles(poolSnapshot(), plan, rawQuery, tags)
-                // Guarantee that every AI_TITLE match (up to 12) reaches synthesis and the fallback list,
+                // Guarantee that every AI_TITLE match (up to 20) reaches synthesis and the fallback list,
                 // then fill the rest with top-ranked local candidates.
                 val rankedForSynthesis = prioritizeAiTitleMatches(rankedLocal, AI_TITLE_LLM_ENSURE)
                 val matchedWebByLocalKey = HashMap<String, MutableList<WebMention>>()
@@ -608,7 +672,7 @@ class AiSearchController(
                         }
                     }
                     val ratingsDeferred = async {
-                        loadRatings(rankedForSynthesis.take(40).map { it.title })
+                        loadRatings(rankedForSynthesis.take(AI_RATINGS_LIMIT).map { it.title })
                     }
                     ranking = rankDeferred.await()
                     ratings = ratingsDeferred.await()
@@ -676,7 +740,7 @@ class AiSearchController(
 
     /**
      * Resolves the LLM's recalled concrete works against the local catalog: one include-tag-free FTS query
-     * per candidate name (up to 12, NO includeTags). Hits fuzzy-matching a candidate become [AiOrigin.AI_TITLE];
+     * per candidate name (up to 20, NO includeTags). Hits fuzzy-matching a candidate become [AiOrigin.AI_TITLE];
      * other hits are kept as ordinary [AiOrigin.CATALOG] candidates. Never throws for core errors.
      */
     private suspend fun resolveTitleCandidatesCatalog(
@@ -734,7 +798,7 @@ class AiSearchController(
     }
 
     /**
-     * Resolves the top 2-3 candidate names against up to 6 enabled visible healthy sources (pinned first),
+     * Resolves the top 4 candidate names against up to 8 enabled visible healthy sources (pinned first),
      * using plain text search without tag filters. Only titles fuzzy-matching a candidate work are returned,
      * always marked [AiOrigin.AI_TITLE]. Failures/timeouts are skipped silently (no health penalties).
      */
@@ -851,12 +915,20 @@ class AiSearchController(
         return aiTitles + ranked.filter { it.title.key !in aiKeys }
     }
 
+    /** Appends the explicit FTS5 prefix marker `*` to every token of a stemmed term («огнестрельн оруж» -> «огнестрельн* оруж*»). */
+    private fun starredStems(term: String): String =
+        term.split(' ').filter { it.isNotBlank() }.joinToString(" ") { "$it*" }
+
     /**
-     * Secondary semantic catalog retrieval:
+     * Local catalog retrieval with fallbacks for maximum recall:
      *  Pass 1 (unconditional): FTS over title-candidate names (so recalled works are never crowded out);
-     *  Pass 2: FTS over plot keywords + plan queries/title hints/keywords, with excludeTags only (includeTags
-     *          must not block semantic matches; ranking scores tags separately);
-     *  Pass 3: popular tag browse fallback only when semantic/title recall is tiny (< 6).
+     *  Pass 2: FTS over plot keywords + plan queries/title hints/keywords, excludeTags only;
+     *  Pass 2b: EXPLICIT FTS5 prefix queries built from stemmed terms («огнестрельн* оруж*» matches
+     *           «огнестрельное оружие» / «огнестрельным оружием») plus individual starred plot-keyword
+     *           stems (bounded), so inflected Russian forms match without relaxing ordinary search;
+     *  Pass 3: tag browse (always when the plan has include tags): combined top include tags + one pass
+     *           per top include tag, excludeTags only, CATALOG origin (ranking scores tags separately).
+     * Include tags are never applied as hard filters on FTS passes.
      */
     private suspend fun runCatalogStage(
         id: Long,
@@ -869,10 +941,22 @@ class AiSearchController(
         val collected = LinkedHashMap<String, TitleDto>()
         // FTS passes apply only excludeTags + relevance; includeTags are applied by ranking, not by filtering.
         val ftsFilter = FilterDto(excludeTags = plan.excludeTags.distinct(), sort = "relevance")
+        val queried = HashSet<String>()
+
+        fun addTitles(items: List<TitleDto>?) {
+            items?.forEach { title ->
+                if (title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds)) {
+                    collected.putIfAbsent(title.key, title)
+                }
+            }
+        }
 
         suspend fun runFts(terms: List<String>, limit: Int) {
             for (term in terms) {
                 if (!isCurrent(id)) return
+                val norm = normalizeWebTitle(term)
+                val key = if ('*' in term) "$norm*" else norm
+                if (key.isNotEmpty() && !queried.add(key)) continue
                 val response = try {
                     withContext(Dispatchers.IO) {
                         core.catalogSearch(
@@ -888,11 +972,7 @@ class AiSearchController(
                 } catch (_: Throwable) {
                     null
                 }
-                response?.items?.forEach { title ->
-                    if (title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds)) {
-                        collected.putIfAbsent(title.key, title)
-                    }
-                }
+                addTitles(response?.items)
             }
         }
 
@@ -900,34 +980,55 @@ class AiSearchController(
         val titleTerms = candidateSearchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_NAMES)
         runFts(titleTerms, CATALOG_TITLE_LIMIT)
 
-        // Pass 2: plot keywords + plan queries / title hints / extracted keywords (semantic FTS).
+        // Pass 2: plot keywords + plan queries / title hints / extracted keywords (plain semantic FTS).
         val semanticTerms = dedupeSearchTerms(
             plan.plotKeywords + AiIntentParser.catalogSearchTerms(plan, rawQuery),
             max = AI_SEMANTIC_TERMS_MAX,
         )
         runFts(semanticTerms, CATALOG_PAGE_LIMIT)
 
-        // Pass 3: tag-based browse fallback, only when title + semantic FTS recall is still tiny.
-        if (collected.size < AI_TAG_FALLBACK_THRESHOLD && plan.includeTags.isNotEmpty() && isCurrent(id)) {
-            val browseFilter = FilterDto(
-                includeTags = plan.includeTags.take(3),
-                excludeTags = plan.excludeTags.distinct(),
-                tagMode = "any",
-                sort = if (plan.sort == "relevance") "rating" else AiIntentParser.normalizeSort(plan.sort),
-            )
-            val response = try {
-                withContext(Dispatchers.IO) {
-                    core.catalogSearch("", browseFilter, CATALOG_BROWSE_LIMIT, 0, includeAdult = adultAllowed)
+        // Pass 2b: stemmed terms with explicit FTS5 prefix syntax (opt-in `stem*`), plus individual
+        // significant plot-keyword stems (bounded) for extra recall on inflected forms.
+        val stemmedTerms = AiIntentParser.stemmedSearchTerms(plan, rawQuery)
+            .map { starredStems(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(AI_STEMMED_TERMS_MAX)
+        runFts(stemmedTerms, CATALOG_PAGE_LIMIT)
+        val plotStemTokens = AiIntentParser.extractKeywords(plan.plotKeywords.joinToString(" "))
+            .map { AiIntentParser.russianStemToken(it) }
+            .filter { it.length >= 3 }
+            .distinct()
+            .take(AI_PLOT_STEM_TOKENS_MAX)
+            .map(::starredStems)
+        runFts(plotStemTokens, CATALOG_PAGE_LIMIT)
+
+        // Pass 3: tag browse, always when the plan has include tags. Local SQLite is fast, so besides the
+        // combined top-3-tags browse we also browse each of the top include tags separately.
+        if (plan.includeTags.isNotEmpty() && isCurrent(id)) {
+            val browseSort = if (plan.sort == "relevance") "rating" else AiIntentParser.normalizeSort(plan.sort)
+            val topTags = plan.includeTags.distinct().take(3)
+            val browseTagSets = listOf(topTags) + topTags.map { listOf(it) }
+            val seenTagSets = HashSet<List<String>>()
+            for (tagSet in browseTagSets) {
+                if (!isCurrent(id)) break
+                if (tagSet.isEmpty() || !seenTagSets.add(tagSet)) continue
+                val browseFilter = FilterDto(
+                    includeTags = tagSet,
+                    excludeTags = plan.excludeTags.distinct(),
+                    tagMode = "any",
+                    sort = browseSort,
+                )
+                val response = try {
+                    withContext(Dispatchers.IO) {
+                        core.catalogSearch("", browseFilter, CATALOG_BROWSE_LIMIT, 0, includeAdult = adultAllowed)
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    null
                 }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (_: Throwable) {
-                null
-            }
-            response?.items?.forEach { title ->
-                if (title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds)) {
-                    collected.putIfAbsent(title.key, title)
-                }
+                addTitles(response?.items)
             }
         }
 
@@ -1105,6 +1206,52 @@ class AiSearchController(
         }
     }
 
+    /**
+     * Fetches full details for [targets] concurrently (6 at a time, 2.8 s per call, 5 s overall budget).
+     * Returns key -> details for calls that completed in time; errors/timeouts are swallowed silently and
+     * never recorded in the health store. Cancellation is rethrown.
+     *
+     * The per-title calls are launched in the controller [scope] (not as children of the caller) so a
+     * slow source that ignores cancellation cannot hold the search past the 5 s budget: after the budget
+     * the caller stops waiting and the remaining jobs are cancelled (in-flight blocking IO finishes on its
+     * own and its result is discarded because [isCurrent] is checked before publishing).
+     */
+    private suspend fun fetchTitleDetails(
+        id: Long,
+        targets: List<TitleDto>,
+    ): Map<String, TitleDto> {
+        if (targets.isEmpty() || !isCurrent(id)) return emptyMap()
+        val found = ConcurrentHashMap<String, TitleDto>()
+        val permits = Semaphore(AI_ENRICH_CONCURRENCY)
+        val jobs = ArrayList<Job>(targets.size)
+        for (base in targets) {
+            jobs.add(
+                scope.launch {
+                    try {
+                        if (!isCurrent(id)) return@launch
+                        permits.withPermit {
+                            if (!isCurrent(id)) return@withPermit
+                            val details = withTimeoutOrNull(AI_ENRICH_PER_CALL_MS) {
+                                withContext(Dispatchers.IO) { facade.details(base.sourceId, base) }
+                            } ?: return@withPermit
+                            if (isCurrent(id)) found.putIfAbsent(base.key, details)
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        // Details fetch is best-effort; source failures/timeouts are ignored silently.
+                    }
+                }
+            )
+        }
+        try {
+            withTimeoutOrNull(AI_ENRICH_BUDGET_MS) { jobs.joinAll() }
+        } finally {
+            jobs.forEach { if (it.isActive) runCatching { it.cancel() } }
+        }
+        return found.toMap()
+    }
+
     // ------------------------------------------------------------------ cache / tags / small helpers
 
     private suspend fun resolveTags(provided: List<TagInfo>): List<TagInfo> {
@@ -1207,37 +1354,47 @@ class AiSearchController(
     }
 
     companion object {
-        // The gateway counts reasoning tokens inside max_tokens: high-effort plans need ~4.2k completion
-        // tokens (3.9k reasoning + JSON), so 8000 avoids finish_reason="length" with empty content.
-        const val PLAN_TIMEOUT_MS: Long = 30_000L
-        const val RANKING_TIMEOUT_MS: Long = 20_000L
-        const val PLAN_MAX_TOKENS: Int = 8000
-        const val RANKING_MAX_TOKENS: Int = 6500
+        // The gateway counts reasoning tokens inside max_tokens: live probes of the 8-12 title-candidate plan
+        // prompt took 18-23 s and up to ~7k completion tokens (reasoning + JSON), so 10000 tokens / 40 s
+        // avoid finish_reason="length" with empty content while keeping headroom.
+        const val PLAN_TIMEOUT_MS: Long = 40_000L
+        const val RANKING_TIMEOUT_MS: Long = 30_000L
+        const val PLAN_MAX_TOKENS: Int = 10000
+        const val RANKING_MAX_TOKENS: Int = 9000
 
-        const val CATALOG_PAGE_LIMIT: Int = 60
-        const val CATALOG_BROWSE_LIMIT: Int = 60
+        const val CATALOG_PAGE_LIMIT: Int = 80
+        const val CATALOG_BROWSE_LIMIT: Int = 80
 
-        /** LLM title-candidate resolution: up to 6 candidates, 12 search names, 30 catalog hits per name. */
-        const val CATALOG_TITLE_LIMIT: Int = 30
-        const val AI_TITLE_MAX_CANDIDATES: Int = 6
-        const val AI_TITLE_MAX_NAMES: Int = 12
-        const val AI_TITLE_MAX_MATCH_NAMES: Int = 24
-        const val AI_SEMANTIC_TERMS_MAX: Int = 12
-        const val AI_TAG_FALLBACK_THRESHOLD: Int = 6
-        const val AI_TITLE_LLM_ENSURE: Int = 12
+        /** LLM title-candidate resolution: up to 10 candidates, 20 search names, 40 catalog hits per name. */
+        const val CATALOG_TITLE_LIMIT: Int = 40
+        const val AI_TITLE_MAX_CANDIDATES: Int = 10
+        const val AI_TITLE_MAX_NAMES: Int = 20
+        const val AI_TITLE_MAX_MATCH_NAMES: Int = 40
+        const val AI_SEMANTIC_TERMS_MAX: Int = 14
+        const val AI_STEMMED_TERMS_MAX: Int = 6
+        const val AI_PLOT_STEM_TOKENS_MAX: Int = 6
+        const val AI_TITLE_LLM_ENSURE: Int = 20
+        const val AI_RATINGS_LIMIT: Int = 48
 
-        /** Live resolution of LLM title candidates: 3 names x up to 6 sources, 6 concurrent, 3.5 s/call, 5 s budget. */
-        const val AI_TITLE_LIVE_SOURCES: Int = 6
-        const val AI_TITLE_LIVE_NAMES: Int = 3
+        /** Live resolution of LLM title candidates: 4 names x up to 8 sources, 6 concurrent, 3.5 s/call, 6 s budget. */
+        const val AI_TITLE_LIVE_SOURCES: Int = 8
+        const val AI_TITLE_LIVE_NAMES: Int = 4
         const val AI_TITLE_LIVE_CONCURRENCY: Int = 6
         const val AI_TITLE_LIVE_PER_CALL_MS: Long = 3_500L
-        const val AI_TITLE_LIVE_BUDGET_MS: Long = 5_000L
+        const val AI_TITLE_LIVE_BUDGET_MS: Long = 6_000L
 
-        /** Live fan-out: one wave of 8 sources, 4.5 s per source, 7 s overall budget. */
-        const val AI_LIVE_SOURCES: Int = 8
+        /** Lazy details fetch before final ranking: <= 40 titles, 6 concurrent, 2.8 s/call, 5 s overall budget. */
+        const val AI_ENRICH_MAX_AI_TITLES: Int = 20
+        const val AI_ENRICH_MAX_TARGETS: Int = 40
+        const val AI_ENRICH_CONCURRENCY: Int = 6
+        const val AI_ENRICH_PER_CALL_MS: Long = 2_800L
+        const val AI_ENRICH_BUDGET_MS: Long = 5_000L
+
+        /** Live fan-out: one wave of 12 sources, 4.5 s per source, 8.5 s overall budget. */
+        const val AI_LIVE_SOURCES: Int = 12
         const val AI_LIVE_CONCURRENCY: Int = 8
         const val AI_LIVE_PER_SOURCE_TIMEOUT_MS: Long = 4_500L
-        const val AI_LIVE_BUDGET_MS: Long = 7_000L
+        const val AI_LIVE_BUDGET_MS: Long = 8_500L
         const val SOURCES_WAIT_MS: Long = 2_500L
 
         /** Resolving web-discovered titles against enabled sources: 4 titles x 4 sources, 4 s budget. */

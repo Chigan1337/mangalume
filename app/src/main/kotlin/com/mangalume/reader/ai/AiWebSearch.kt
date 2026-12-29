@@ -679,8 +679,8 @@ class AiWebResearcher(
 
     /**
      * Builds the concurrent web-probe list. Concrete works recalled by the LLM ([AiSearchPlan.titleCandidates])
-     * are searched by title first (AniList x2, Shikimori x2, Jikan, Wikipedia, Bing); the thematic tag query is
-     * kept only as a low-priority extra (AniList, max 3 calls total) or as the fallback when nothing was recalled.
+     * are searched by title first (AniList x3, Shikimori x3, Jikan, Wikipedia, Bing); the thematic tag query is
+     * kept only as a low-priority extra (AniList, max 4 calls total) or as the fallback when nothing was recalled.
      * Bing/DuckDuckGo always search the raw user description first.
      */
     internal fun buildTasks(
@@ -695,9 +695,9 @@ class AiWebResearcher(
         val candidates = plan.titleCandidates
             .filter { it.title.isNotBlank() || it.altTitles.any { alt -> alt.isNotBlank() } }
             .take(MAX_TITLE_CANDIDATES)
-        val topCandidates = candidates.take(2)
+        val topCandidates = candidates
 
-        // --- AniList: exact title searches for recalled works first; thematic tag query only as an extra (max 3 calls).
+        // --- AniList: exact title searches for recalled works first; thematic tag query only as an extra (max 4 calls).
         val aniFilter = AiWebMappings.aniListFilter(plan.includeTags, plan.excludeTags)
         var aniCalls = 0
         val seenAni = HashSet<String>()
@@ -928,8 +928,8 @@ class AiWebResearcher(
         const val TOTAL_BUDGET_MS: Long = 9_500L
         const val MAX_MERGED_MENTIONS: Int = 32
 
-        private const val MAX_TITLE_CANDIDATES: Int = 2
-        private const val MAX_ANILIST_TASKS: Int = 3
+        private const val MAX_TITLE_CANDIDATES: Int = 3
+        private const val MAX_ANILIST_TASKS: Int = 4
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private const val BROWSER_UA =
@@ -995,11 +995,33 @@ fun titleMatchTokens(raw: String): Set<String> =
     normalizeTitleSpaced(raw).split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
 
 /**
+ * Positional prefix rule for short single-word work names («GATE», «Врата»): the one-word name (>= 4 chars)
+ * must equal the VERY FIRST word of the other title (stop words included, so «The New Gate» never matches
+ * «Gate») and the other title must have at least two more words («Gate 0: …», «GATE: Where the JSDF Fought»,
+ * «Врата: Там бьются наши воины»). Two-word titles («Врата Штейна») and mid-title occurrences
+ * («Steins;Gate 0») are rejected.
+ */
+private fun singleWordPrefixMatch(spacedA: String, spacedB: String): Boolean {
+    val a = spacedA.split(' ')
+    val b = spacedB.split(' ')
+    return singleWordStartsTitle(a, b) || singleWordStartsTitle(b, a)
+}
+
+private fun singleWordStartsTitle(single: List<String>, other: List<String>): Boolean {
+    if (single.size != 1) return false
+    val word = single[0]
+    if (word.length < 4 || other.size < 3) return false
+    return other[0] == word
+}
+
+/**
  * Fuzzy comparison of two work titles:
  *  - exact equality after normalization (case/punctuation/ё/spacing insensitive);
  *  - containment when the shorter compact key is at least 6 characters (e.g. «Конец света» in «Конец света для гарема»);
+ *  - short single-word prefix: a >= 4-char one-word title equal to the first word of a title with >= 3 words
+ *    (e.g. «GATE» matches «GATE: Where the JSDF Fought», «Врата» matches «Врата: Там бьются наши воины»);
  *  - token overlap: >= 2 shared significant tokens AND containment >= 0.75, or Jaccard >= 0.75.
- * Sharing one generic word («Гарем», «World», «The End») is never enough.
+ * Sharing one generic word in the middle of a title («Гарем», «World», «The End») is never enough.
  */
 fun titleStringsMatch(a: String, b: String): Boolean {
     val compactA = normalizeWebTitle(a)
@@ -1011,6 +1033,7 @@ fun titleStringsMatch(a: String, b: String): Boolean {
     val spacedA = normalizeTitleSpaced(a)
     val spacedB = normalizeTitleSpaced(b)
     if (spacedA.isNotEmpty() && spacedA == spacedB) return true
+    if (singleWordPrefixMatch(spacedA, spacedB)) return true
     val tokensA = spacedA.split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
     val tokensB = spacedB.split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
     if (tokensA.isEmpty() || tokensB.isEmpty()) return false
@@ -1074,8 +1097,8 @@ fun candidateCyrillicName(candidate: AiTitleCandidate): String? {
  */
 fun candidateSearchNames(
     candidates: List<AiTitleCandidate>,
-    maxCandidates: Int = 6,
-    maxNames: Int = 12,
+    maxCandidates: Int = 10,
+    maxNames: Int = 20,
 ): List<String> {
     if (candidates.isEmpty() || maxCandidates <= 0 || maxNames <= 0) return emptyList()
     val out = ArrayList<String>()
@@ -1122,8 +1145,8 @@ fun candidateSearchNames(
 /** All known names (primary + alt titles) of the top [maxCandidates] LLM title candidates, deduped, capped. */
 fun candidateMatchNames(
     candidates: List<AiTitleCandidate>,
-    maxCandidates: Int = 6,
-    maxNames: Int = 24,
+    maxCandidates: Int = 10,
+    maxNames: Int = 40,
 ): List<String> {
     if (candidates.isEmpty() || maxCandidates <= 0 || maxNames <= 0) return emptyList()
     val out = ArrayList<String>()
@@ -1164,7 +1187,7 @@ fun liveResolutionNames(candidates: List<AiTitleCandidate>, language: String, ma
     if (candidates.isEmpty() || maxNames <= 0) return emptyList()
     val top = candidates
         .filter { it.title.isNotBlank() || it.altTitles.any { alt -> alt.isNotBlank() } }
-        .take(3)
+        .take(maxNames)
     if (top.isEmpty()) return emptyList()
     val lang = language.trim().lowercase(Locale.ROOT)
     val preferCyrillic = lang.startsWith("ru")
@@ -1186,7 +1209,7 @@ fun liveResolutionNames(candidates: List<AiTitleCandidate>, language: String, ma
     }
     top.forEach { add(localizedName(it)) }
     if (out.size < maxNames) {
-        val extraNames = orderNamesForLanguage(candidateSearchNames(candidates, 6, maxNames * 3), language)
+        val extraNames = orderNamesForLanguage(candidateSearchNames(candidates, maxNames, maxNames * 3), language)
         extraNames.forEach(::add)
     }
     return out
@@ -1252,6 +1275,54 @@ fun mergeWebMentions(
             { it.title.lowercase(Locale.ROOT) },
         )
     ).take(limit)
+}
+
+/**
+ * Merges a lazily fetched details payload into the pool/search-result title (pure, unit-tested).
+ * Identity stays with [base]: key, sourceId, sourceName, title, url, publicUrl, sourceOrder. Enriched
+ * fields come from [details] only when they are better: longer non-blank description, more tags, rating
+ * when base has none, union of alt titles/authors, and state/contentType/contentRating/chapterCount/
+ * covers when base is missing them.
+ */
+fun mergeEnrichedTitle(base: TitleDto, details: TitleDto): TitleDto {
+    if (details === base) return base
+    val baseDesc = base.description.orEmpty().trim()
+    val detailsDesc = details.description.orEmpty().trim()
+    val description = when {
+        detailsDesc.isEmpty() -> base.description
+        baseDesc.isEmpty() -> details.description
+        detailsDesc.length > baseDesc.length -> details.description
+        else -> base.description
+    }
+    val tags = if (details.tags.size > base.tags.size) details.tags else base.tags
+    val altTitles = ArrayList<String>(base.altTitles.size + details.altTitles.size)
+    val altSeen = HashSet<String>()
+    for (alt in base.altTitles + details.altTitles) {
+        if (alt.isBlank()) continue
+        val key = normalizeWebTitle(alt).ifEmpty { alt.trim().lowercase(Locale.ROOT) }
+        if (altSeen.add(key)) altTitles.add(alt)
+    }
+    val authors = ArrayList<String>(base.authors.size + details.authors.size)
+    val authorSeen = HashSet<String>()
+    for (author in base.authors + details.authors) {
+        val clean = author.trim()
+        if (clean.isEmpty()) continue
+        if (authorSeen.add(clean.lowercase(Locale.ROOT))) authors.add(clean)
+    }
+    val rating = if (base.rating <= 0f && details.rating > 0f) details.rating else base.rating
+    return base.copy(
+        altTitles = altTitles,
+        rating = rating,
+        contentRating = base.contentRating?.takeIf { it.isNotBlank() } ?: details.contentRating,
+        contentType = base.contentType?.takeIf { it.isNotBlank() } ?: details.contentType,
+        coverUrl = base.coverUrl?.takeIf { it.isNotBlank() } ?: details.coverUrl,
+        largeCoverUrl = base.largeCoverUrl?.takeIf { it.isNotBlank() } ?: details.largeCoverUrl,
+        tags = tags,
+        state = base.state?.takeIf { it.isNotBlank() } ?: details.state,
+        authors = authors,
+        description = description,
+        chapterCount = if (base.chapterCount <= 0) details.chapterCount else base.chapterCount,
+    )
 }
 
 private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")

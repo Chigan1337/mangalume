@@ -169,11 +169,11 @@ class AiRankingTest {
 
     @Test
     fun llmCandidatesCapCountsMergeWebInfoAndSkipDuplicates() {
-        val localCandidates = (1..30).map { i ->
+        val localCandidates = (1..60).map { i ->
             title("$i", "Исекай тайтл $i", tags = listOf(raw("isekai", "Isekai")))
         }
         val rankedLocal = AiRanking.rankLocalTitles(localCandidates.map { LocalCandidate(it) }, plan(queries = listOf("исекай"), include = listOf("isekai")), "исекай", tags)
-        val web = (1..15).map { i ->
+        val web = (1..25).map { i ->
             WebMention(
                 id = "web:anilist:$i",
                 title = if (i == 1) "Исекай тайтл 1" else "Web Isekai $i",
@@ -245,8 +245,9 @@ class AiRankingTest {
         assertEquals("Исекай с мечом", result.picks[0].reason)
         assertTrue(result.picks[1].reason.length <= 140)
         assertEquals("Подходит под запрос", result.picks[2].reason)
-        assertEquals(2, result.extraQueries.size)
+        assertEquals(3, result.extraQueries.size)
         assertEquals("исекай мечник", result.extraQueries[0])
+        assertTrue(result.extraQueries.contains("isekai sword"))
         assertEquals("AniList нашёл исекаи с мечами.", result.webSummary)
 
         assertNull(AiRanking.parseRankingResult("не json", valid))
@@ -292,9 +293,9 @@ class AiRankingTest {
 
     @Test
     fun assembleFinalResultsFallsBackToLocalRankingWhenNoValidPicks() {
-        val local = (1..30).map { title("$it", "Исекай $it", rating = 8f, tags = listOf(raw("isekai", "Isekai"))) }
+        val local = (1..60).map { title("$it", "Исекай $it", rating = 8f, tags = listOf(raw("isekai", "Isekai"))) }
         val rankedLocal = AiRanking.rankLocalTitles(local.map { LocalCandidate(it) }, plan(queries = listOf("исекай")), "исекай", tags)
-        val web = (1..8).map {
+        val web = (1..12).map {
             WebMention(id = "web:anilist:$it", title = "Web Isekai $it", provider = AiWebProvider.ANILIST, kind = WebMentionKind.TITLE)
         }
         val rankedWeb = AiRanking.rankWebMentions(web, plan(queries = listOf("исекай")), "исекай", tags)
@@ -324,6 +325,13 @@ class AiRankingTest {
         assertTrue(AiRanking.titlesLikelySame(listOf("The Promised Neverland"), listOf("Yakusoku no Neverland", "The Promised Neverland")))
         assertFalse(AiRanking.titlesLikelySame(listOf("Романтика на крыше"), listOf("Исекай: Владыка клинков")))
         assertFalse(AiRanking.titlesLikelySame(emptyList(), listOf("x")))
+        // Short single-word names link to titles that START with that word (GATE), not mid-title occurrences.
+        assertTrue(AiRanking.titlesLikelySame(listOf("GATE: Where the JSDF Fought"), listOf("Gate")))
+        assertTrue(AiRanking.titlesLikelySame(listOf("GATE - Jieitai Kanochi nite, Kaku Tatakaeri"), listOf("Gate")))
+        assertTrue(AiRanking.titlesLikelySame(listOf("Врата: Там бьются наши воины"), listOf("Врата")))
+        assertFalse(AiRanking.titlesLikelySame(listOf("Steins;Gate 0"), listOf("Gate")))
+        assertFalse(AiRanking.titlesLikelySame(listOf("The New Gate"), listOf("Gate")))
+        assertFalse(AiRanking.titlesLikelySame(listOf("Врата Штейна"), listOf("Врата")))
     }
 
     @Test
@@ -538,5 +546,210 @@ class AiRankingTest {
         assertFalse(aiItem.webInformed)
         val webItem = selection.items.first { it.origin == AiOrigin.WEB_RESOLVED }
         assertTrue(webItem.webInformed)
+    }
+
+    private fun rankedWeb(
+        id: String,
+        name: String,
+        kind: WebMentionKind = WebMentionKind.TITLE,
+        reason: String = "Найдено в сети: AniList",
+    ) = RankedWeb(
+        mention = WebMention(id = id, title = name, provider = AiWebProvider.ANILIST, kind = kind, url = "https://example.test/$id"),
+        canonicalTags = emptySet(),
+        score = 1f,
+        matchedLabels = emptyList(),
+        matchedTitles = false,
+        reason = reason,
+    )
+
+    @Test
+    fun resultLimitsExpandedForWiderResultLists() {
+        assertEquals(48, AiRanking.MAX_LOCAL_RESULTS)
+        assertEquals(48, AiRanking.MAX_LLM_LOCAL)
+        assertEquals(16, AiRanking.MAX_LLM_WEB)
+        assertEquals(8, AiRanking.MAX_WEB_ONLY)
+    }
+
+    @Test
+    fun shortTitleCandidateGateMatchesLeadingWordTitlesOnly() {
+        val gate = title("1", "GATE: Where the JSDF Fought")
+        val gateAlt = title("2", "GATE - Jieitai Kanochi nite, Kaku Tatakaeri")
+        val gateZero = title("3", "Gate 0: Jieitai Kanochi nite")
+        val steinsGate = title("4", "Steins;Gate 0")
+        val newGate = title("5", "The New Gate")
+        val p = plan(
+            queries = emptyList(),
+            include = emptyList(),
+            titleCandidates = listOf(
+                AiTitleCandidate(title = "GATE", why = "Исекай с военными и огнестрельным оружием", confidence = 0.9f)
+            ),
+        )
+        val ranked = AiRanking.rankLocalTitles(
+            listOf(gate, gateAlt, gateZero, steinsGate, newGate).map { LocalCandidate(it) },
+            p,
+            "исекай с огнестрельным оружием",
+            tags,
+        )
+        val byKey = ranked.associateBy { it.title.key }
+        for (key in listOf("SRC:1", "SRC:2", "SRC:3")) {
+            val item = byKey.getValue(key)
+            assertTrue(item.titleMatch)
+            assertTrue(item.hasSemanticMatch)
+            assertEquals("GATE", item.semanticTitleMatch?.title)
+            assertTrue(item.score >= 62f)
+        }
+        // All three GATE editions share the leading-word match and form the top group.
+        assertEquals(setOf("SRC:1", "SRC:2", "SRC:3"), ranked.take(3).map { it.title.key }.toSet())
+        assertTrue(ranked.take(3).all { it.titleMatch })
+        for (key in listOf("SRC:4", "SRC:5")) {
+            val item = byKey.getValue(key)
+            assertFalse(item.titleMatch)
+            assertFalse(item.hasSemanticMatch)
+            assertNull(item.semanticTitleMatch)
+        }
+    }
+
+    @Test
+    fun assembleFinalResultsAppendsSemanticTailAfterPicksAndExcludesTagOnly() {
+        val gate = title("1", "GATE: Where the JSDF Fought", alt = listOf("Врата: там бьются наши воины"))
+        val gate2 = title("2", "GATE - Jieitai Kanochi nite, Kaku Tatakaeri")
+        val gate3 = title("3", "Gate 0: Jieitai Kanochi nite")
+        val desc = title("4", "Тихий город", description = "Исекай с огнестрельным оружием: солдаты и воины.")
+        val tagOnly = (10..13).map { i ->
+            title("$i", "Гаремный экшен $i", rating = 9.0f, tags = listOf(raw("isekai"), raw("action"), raw("fantasy"), raw("romance")))
+        }
+        val p = plan(
+            queries = listOf("исекай огнестрельное оружие"),
+            include = listOf("isekai", "action", "fantasy"),
+            titleCandidates = listOf(
+                AiTitleCandidate(
+                    title = "GATE",
+                    altTitles = listOf("Врата: там бьются наши воины"),
+                    why = "Исекай с армией и оружием",
+                    confidence = 0.9f,
+                )
+            ),
+            plotKeywords = listOf("огнестрельное оружие"),
+        )
+        val ranked = AiRanking.rankLocalTitles(
+            listOf(LocalCandidate(gate, AiOrigin.AI_TITLE), LocalCandidate(gate2), LocalCandidate(gate3), LocalCandidate(desc)) +
+                tagOnly.map { LocalCandidate(it, AiOrigin.CATALOG) },
+            p,
+            "Исекай с огнестрельным оружием",
+            tags,
+        )
+        val semanticKeys = ranked.filter { it.hasSemanticMatch || it.origin == AiOrigin.AI_TITLE }.map { it.title.key }
+        assertTrue(semanticKeys.containsAll(listOf("SRC:1", "SRC:2", "SRC:3", "SRC:4")))
+        val tagKeys = tagOnly.map { it.key }.toSet()
+        val tagOnlyRanked = ranked.filter { it.title.key in tagKeys }
+        assertEquals(4, tagOnlyRanked.size)
+        assertTrue(tagOnlyRanked.none { it.hasSemanticMatch || it.origin == AiOrigin.AI_TITLE })
+        assertEquals(4, semanticKeys.size)
+        // Every semantic title outranks every tag-only filler.
+        assertTrue(ranked.take(4).all { it.title.key in semanticKeys })
+        assertTrue(ranked.drop(4).all { it.title.key in tagKeys })
+
+        // The LLM picked only 2 works (one description match + the exact GATE).
+        val ranking = AiRankingResult(
+            picks = listOf(
+                AiPick("SRC:4", "Описание подходит"),
+                AiPick("SRC:1", "Точное совпадение"),
+            ),
+            extraQueries = listOf("исекай оружие"),
+        )
+        val selection = AiRanking.assembleFinalResults(ranked, emptyList(), ranking)
+        assertTrue(selection.usedLlmOrder)
+        // Picks first (LLM order + pick reasons), then the remaining semantic titles (AI_TITLE/semantic),
+        // never the tag-only fillers.
+        assertEquals(listOf("SRC:4", "SRC:1", "SRC:2", "SRC:3"), selection.items.map { it.title.key })
+        assertEquals("Описание подходит", selection.items[0].reason)
+        assertEquals("Точное совпадение", selection.items[1].reason)
+        val gate2Ranked = ranked.first { it.title.key == "SRC:2" }
+        assertEquals(gate2Ranked.reason, selection.items[2].reason)
+        assertEquals(gate2Ranked.origin, selection.items[2].origin)
+        assertEquals(gate2Ranked.score, selection.items[2].score, 0.001f)
+        assertEquals(gate2Ranked.matchedTags, selection.items[2].matchedTags)
+        assertTrue(selection.items.none { it.title.key in tagKeys })
+        assertEquals(listOf("исекай оружие"), selection.extraQueries)
+
+        // A tag-only title explicitly picked by the LLM stays, but no further tag-only titles are appended.
+        val tagKey = tagOnly.first().key
+        val withTagPick = AiRanking.assembleFinalResults(
+            ranked,
+            emptyList(),
+            AiRankingResult(picks = listOf(AiPick("SRC:1", "Точное совпадение"), AiPick(tagKey, "Выбран ИИ"))),
+        )
+        assertEquals(listOf("SRC:1", tagKey, "SRC:2", "SRC:3", "SRC:4"), withTagPick.items.map { it.title.key })
+    }
+
+    @Test
+    fun assembleFinalResultsCapsSemanticTailAndAppendsWebTailAfterPickedWeb() {
+        val local = (1..60).map { i ->
+            title("$i", "Гаремный экшен $i", rating = 7f, tags = listOf(raw("isekai", "Isekai")), description = "Исекай с огнестрельным оружием, том $i.")
+        }
+        val p = plan(
+            queries = listOf("огнестрельное оружие"),
+            include = listOf("isekai"),
+            plotKeywords = listOf("огнестрельное оружие"),
+        )
+        val rankedLocal = AiRanking.rankLocalTitles(local.map { LocalCandidate(it) }, p, "исекай с огнестрельным оружием", tags)
+        assertTrue(rankedLocal.all { it.hasSemanticMatch })
+
+        val web = (1..12).map { rankedWeb("web:anilist:$it", "Gun Isekai Story $it") } +
+            rankedWeb("web:bing:1", "Подборка исекаев", kind = WebMentionKind.MENTION)
+        val firstPick = rankedLocal[0].title.key
+        val secondPick = rankedLocal[5].title.key
+        val ranking = AiRankingResult(
+            picks = listOf(AiPick("web:anilist:3", "В сети: подходит"), AiPick(firstPick, "Первый"), AiPick(secondPick, "Шестой")),
+        )
+        // Duplicate by normalized title under a different id must be deduped from the web tail.
+        val webWithDuplicate = web + rankedWeb("web:anilist:99", "gun isekai story 4")
+        val selection = AiRanking.assembleFinalResults(rankedLocal, webWithDuplicate, ranking)
+        assertTrue(selection.usedLlmOrder)
+        // Local: 2 picks + 46 semantic tail items, capped at 48.
+        assertEquals(48, selection.items.size)
+        assertEquals(listOf(firstPick, secondPick), selection.items.take(2).map { it.title.key })
+        assertEquals(48, selection.items.map { it.title.key }.distinct().size)
+        assertEquals("Первый", selection.items[0].reason)
+        // Web: picked web first (pick reason), then the remaining TITLE mentions, capped at 8, deduped.
+        assertEquals(8, selection.webOnly.size)
+        assertEquals("web:anilist:3", selection.webOnly[0].id)
+        assertEquals("В сети: подходит", selection.webOnly[0].reason)
+        assertEquals(8, selection.webOnly.map { it.id }.distinct().size)
+        assertEquals(8, selection.webOnly.map { it.title.lowercase() }.distinct().size)
+        assertTrue(selection.webOnly.none { it.id == "web:anilist:99" })
+        assertTrue(selection.webOnly.none { it.id == "web:bing:1" })
+        // Tiny local cap still keeps picked web + web tail up to maxWeb.
+        val small = AiRanking.assembleFinalResults(rankedLocal, webWithDuplicate, ranking, maxLocal = 3, maxWeb = 4)
+        assertEquals(3, small.items.size)
+        assertEquals(4, small.webOnly.size)
+        assertEquals("web:anilist:3", small.webOnly[0].id)
+    }
+
+    @Test
+    fun descriptionEnrichmentTargetsPreferAiTitlesAndSkipDescribedOrSourceless() {
+        assertTrue(AiRanking.needsDescription(title("1", "Без описания")))
+        assertTrue(AiRanking.needsDescription(title("2", "Короткое", description = "  мало текста  ")))
+        assertFalse(AiRanking.needsDescription(title("3", "С описанием", description = "Достаточно длинное описание сюжета для ранжирования.")))
+
+        val described = title("1", "С описанием", description = "Достаточно длинное описание сюжета для ранжирования.")
+        val ai = (2..5).map { i -> title("$i", "AI $i") }
+        val plain = (6..12).map { i -> title("$i", "Обычный $i") }
+        val blankSource = TitleDto(key = "NO:1", sourceId = "", sourceName = "", title = "Без источника")
+        val ranked = (
+            ai.mapIndexed { i, t -> RankedLocal(t, emptySet(), AiOrigin.AI_TITLE, 60f - i, emptyList(), "r", hasSemanticMatch = true) } +
+                RankedLocal(described, emptySet(), AiOrigin.AI_TITLE, 90f, emptyList(), "r", hasSemanticMatch = true) +
+                plain.mapIndexed { i, t -> RankedLocal(t, emptySet(), AiOrigin.CATALOG, 30f - i, emptyList(), "r") } +
+                RankedLocal(blankSource, emptySet(), AiOrigin.AI_TITLE, 99f, emptyList(), "r", hasSemanticMatch = true)
+            ).sortedByDescending { it.score }
+        val targets = AiRanking.selectDescriptionEnrichmentTargets(ranked, maxAiTitles = 3, maxTotal = 5)
+        // AI_TITLE matches first (blank sourceId and already-described titles skipped), then the top-ranked remainder.
+        assertEquals(listOf("SRC:2", "SRC:3", "SRC:4", "SRC:5", "SRC:6"), targets.map { it.key })
+        val defaults = AiRanking.selectDescriptionEnrichmentTargets(ranked)
+        assertEquals(40, AiRanking.ENRICH_MAX_TARGETS)
+        assertEquals(20, AiRanking.ENRICH_MAX_AI_TITLES)
+        assertTrue(defaults.size <= 40)
+        assertEquals(listOf("SRC:2", "SRC:3", "SRC:4", "SRC:5"), defaults.take(4).map { it.key })
+        assertTrue(AiRanking.selectDescriptionEnrichmentTargets(emptyList()).isEmpty())
     }
 }

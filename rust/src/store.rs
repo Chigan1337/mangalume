@@ -1025,6 +1025,42 @@ pub fn build_fts_query(tokens: &[String]) -> String {
         .join(" ")
 }
 
+/// Explicit prefix FTS5 query for AI-search stems: tokens ending with `*` become prefix
+/// terms (`огнестрельн* оруж*` matches «огнестрельное оружие» / «огнестрельным оружием»),
+/// all other tokens stay exact quoted phrases. Returns `None` when no token has a `*` or
+/// the query has no tokens, so ordinary searches keep their exact + LIKE behaviour.
+pub fn parse_starred_fts_query(query: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut any_prefix = false;
+    let mut seen = std::collections::HashSet::new();
+    for raw in query.split(|c: char| !(c.is_alphanumeric() || c == '*')) {
+        if raw.is_empty() {
+            continue;
+        }
+        let wants_prefix = raw.ends_with('*');
+        let token: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if token.is_empty() || !seen.insert((token.clone(), wants_prefix)) {
+            continue;
+        }
+        let escaped = token.replace('"', "\"\"");
+        if wants_prefix && token.chars().count() >= 3 {
+            any_prefix = true;
+            parts.push(format!("\"{escaped}\"*"));
+        } else {
+            parts.push(format!("\"{escaped}\""));
+        }
+    }
+    if !any_prefix || parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 fn like_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1246,6 +1282,20 @@ pub fn search_catalog_filtered(
         });
     }
 
+    if let Some(prefix_query) = parse_starred_fts_query(trimmed) {
+        let prefix_outcome = run_fts(
+            conn,
+            &prefix_query,
+            &resolved,
+            limit,
+            offset,
+            index_size,
+            exclude_adult,
+        )?;
+        if prefix_outcome.total > 0 {
+            return Ok(prefix_outcome);
+        }
+    }
     let tokens = fts_tokens(trimmed);
     if !tokens.is_empty() {
         let fts_query = build_fts_query(&tokens);
@@ -1453,6 +1503,60 @@ mod tests {
         // A quote can never appear in a token, but the builder escapes anyway.
         let q = build_fts_query(&["a\"b".into()]);
         assert_eq!(q, "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn parse_starred_fts_query_builds_prefix_terms() {
+        assert_eq!(
+            parse_starred_fts_query("огнестрельн* оруж*"),
+            Some("\"огнестрельн\"* \"оруж\"*".to_string())
+        );
+        // Tokens without `*` stay exact phrases.
+        assert_eq!(
+            parse_starred_fts_query("исекай оруж*"),
+            Some("\"исекай\" \"оруж\"*".to_string())
+        );
+        // Too short stems are not treated as prefixes; no `*` at all -> None (ordinary search).
+        assert_eq!(parse_starred_fts_query("ми*"), None);
+        assert_eq!(parse_starred_fts_query("isekai fantasy"), None);
+        assert_eq!(parse_starred_fts_query("!!! ***"), None);
+    }
+
+    #[test]
+    fn catalog_search_matches_stemmed_prefix_plot_words() {
+        use crate::model::RawTagDto;
+
+        let mut conn = open_db(":memory:").unwrap();
+        let gate = TitleDto {
+            key: "S:gate".into(),
+            source_id: "S".into(),
+            title: "Врата: там бьются наши воины".into(),
+            description: Some(
+                "Попаданец из Сил самообороны: в этом мире есть огнестрельное оружие и магия."
+                    .into(),
+            ),
+            tags: vec![RawTagDto { key: "isekai".into(), title: "Isekai".into() }],
+            ..Default::default()
+        };
+        let other = TitleDto {
+            key: "S:other".into(),
+            source_id: "S".into(),
+            title: "Школьная романтика".into(),
+            description: Some("История о первой любви в старшей школе.".into()),
+            ..Default::default()
+        };
+        index_titles(&mut conn, &[gate, other]).unwrap();
+
+        // Exact tokens do not match the inflected description forms...
+        let exact = search_catalog(&conn, "огнестрельным оружием", &FilterDto::default(), 10, 0).unwrap();
+        assert_eq!(exact.total, 0);
+        // ...but explicitly starred stem terms do («огнестрельн* оруж*»).
+        let relaxed = search_catalog(&conn, "огнестрельн* оруж*", &FilterDto::default(), 10, 0).unwrap();
+        assert_eq!(relaxed.total, 1);
+        assert_eq!(relaxed.items[0].key, "S:gate");
+        // A prefix query that matches nothing falls through cleanly.
+        let none = search_catalog(&conn, "космическ* звездолет*", &FilterDto::default(), 10, 0).unwrap();
+        assert_eq!(none.total, 0);
     }
 
     #[test]

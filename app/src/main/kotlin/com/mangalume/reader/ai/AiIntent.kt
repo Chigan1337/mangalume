@@ -50,7 +50,7 @@ data class AiSearchPlan(
 
 /** Pure parsing, validation and canonicalization of the LLM search plan. */
 object AiIntentParser {
-    const val MAX_QUERIES = 3
+    const val MAX_QUERIES = 5
     const val MAX_INCLUDE_TAGS = 5
     const val MAX_EXCLUDE_TAGS = 4
     const val MAX_TITLE_HINTS = 5
@@ -58,15 +58,34 @@ object AiIntentParser {
     const val MAX_TITLE_HINT_LENGTH = 90
     const val MAX_EXPLANATION = 200
     const val MAX_RAW_QUERY_LENGTH = 600
-    const val MAX_TITLE_CANDIDATES = 8
-    const val MAX_TITLE_ALT = 4
-    const val MAX_TITLE_CANDIDATE_CHARS = 120
+    const val MAX_TITLE_CANDIDATES = 12
+    const val MAX_TITLE_ALT = 5
+    const val MAX_TITLE_CANDIDATE_CHARS = 140
     const val MAX_ALT_CHARS = 120
     const val MAX_WHY_CHARS = 160
-    const val MAX_PLOT_KEYWORDS = 5
+    const val MAX_PLOT_KEYWORDS = 8
     const val MAX_PLOT_KEYWORD_CHARS = 80
     const val DEFAULT_TITLE_CONFIDENCE = 0.5f
-    private const val MAX_FALLBACK_PLOT_KEYWORDS = 4
+    private const val MAX_FALLBACK_PLOT_KEYWORDS = MAX_PLOT_KEYWORDS
+    /** Max terms returned by [catalogSearchTerms] / max single tokens mined there. */
+    const val MAX_CATALOG_TERMS = 14
+    const val MAX_CATALOG_TOKENS = 6
+    /** Max terms returned by [stemmedSearchTerms] / max stems per term. */
+    const val MAX_STEM_TERMS = 6
+    const val MAX_STEM_TOKENS_PER_TERM = 6
+
+    /**
+     * Russian case/adjective/noun endings stripped by [russianStemToken], longest match first.
+     * Includes -ием/-ией/-ия/-ию/-ии/-ого/-его/-ому/-ему/-ыми/-ими so that -ие/-ия stems line up
+     * («оружие»/«оружием» -> «оруж», «армия»/«армией» -> «арм», «военный»/«военного» -> «военн»).
+     */
+    private val RU_WORD_ENDINGS: List<String> = listOf(
+        "иями",
+        "ием", "ией", "иях", "ого", "его", "ому", "ему", "ыми", "ими", "ями", "ами",
+        "ия", "ию", "ии", "ах", "ях", "ов", "ев", "ей", "ой", "ий", "ый", "ом", "ем", "ам", "ям",
+        "ую", "юю", "ая", "яя", "ое", "ее", "ые", "ие", "ых", "их", "им", "ым",
+        "у", "ю", "а", "я", "о", "е", "ы", "и", "ь", "й",
+    )
 
     val SORTS: Set<String> = setOf("relevance", "rating", "popularity")
 
@@ -321,7 +340,8 @@ object AiIntentParser {
 
     /**
      * Conservative fallback for plot keywords when the LLM did not return any: significant words of
-     * the positive part of the request (the clause after «без/кроме/without …» is dropped), up to 4.
+     * the positive part of the request (the clause after «без/кроме/without …» is dropped), up to
+     * [MAX_PLOT_KEYWORDS].
      */
     fun derivePlotKeywords(rawQuery: String, limit: Int = MAX_FALLBACK_PLOT_KEYWORDS): List<String> {
         if (limit <= 0) return emptyList()
@@ -380,29 +400,32 @@ object AiIntentParser {
     fun planCacheKey(query: String, adultAllowed: Boolean, language: String): String {
         val q = AiJson.collapseWhitespace(query).lowercase(Locale.ROOT).replace('ё', 'е').take(MAX_RAW_QUERY_LENGTH)
         val lang = language.trim().lowercase(Locale.ROOT).ifEmpty { "ru" }
-        return "v2|$q|a=${if (adultAllowed) 1 else 0}|l=$lang"
+        return "v3|$q|a=${if (adultAllowed) 1 else 0}|l=$lang"
     }
 
     /**
-     * Search terms for local catalog FTS: plan queries + title hints + significant single tokens
-     * (so «исекай оружие» also tries «исекай» and «оружие» separately). Deduped, capped at 9.
+     * Search terms for local catalog FTS: plan queries (up to [MAX_QUERIES]), plot keywords, title hints
+     * (up to 2) + significant single tokens from queries/plotKeywords/rawQuery (so «исекай оружие» also
+     * tries «исекай» and «оружие» separately). Deduped, capped at [MAX_CATALOG_TERMS] (14).
      */
     fun catalogSearchTerms(plan: AiSearchPlan, rawQuery: String): List<String> {
         val out = ArrayList<String>()
         val seen = HashSet<String>()
         fun add(raw: String) {
+            if (out.size >= MAX_CATALOG_TERMS) return
             val clean = sanitizeSearchQuery(raw, 120)
             if (clean.isEmpty()) return
             val key = normalizeTag(clean)
             if (key.isNotEmpty() && seen.add(key)) out.add(clean)
         }
         plan.queries.take(MAX_QUERIES).forEach(::add)
+        plan.plotKeywords.take(MAX_PLOT_KEYWORDS).forEach(::add)
         plan.titleHints.take(2).forEach(::add)
-        val tokenSource = (plan.queries + rawQuery).joinToString(" ")
-        val tokens = extractKeywords(tokenSource).distinct().take(4)
+        val tokenSource = (plan.queries + plan.plotKeywords + rawQuery).joinToString(" ")
+        val tokens = extractKeywords(tokenSource).distinct().take(MAX_CATALOG_TOKENS)
         tokens.forEach(::add)
         if (out.isEmpty()) fallbackQueries(rawQuery).forEach(::add)
-        return out.take(9)
+        return out.take(MAX_CATALOG_TERMS)
     }
 
     /** Splits significant words (length >= 3, stop words removed, lowercased, ё -> е). */
@@ -411,6 +434,59 @@ object AiIntentParser {
         .split(Regex("[^\\p{L}\\p{N}]+"))
         .map { it.trim() }
         .filter { it.length >= 3 && it !in STOP_WORDS }
+
+    /**
+     * Pure Russian inflection tolerance for a single token: lowercases, normalizes ё -> е and, for
+     * purely Cyrillic words of 4+ chars, strips common case/adjective/noun endings (longest match first,
+     * stem kept >= 3 chars). Latin/digit/mixed tokens are returned lowercased/ё-normalized unchanged;
+     * words shorter than 4 chars are left as is. Words ending in -ай keep the -й so nominatives like
+     * «исекай» stay intact; oblique forms still collapse to a prefix of it («исекая» -> «исека»).
+     * The result is always a prefix of the normalized token, so prefix matching (FTS `stem*` / Rust
+     * prefix fallback) matches the original inflected form.
+     * Examples: «огнестрельным» -> «огнестрельн», «огнестрельное» -> «огнестрельн», «оружием» -> «оруж»,
+     * «оружие» -> «оруж», «мужчины» -> «мужчин», «мире» -> «мир», «исекай» -> «исекай», "guns" -> "guns".
+     */
+    fun russianStemToken(token: String): String {
+        val raw = token.trim().lowercase(Locale.ROOT).replace('ё', 'е')
+        if (raw.length < 4) return raw
+        if (!raw.all { it in 'а'..'я' }) return raw
+        for (ending in RU_WORD_ENDINGS) {
+            if (!raw.endsWith(ending)) continue
+            // Keep the nominative -ай ending intact («исекай», «самурай», «случай»).
+            if (ending == "й" && raw.endsWith("ай")) continue
+            val stem = raw.substring(0, raw.length - ending.length)
+            if (stem.length >= 3) return stem
+        }
+        return raw
+    }
+
+    /**
+     * Stemmed search terms for FTS/catalog retrieval: takes up to the first 4 plotKeywords, first 3
+     * queries and the raw query, tokenizes each phrase with [extractKeywords], stems every token with
+     * [russianStemToken], joins unique stems with spaces (at most [MAX_STEM_TOKENS_PER_TERM] per term),
+     * drops empty terms, dedupes and caps at [MAX_STEM_TERMS] (6).
+     * Examples: «огнестрельным оружием» -> «огнестрельн оруж»; «исекай с огнестрельным оружием» ->
+     * «исекай огнестрельн оруж»; «мир без мужчин» -> «мир мужчин»; «guns military isekai» unchanged.
+     */
+    fun stemmedSearchTerms(plan: AiSearchPlan, rawQuery: String): List<String> {
+        val out = ArrayList<String>(MAX_STEM_TERMS)
+        val seen = HashSet<String>()
+        fun addPhrase(phrase: String) {
+            if (out.size >= MAX_STEM_TERMS) return
+            val stems = extractKeywords(phrase)
+                .map { russianStemToken(it) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(MAX_STEM_TOKENS_PER_TERM)
+            if (stems.isEmpty()) return
+            val term = stems.joinToString(" ")
+            if (seen.add(normalizeTag(term))) out.add(term)
+        }
+        plan.plotKeywords.take(4).forEach(::addPhrase)
+        plan.queries.take(3).forEach(::addPhrase)
+        addPhrase(rawQuery)
+        return out.take(MAX_STEM_TERMS)
+    }
 
     // ------------------------------------------------------------------ internals
 

@@ -32,7 +32,9 @@ class AiSearchDisplayTest {
     fun existingExampleChipsAreKeptAndValid() {
         val labels = AI_EXAMPLE_PROMPTS.map { it.label }
         assertTrue("Мир без мужчин" in labels)
-        assertTrue("Исекай с оружием" in labels)
+        assertTrue("Исекай с огнестрелом" in labels)
+        val firearms = AI_EXAMPLE_PROMPTS.first { it.label == "Исекай с огнестрелом" }
+        assertEquals("манга про исекай с огнестрельным оружием", firearms.prompt)
         assertTrue("Ромком в школе" in labels)
         assertTrue("Психологическое выживание" in labels)
         assertTrue("Злодейка-аристократка" in labels)

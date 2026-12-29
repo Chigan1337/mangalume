@@ -918,6 +918,8 @@ class CatalogIndexer(
             "YAOILIB" to SourceIndexProfile(popularPages = 12, newestPages = 4, tagPages = 4, tagBudgetPages = 8),
             // Popular/newest fail on host; text search only.
             "HENCHAN" to SourceIndexProfile(popularPages = 1, newestPages = 1, tagPages = 2, tagBudgetPages = 4),
+            // v0.7.0: Яой-тян (BL, ru) — 20/page, popular/latest/search/pages OK, filterOptions 28 tags.
+            "YAOICHAN" to SourceIndexProfile(popularPages = 12, newestPages = 4, tagPages = 8, tagBudgetPages = 32),
         )
     }
 }

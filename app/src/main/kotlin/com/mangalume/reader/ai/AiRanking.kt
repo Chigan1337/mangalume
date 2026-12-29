@@ -95,10 +95,15 @@ data class LlmCandidate(
 
 /** Deterministic local ranking + LLM pick validation + final result assembly (all pure JVM). */
 object AiRanking {
-    const val MAX_LOCAL_RESULTS = 24
-    const val MAX_WEB_ONLY = 6
-    const val MAX_LLM_LOCAL = 26
-    const val MAX_LLM_WEB = 12
+    const val MAX_LOCAL_RESULTS = 48
+    const val MAX_WEB_ONLY = 8
+    const val MAX_LLM_LOCAL = 48
+    const val MAX_LLM_WEB = 16
+
+    /** Lazy description enrichment before ranking: up to 20 AI_TITLE matches + top-ranked titles, 40 total. */
+    const val ENRICH_MAX_AI_TITLES = 20
+    const val ENRICH_MAX_TARGETS = 40
+    const val ENRICH_MIN_DESCRIPTION_CHARS = 20
 
     // ------------------------------------------------------------------ local ranking
 
@@ -217,6 +222,46 @@ object AiRanking {
         )
     }
 
+    /** True when a catalog/source title has no usable plot description yet (empty or shorter than 20 chars). */
+    fun needsDescription(title: TitleDto): Boolean {
+        val desc = title.description?.trim().orEmpty()
+        return desc.length < ENRICH_MIN_DESCRIPTION_CHARS
+    }
+
+    /**
+     * Picks titles for the lazy details-fetch stage: all [AiOrigin.AI_TITLE] matches first (up to
+     * [maxAiTitles]), then the remaining ranked candidates in rank order until [maxTotal]. Only titles
+     * matching [predicate] (by default: missing/short description) with non-blank key and sourceId are
+     * selected; keys are deduped. Pure and deterministic.
+     */
+    fun selectDescriptionEnrichmentTargets(
+        ranked: List<RankedLocal>,
+        maxAiTitles: Int = ENRICH_MAX_AI_TITLES,
+        maxTotal: Int = ENRICH_MAX_TARGETS,
+        predicate: (TitleDto) -> Boolean = { needsDescription(it) },
+    ): List<TitleDto> {
+        if (ranked.isEmpty() || maxTotal <= 0) return emptyList()
+        val out = ArrayList<TitleDto>()
+        val seen = HashSet<String>()
+        fun addIfEligible(title: TitleDto) {
+            if (title.key.isBlank() || title.sourceId.isBlank()) return
+            if (!seen.add(title.key)) return
+            if (!predicate(title)) return
+            out.add(title)
+        }
+        val aiCap = maxAiTitles.coerceIn(0, maxTotal)
+        for (item in ranked) {
+            if (out.size >= aiCap) break
+            if (item.origin != AiOrigin.AI_TITLE) continue
+            addIfEligible(item.title)
+        }
+        for (item in ranked) {
+            if (out.size >= maxTotal) break
+            addIfEligible(item.title)
+        }
+        return out
+    }
+
     fun localReason(matchedLabels: List<String>, titleMatched: Boolean, rating: Float?): String = when {
         matchedLabels.isNotEmpty() && titleMatched ->
             "Совпадает с жанрами: ${matchedLabels.take(2).joinToString(", ")} · есть совпадение с запросом"
@@ -320,10 +365,13 @@ object AiRanking {
                 } || titleCompacts.any { tc ->
                     candCompacts.any { cc -> minOf(tc.length, cc.length) >= 6 && (tc.contains(cc) || cc.contains(tc)) }
                 }
+                val prefixContainment = titleNorms.any { tn ->
+                    candNorms.any { cn -> singleTokenPrefixMatch(tn, cn) }
+                }
                 val tokenContainment = titleTokenSets.any { a ->
                     candTokenSets.any { b -> isTokenContained(a, b) }
                 }
-                if (stringContainment || tokenContainment) {
+                if (stringContainment || prefixContainment || tokenContainment) {
                     score = 62f + 16f * confidence
                 } else {
                     var bestJaccard = 0f
@@ -355,6 +403,24 @@ object AiRanking {
         if (small.size >= 2) return small.all { it in large }
         val only = small.first()
         return only.length >= 6 && only in large
+    }
+
+    /**
+     * Short single-word work names («GATE», «Врата») match titles that START with that exact word and have
+     * at least two more words («GATE: Where the JSDF Fought», «Врата: Там бьются наши воины»), but never
+     * titles where the word only appears later («Steins;Gate 0», «The New Gate», «Врата Штейна»).
+     */
+    private fun singleTokenPrefixMatch(aNorm: String, bNorm: String): Boolean {
+        val aTokens = aNorm.split(' ')
+        val bTokens = bNorm.split(' ')
+        return singleTokenPrefixes(aTokens, bTokens) || singleTokenPrefixes(bTokens, aTokens)
+    }
+
+    private fun singleTokenPrefixes(single: List<String>, other: List<String>): Boolean {
+        if (single.size != 1) return false
+        val word = single[0]
+        if (word.length < 4 || other.size < 3) return false
+        return other[0] == word
     }
 
     private fun matchHints(
@@ -704,7 +770,7 @@ object AiRanking {
 
     /**
      * Builds the compact candidate list for the synthesis LLM call: top local candidates (with web
-     * presence merged in) + top unresolved structured web titles. Total <= 38.
+     * presence merged in) + top unresolved structured web titles. Total <= [MAX_LLM_LOCAL] + [MAX_LLM_WEB].
      */
     fun buildLlmCandidates(
         local: List<RankedLocal>,
@@ -860,8 +926,12 @@ object AiRanking {
     )
 
     /**
-     * Applies validated LLM picks to order/reason the results. When the LLM returned no valid picks
-     * (failed/timeout/empty output), falls back to the deterministic local ranking.
+     * Applies validated LLM picks to order/reason the results. When the LLM returned at least one valid
+     * pick, picks come first (local up to [maxLocal], web up to [maxWeb]); then the list is completed
+     * with the remaining local candidates that have a semantic signal ([RankedLocal.hasSemanticMatch] or
+     * [AiOrigin.AI_TITLE], never tag-only filler) and the top remaining TITLE web mentions, up to the
+     * same caps. When the LLM returned no valid picks (failed/timeout/empty output), falls back to the
+     * deterministic local ranking.
      */
     fun assembleFinalResults(
         rankedLocal: List<RankedLocal>,
@@ -943,6 +1013,50 @@ object AiRanking {
                 )
             }
         }
+        // Semantic tail: complete the LLM selection with the remaining semantic local matches ranked
+        // locally (the LLM may have picked fewer than available). Tag-only titles stay out.
+        if (items.size < maxLocal) {
+            for (local in rankedLocal) {
+                if (items.size >= maxLocal) break
+                if (!local.hasSemanticMatch && local.origin != AiOrigin.AI_TITLE) continue
+                if (!seenLocal.add(local.title.key)) continue
+                items.add(
+                    AiResultItem(
+                        title = local.title,
+                        reason = local.reason,
+                        matchedTags = local.matchedTags,
+                        origin = local.origin,
+                        score = local.score,
+                        webInformed = local.origin == AiOrigin.WEB_RESOLVED,
+                    )
+                )
+            }
+        }
+        // Web tail: remaining structured TITLE mentions after the picked web titles (dedupe by id/title).
+        if (webOnly.size < maxWeb) {
+            val seenWebTitles = HashSet<String>()
+            for (w in webOnly) normalizeWebTitle(w.title).takeIf { it.isNotEmpty() }?.let { seenWebTitles.add(it) }
+            for (ranked in rankedWeb) {
+                if (webOnly.size >= maxWeb) break
+                val mention = ranked.mention
+                if (mention.kind != WebMentionKind.TITLE) continue
+                if (mention.id in seenWeb || mention.id in localByKey) continue
+                val titleKey = normalizeWebTitle(mention.title)
+                if (titleKey.isEmpty() || !seenWebTitles.add(titleKey)) continue
+                seenWeb.add(mention.id)
+                webOnly.add(
+                    AiWebTitle(
+                        id = mention.id,
+                        title = mention.title,
+                        altTitle = mention.altTitle,
+                        site = mention.siteLabel,
+                        description = mention.description,
+                        url = mention.url,
+                        reason = ranked.reason,
+                    )
+                )
+            }
+        }
         return FinalSelection(items, webOnly, usedLlmOrder = true, extraQueries = extraQueries)
     }
 
@@ -956,6 +1070,7 @@ object AiRanking {
         for (x in a) {
             for (y in b) {
                 if (x == y) return true
+                if (singleTokenPrefixMatch(x, y)) return true
                 if (minOf(x.length, y.length) >= 6 && (x.contains(y) || y.contains(x))) return true
             }
         }

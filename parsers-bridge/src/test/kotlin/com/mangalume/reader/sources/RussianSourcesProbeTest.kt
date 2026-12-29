@@ -560,6 +560,7 @@ class RussianSourcesProbeTest {
             // Same workarounds the app uses in KotatsuSourcesFacade.httpClient / newParser():
             // Referer + per-source Site-Id for api.cdnlibs.org (MangaLib / SlashLib / HentaiLib).
             .addInterceptor(RuSourceOverrides.refererInterceptor())
+            .addInterceptor(RuSourceOverrides.groupleReaderQueryInterceptor())
             .addInterceptor(RuSourceOverrides.detailsResponseShim())
         RuSourceOverrides.cdnlibsSiteId(sourceName)?.let { builder.addInterceptor(RuSourceOverrides.siteIdInterceptor(it)) }
         val client = builder

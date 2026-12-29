@@ -699,8 +699,11 @@ private fun buildMangaLumeHttpClient(
         }
         chain.proceed(builder.build())
     }
-    // api.cdnlibs.org (MangaLib / SlashLib / HentaiLib) requires an allowlisted Referer, otherwise 403.
+    // api.cdnlibs.org (MangaLib / SlashLib / HentaiLib) requires an allowlisted Referer, otherwise 403;
+    // Grouple hosts (AllHentai / MintManga / Usagi) require same-origin Referer, otherwise 404 (v0.7.0).
     .addInterceptor(RuSourceOverrides.refererInterceptor())
+    // Grouple new engine rejects the legacy ?mtr=1 reader parameter with 404 (v0.7.0).
+    .addInterceptor(RuSourceOverrides.groupleReaderQueryInterceptor())
     // Current API returns data.summary as an object while the bundled parser expects a string.
     .addInterceptor(RuSourceOverrides.detailsResponseShim())
     .build()

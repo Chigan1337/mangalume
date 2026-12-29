@@ -1,5 +1,6 @@
 package com.mangalume.reader.ai
 
+import com.mangalume.reader.sources.RawTagDto
 import com.mangalume.reader.sources.TitleDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -331,12 +332,41 @@ class AiWebSearchTest {
         assertFalse(titleMatchesAnyName(harem, listOf("The End")))
         assertFalse(titleStringsMatch("The End", "World's End Harem"))
         assertFalse(titleStringsMatch("Гарем", "Конец света для гарема"))
-        assertFalse(titleStringsMatch("World", "World's End Harem"))
-        assertFalse(titleStringsMatch("Гарем", "Гарем: конец света"))
+        // A generic word only counts when it is the LEADING word of a 3+ word title (see short-title test).
+        assertFalse(titleStringsMatch("Harem", "World's End Harem"))
+        assertFalse(titleStringsMatch("Гарем", "Конец света: гарем"))
         assertFalse(titleMatchesAnyName(darkEnd, listOf("Конец света для гарема")))
         assertFalse(titleMatchesAnyName(genericHarem, listOf("Конец света для гарема")))
         // Sanity: the candidate's own alt title still matches.
         assertTrue(titleMatchesAnyName(harem, listOf("World's End Harem")))
+    }
+
+    @Test
+    fun titleMatcherMatchesShortSingleWordOnlyAsLeadingWordOfLongerTitle() {
+        // GATE and «Врата» are short (4-5 chars) single-word titles that must resolve the real catalog works.
+        assertTrue(titleStringsMatch("Gate", "GATE: Where the JSDF Fought"))
+        assertTrue(titleStringsMatch("GATE", "GATE - Jieitai Kanochi nite, Kaku Tatakaeri"))
+        assertTrue(titleStringsMatch("Gate", "Gate 0: Jieitai Kanochi nite, Kaku Tatakaeri"))
+        assertTrue(titleStringsMatch("GATE: Where the JSDF Fought", "Gate"))
+        assertTrue(titleStringsMatch("Врата", "Врата: Там бьются наши воины"))
+        assertTrue(titleStringsMatch("врата", "Врата - Там бьются наши воины"))
+        assertTrue(
+            titleMatchesAnyName(
+                titleDto("GATE - Jieitai Kanochi nite, Kaku Tatakaeri", listOf("Врата: там бьются наши воины")),
+                listOf("GATE"),
+            )
+        )
+        assertTrue(titleMatchesAnyName(titleDto("Врата: там бьются наши воины"), listOf("Врата")))
+
+        // Same word mid-title, behind a leading stop word, or in a 2-word title must NOT match.
+        assertFalse(titleStringsMatch("Gate", "Steins;Gate 0"))
+        assertFalse(titleStringsMatch("Gate", "Steins;Gate"))
+        assertFalse(titleStringsMatch("Gate", "The New Gate"))
+        assertFalse(titleStringsMatch("Врата", "Врата Штейна"))
+        assertFalse(titleStringsMatch("Gate", "Gatekeeper"))
+        // Single-word names shorter than 4 chars never use the positional rule.
+        assertFalse(titleStringsMatch("Gat", "Gat: Something Else Entirely"))
+        assertFalse(titleMatchesAnyName(titleDto("Steins;Gate 0", listOf("The New Gate")), listOf("GATE")))
     }
 
     @Test
@@ -374,11 +404,21 @@ class AiWebSearchTest {
         // All known names of the first candidates (used for fuzzy matching resolved titles).
         val matchNames = candidateMatchNames(candidates)
         assertTrue("World's End Harem" in matchNames && "Конец света для гарема" in matchNames && "Parallel Paradise" in matchNames)
-        // Default candidate cap is 6; the name cap is 24.
-        assertEquals(6, candidateMatchNames(List(60) { AiTitleCandidate(title = "Title $it") }).size)
+        // Default candidate cap is 10; the name cap is 40.
+        assertEquals(10, candidateMatchNames(List(60) { AiTitleCandidate(title = "Title $it") }).size)
         assertEquals(
-            24,
+            40,
             candidateMatchNames(List(60) { AiTitleCandidate(title = "Title $it", altTitles = listOf("Alt1 $it", "Alt2 $it", "Alt3 $it")) }).size,
+        )
+        // Search names default to 10 candidates x up to 3 names, capped at 20.
+        val manyCandidates = List(12) { i -> AiTitleCandidate(title = "Title $i", altTitles = listOf("Alt $i")) }
+        val cappedSearchNames = candidateSearchNames(manyCandidates)
+        assertEquals(20, cappedSearchNames.size)
+        assertTrue("Title 9" in cappedSearchNames && "Alt 9" in cappedSearchNames)
+        assertFalse(cappedSearchNames.any { it == "Title 10" || it == "Alt 10" || it == "Title 11" || it == "Alt 11" })
+        assertEquals(
+            listOf("Title 0", "Alt 0", "Title 1", "Alt 1", "Title 2"),
+            candidateSearchNames(manyCandidates, maxCandidates = 10, maxNames = 5),
         )
 
         assertEquals(listOf("Конец света для гарема", "World's End Harem"), orderNamesForLanguage(names.take(2), "ru"))
@@ -392,6 +432,17 @@ class AiWebSearchTest {
         assertEquals(listOf("World's End Harem", "Parallel Paradise", "World's End Harem: After World"), liveResolutionNames(candidates, "en", maxNames = 3))
         assertEquals(listOf("Конец света для гарема", "World's End Harem", "Рай наоборот"), liveResolutionNames(candidates, "all", maxNames = 3))
         assertTrue(liveResolutionNames(emptyList(), "ru").isEmpty())
+
+        // The candidate take respects maxNames: with maxNames = 4 a fourth recalled work gets its own name.
+        assertEquals(
+            listOf("Конец света для гарема", "Рай наоборот", "World's End Harem", "World's End Harem: After World"),
+            liveResolutionNames(candidates, "ru", maxNames = 4),
+        )
+        val four = candidates + AiTitleCandidate(title = "Третий лишний", altTitles = listOf("Third Extra"))
+        assertEquals(
+            listOf("World's End Harem", "Parallel Paradise", "Third Extra", "World's End Harem: After World"),
+            liveResolutionNames(four, "en", maxNames = 4),
+        )
     }
 
     @Test
@@ -403,6 +454,7 @@ class AiWebSearchTest {
                 AiTitleCandidate(title = "Конец света для гарема", altTitles = listOf("World's End Harem"), confidence = 0.95f),
                 AiTitleCandidate(title = "Рай наоборот", altTitles = listOf("Parallel Paradise"), confidence = 0.8f),
                 AiTitleCandidate(title = "Третий лишний", altTitles = listOf("Third Extra"), confidence = 0.5f),
+                AiTitleCandidate(title = "Четвёртый лишний", altTitles = listOf("Fourth Extra"), confidence = 0.3f),
             ),
         )
         val tasks = AiWebResearcher().buildTasks(
@@ -412,18 +464,19 @@ class AiWebSearchTest {
             language = "ru",
         )
 
-        // AniList: Latin/romaji title searches first, thematic tag query as a low-priority extra (max 3 calls).
+        // AniList: Latin/romaji title searches for the top 3 candidates first, thematic tag query as a low-priority extra (max 4 calls).
         val anilist = tasks.filter { it.provider == AiWebProvider.ANILIST }
-        assertTrue(anilist.size <= 3)
-        assertEquals(listOf("World's End Harem", "Parallel Paradise"), anilist.take(2).map { it.queryText })
-        assertEquals(3, anilist.size)
+        assertTrue(anilist.size <= 4)
+        assertEquals(listOf("World's End Harem", "Parallel Paradise", "Third Extra"), anilist.take(3).map { it.queryText })
+        assertEquals(4, anilist.size)
+        assertTrue(anilist[3].queryText.startsWith("tags:"))
         assertTrue(anilist.all { it.request.method == "POST" && it.request.url.toString().startsWith("https://graphql.anilist.co") })
-        // Only the top 2 candidates are searched; the third one is not.
-        assertTrue(tasks.none { it.queryText.contains("Third Extra") })
+        // Only the top 3 candidates are searched on the web; the fourth one is not.
+        assertTrue(tasks.none { it.queryText.contains("Fourth Extra") || it.queryText.contains("Четвёртый лишний") })
 
-        // Shikimori: Russian title searches for the top 2 candidates; no genre-list fallback.
+        // Shikimori: Russian title searches for the top 3 candidates; no genre-list fallback.
         val shikimori = tasks.filter { it.provider == AiWebProvider.SHIKIMORI }
-        assertEquals(listOf("Конец света для гарема", "Рай наоборот"), shikimori.map { it.queryText })
+        assertEquals(listOf("Конец света для гарема", "Рай наоборот", "Третий лишний"), shikimori.map { it.queryText })
         assertTrue(shikimori.all { it.request.url.toString().startsWith("https://shikimori.one/api/mangas?search=") })
         assertTrue(shikimori.all { it.request.url.toString().contains("censored=true") })
         assertTrue(shikimori.none { it.request.url.toString().contains("genre%5B%5D") })
@@ -518,5 +571,87 @@ class AiWebSearchTest {
         assertFalse(mentionMatchesAnyName(other, listOf("Конец света для гарема")))
         assertTrue(mentionMatchesAnyName(exact, listOf("Конец света для гарема")))
         assertEquals(32, AiWebResearcher.MAX_MERGED_MENTIONS)
+    }
+
+    @Test
+    fun mergeEnrichedTitleKeepsBaseIdentityAndTakesRicherDetails() {
+        val base = TitleDto(
+            key = "ZENMANGA:gate", sourceId = "ZENMANGA", sourceName = "ZenManga",
+            title = "Врата: там бьются наши воины",
+            altTitles = listOf("GATE"), url = "/manga/gate", publicUrl = "https://zen/gate",
+            rating = 0f, tags = listOf(RawTagDto("isekai", "Исекай")),
+            description = null, authors = emptyList(), state = null, contentType = null,
+            contentRating = null, coverUrl = null, largeCoverUrl = null, chapterCount = 0,
+        )
+        val details = base.copy(
+            key = "OTHER:1", sourceId = "OTHER", sourceName = "Other", title = "GATE",
+            altTitles = listOf("gate", "Врата: Там бьются наши воины"),
+            url = "/other", publicUrl = "https://other/1",
+            rating = 8.4f,
+            tags = listOf(RawTagDto("isekai", "Исекай"), RawTagDto("military", "Военное"), RawTagDto("action", "Экшен")),
+            description = "Врата открываются в Токио, и японские силы самообороны вступают в бой в другом мире.",
+            authors = listOf("Ёсикадзу Янай"),
+            state = "ongoing", contentType = "manga", contentRating = "safe",
+            coverUrl = "https://other/cover.jpg", largeCoverUrl = "https://other/big.jpg", chapterCount = 145,
+        )
+        val merged = mergeEnrichedTitle(base, details)
+        // Identity stays with the base (pool/catalog key).
+        assertEquals("ZENMANGA:gate", merged.key)
+        assertEquals("ZENMANGA", merged.sourceId)
+        assertEquals("ZenManga", merged.sourceName)
+        assertEquals("Врата: там бьются наши воины", merged.title)
+        assertEquals("/manga/gate", merged.url)
+        assertEquals("https://zen/gate", merged.publicUrl)
+        // Enriched fields come from details.
+        assertEquals(details.description, merged.description)
+        assertEquals(3, merged.tags.size)
+        assertEquals(8.4f, merged.rating, 0.0001f)
+        assertEquals(listOf("GATE", "Врата: Там бьются наши воины"), merged.altTitles)
+        assertEquals(listOf("Ёсикадзу Янай"), merged.authors)
+        assertEquals("ongoing", merged.state)
+        assertEquals("manga", merged.contentType)
+        assertEquals("safe", merged.contentRating)
+        assertEquals("https://other/cover.jpg", merged.coverUrl)
+        assertEquals("https://other/big.jpg", merged.largeCoverUrl)
+        assertEquals(145, merged.chapterCount)
+    }
+
+    @Test
+    fun mergeEnrichedTitleKeepsLongerDescriptionAndExistingBaseFields() {
+        val t1 = RawTagDto("isekai", "Исекай")
+        val t2 = RawTagDto("action", "Экшен")
+        val t3 = RawTagDto("fantasy", "Фэнтези")
+        val base = TitleDto(
+            key = "ZENMANGA:gate", sourceId = "ZENMANGA", sourceName = "ZenManga", title = "Врата",
+            altTitles = listOf("GATE"), url = "/manga/gate", publicUrl = "https://zen/gate",
+            rating = 7.5f, tags = listOf(t1, t2, t3),
+            description = "Длинное описание сюжета из базового каталога, которое явно длиннее краткого.",
+            authors = listOf("A"), state = "ongoing", contentType = "manga", contentRating = "safe",
+            coverUrl = "base-cover", largeCoverUrl = "base-large", chapterCount = 50,
+        )
+        val details = TitleDto(
+            key = "ZENMANGA:gate", sourceId = "ZENMANGA", sourceName = "Other", title = "Other Title",
+            altTitles = listOf("Gate", "Врата"), url = "/other", publicUrl = "https://other",
+            rating = 9.9f, tags = listOf(t1), description = "Коротко",
+            authors = listOf("A", "B"), state = "completed", contentType = "manhwa", contentRating = "erotica",
+            coverUrl = "details-cover", largeCoverUrl = "details-large", chapterCount = 10,
+        )
+        val merged = mergeEnrichedTitle(base, details)
+        assertEquals(base.description, merged.description)
+        assertEquals(3, merged.tags.size)
+        assertEquals(7.5f, merged.rating, 0.0001f)
+        assertEquals(listOf("GATE", "Врата"), merged.altTitles)
+        assertEquals(listOf("A", "B"), merged.authors)
+        assertEquals("ongoing", merged.state)
+        assertEquals("manga", merged.contentType)
+        assertEquals("safe", merged.contentRating)
+        assertEquals("base-cover", merged.coverUrl)
+        assertEquals("base-large", merged.largeCoverUrl)
+        assertEquals(50, merged.chapterCount)
+        assertEquals(base, mergeEnrichedTitle(base, base))
+
+        // A short details description still fills an empty base description.
+        val blank = base.copy(description = " ")
+        assertEquals("Коротко", mergeEnrichedTitle(blank, details).description)
     }
 }

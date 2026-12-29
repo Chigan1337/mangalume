@@ -146,14 +146,17 @@ class SourceRepository(
                 } else if (defaultsVersion < DEFAULTS_VERSION) {
                     // One-time migration to the current curated defaults: re-seed only when the stored selection is
                     // still untouched earlier default state (empty, the old English-first ids, or any earlier
-                    // curated set: v0.2.0 12 sources, v0.3.x 18 RU+global sources). Manual choices are untouched.
+                    // curated set: v0.2.0 12 sources, v0.3.x 18 RU+global sources, v0.4.0-v0.6.0 20 sources
+                    // including YAOILIB). Manual choices are untouched.
                     val legacyIds = OLD_DEFAULT_SOURCE_IDS.toSet()
                     val v2CuratedIds = (
                         DEFAULT_RU_SOURCE_IDS + V3_CURATED_EXTRA_RU_SOURCE_IDS +
                             DEFAULT_SOURCE_IDS.take(CURATED_GLOBAL_COUNT)
                         ).toSet()
+                    // Untouched v0.4.0-v0.6.0 curated set = v2 ids + YAOILIB (v0.7.0 adds YAOICHAN on top).
+                    val v4CuratedIds = v2CuratedIds + "YAOILIB"
                     val untouchedLegacy = enabled.isEmpty() ||
-                        enabled.all { it in legacyIds || it in v2CuratedIds }
+                        enabled.all { it in legacyIds || it in v2CuratedIds || it in v4CuratedIds }
                     if (untouchedLegacy) {
                         val curated = curatedDefaults(nonBroken)
                         if (curated.isNotEmpty()) {
@@ -220,8 +223,8 @@ class SourceRepository(
 
     /**
      * Adds a verified set of 18+ sources once, the first time adult mode becomes active.
-     * With a language filter set, only 18+ defaults for that language are considered (no verified Russian 18+
-     * source exists in the audit, so "ru" adds none); with no filter the original [DEFAULT_ADULT_IDS] list is used.
+     * With a language filter set, only 18+ defaults for that language are considered (v0.7.0: "ru" adds
+     * HENCHAN — Russian 18+ source whose search/details/pages work); with no filter [DEFAULT_ADULT_IDS] is used.
      */
     private fun ensureAdultDefaults() {
         if (!adultEnabled.value) return
@@ -448,8 +451,8 @@ class SourceRepository(
         const val KEY_LANGUAGE_FILTER = "source_language_filter"
         const val KEY_DEFAULTS_VERSION = "defaults_version"
 
-        private const val DEFAULTS_VERSION = 4
-        private const val MAX_DEFAULT_ENABLED = 20
+        private const val DEFAULTS_VERSION = 5
+        private const val MAX_DEFAULT_ENABLED = 21
         private const val CURATED_GLOBAL_COUNT = 2
         private const val MAX_DEFAULT_PINNED = 6
 
@@ -500,15 +503,19 @@ class SourceRepository(
             "COMX", "DESUME", "MANGABALL_RU", "MANGAPLUSPARSER_RU", "SENKURO", "TWOKINDS_RU",
         )
 
-        /** 18+ defaults used when no language filter is selected (unchanged list; all verified OK in the audit). */
+        /**
+         * 18+ defaults used when no language filter is selected. HENCHAN (v0.7.0) is the Russian 18+ source
+         * (live search/details/pages work; its list endpoints are under site maintenance so it is live-search
+         * only and is placed first so it gets pinned); the rest are audit-verified OK English/global sources.
+         */
         internal val DEFAULT_ADULT_IDS = listOf(
-            "NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI",
+            "HENCHAN", "NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI",
         )
 
         /**
          * Verified 18+ defaults per language filter. Languages not listed fall back to filtering [DEFAULT_ADULT_IDS]
-         * by locale. "ru" is intentionally empty: no Russian-language 18+ source passed the audit (HENCHAN only
-         * answers search queries, ALLHENTAI returns 404, MANGAZAVR/NUDEMOON fail TLS/DNS on the audit host).
+         * by locale. "ru" now has HENCHAN (v0.7.0 live probe: search 27, details OK, pages 31 OK); HENTAILIB is
+         * still partial (chapters/pages endpoint returns 404) and remains unverified.
          */
         internal val DEFAULT_ADULT_IDS_BY_LANGUAGE = mapOf(
             "en" to listOf("MANGA18", "MANGA_DISTRICT", "PORNCOMIC18", "HENTAI20", "HENTAINEXUS", "HENTAI3ZCC"),
@@ -516,7 +523,7 @@ class SourceRepository(
             "zh" to listOf("HANMAN18"),
             "id" to listOf("MIHENTAI", "LIANSCANS", "YURILAB", "KANZENIN"),
             "pt" to listOf("HENTAITOKYO"),
-            "ru" to emptyList(),
+            "ru" to listOf("HENCHAN"),
         )
 
         private val PRIORITY_KEYWORDS = listOf(

@@ -46,7 +46,22 @@ class VerifiedSourcesRuTest {
         assertTrue(VerifiedSources.OK_RU_SOURCE_IDS.none { it in VerifiedSources.OK_ADULT_SOURCE_IDS })
         assertEquals(
             VerifiedSources.OK_COUNT,
-            VerifiedSources.AUDIT_OK + VerifiedSources.DEEP_WORKS_ADDED + VerifiedSources.V04_LIBSOCIAL_ADDED,
+            VerifiedSources.AUDIT_OK + VerifiedSources.DEEP_WORKS_ADDED + VerifiedSources.V04_LIBSOCIAL_ADDED +
+                VerifiedSources.V07_RU_ADDED,
         )
+    }
+
+    @Test
+    fun v07RussianAdditionsAreVerifiedForTheirAudience() {
+        // YAOICHAN (Яой-тян) — non-adult Russian source, all operations pass.
+        assertTrue("YAOICHAN" in VerifiedSources.OK_SOURCE_IDS)
+        assertTrue("YAOICHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
+        assertFalse("YAOICHAN" in VerifiedSources.OK_ADULT_SOURCE_IDS)
+        // HENCHAN (Хентай-тян) — 18+ Russian source: search/details/pages work, list endpoints are down.
+        assertTrue("HENCHAN" in VerifiedSources.OK_SOURCE_IDS)
+        assertTrue("HENCHAN" in VerifiedSources.OK_ADULT_SOURCE_IDS)
+        assertFalse("HENCHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
+        // HENTAILIB still fails its pages endpoint and must stay unverified.
+        assertFalse("HENTAILIB" in VerifiedSources.OK_SOURCE_IDS)
     }
 }
