@@ -103,6 +103,7 @@ import com.mangalume.reader.ui.components.LoadingShimmer
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.components.RatingBadge
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.ui.visibleTitleTags
 
 @Composable
 fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
@@ -121,7 +122,10 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     val inLibrary = library.any { it.key == title.key }
     val historyEntry = history.firstOrNull { it.title.key == title.key }
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
-    val resolvedTags = remember(current.key, current.tags, aliasIndex) { current.resolvedTagLabels(aliasIndex) }
+    // Hide parser placeholders such as "Unknown" / "null" / "#" — they must never render as genre chips.
+    val resolvedTags = remember(current.key, current.tags, aliasIndex) {
+        visibleTitleTags(current.resolvedTagLabels(aliasIndex))
+    }
     var descExpanded by rememberSaveable(title.key) { mutableStateOf(false) }
     var newestFirst by rememberSaveable(title.key) { mutableStateOf(true) }
     val listState = rememberLazyListState()
@@ -233,9 +237,13 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RatingBadge(rating = current.rating, large = true)
-                        if (ui.ratingAggregate?.hasAverageAcrossSources() == true) {
-                            AverageRatingBadge(aggregate = ui.ratingAggregate, large = true, showCount = true)
+                        val aggregate = ui.ratingAggregate
+                        if (aggregate != null && aggregate.hasAverageAcrossSources()) {
+                            // Single header rating: the cross-source average replaces the own-source
+                            // rating (this source stays visible in the RatingSummaryCard breakdown).
+                            AverageRatingBadge(aggregate = aggregate, large = true, showCount = true)
+                        } else {
+                            RatingBadge(rating = current.rating, large = true)
                         }
                     }
                 }
@@ -420,11 +428,17 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
         }
 
         // --------------------------------------------------------------- Tags
-        if (resolvedTags.isNotEmpty()) {
-            item(key = "title_tags") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 12.dp)) {
-                    Text("Жанры и темы", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
-                    Spacer(Modifier.height(8.dp))
+        item(key = "title_tags") {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 12.dp)) {
+                Text("Жанры и темы", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
+                Spacer(Modifier.height(8.dp))
+                if (resolvedTags.isEmpty()) {
+                    Text(
+                        text = "Жанры не указаны",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
                     ChipFlow {
                         resolvedTags.forEach { label ->
                             Pill(
@@ -928,7 +942,7 @@ private fun ChapterRow(
                 }
                 task != null && task.status.isActive -> {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable { onCancelDownload(task.id) },
+                        modifier = Modifier.size(48.dp).clip(CircleShape).clickable { onCancelDownload(task.id) },
                         contentAlignment = Alignment.Center,
                     ) {
                         CircularProgressIndicator(
@@ -942,7 +956,7 @@ private fun ChapterRow(
                 }
                 task != null && task.status == DownloadStatus.ERROR -> {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable { onRetryDownload(task.id) },
+                        modifier = Modifier.size(48.dp).clip(CircleShape).clickable { onRetryDownload(task.id) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -955,7 +969,7 @@ private fun ChapterRow(
                 }
                 else -> {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onDownload),
+                        modifier = Modifier.size(48.dp).clip(CircleShape).clickable(onClick = onDownload),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -968,7 +982,7 @@ private fun ChapterRow(
                 }
             }
             Box(
-                modifier = Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onToggleRead),
+                modifier = Modifier.size(48.dp).clip(CircleShape).clickable(onClick = onToggleRead),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

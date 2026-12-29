@@ -104,6 +104,61 @@ internal data class SourceSelection(
 )
 
 /**
+ * Fan-out timing policy for one live search. Pure data so the wave/budget math is unit-testable:
+ * worst case for 16 sources in ALL scope is `ceil(16 / 8) * 15 s = 30 s`, inside the 40 s budget.
+ */
+internal data class SearchFanOutPolicy(
+    val concurrency: Int,
+    val perSourceTimeoutMs: Long,
+    val budgetMs: Long,
+    val maxPages: Int,
+) {
+    /** Number of worker waves (ceil) required to dispatch [sourceCount] sources. */
+    fun waves(sourceCount: Int): Int {
+        if (sourceCount <= 0 || concurrency <= 0) return 0
+        return (sourceCount + concurrency - 1) / concurrency
+    }
+
+    /** Worst-case elapsed time when every source burns its full per-source timeout. */
+    fun worstCaseMs(sourceCount: Int): Long = waves(sourceCount).toLong() * perSourceTimeoutMs
+}
+
+/** Selects the worker pool, per-source timeout, overall budget and page cap for a search. */
+internal fun searchFanOutPolicy(scope: SearchScope, discover: Boolean): SearchFanOutPolicy {
+    val maxPages = when {
+        discover -> 1
+        scope == SearchScope.PINNED -> SearchCoordinator.PINNED_MAX_PAGES
+        else -> SearchCoordinator.ALL_MAX_PAGES
+    }
+    return if (scope == SearchScope.PINNED) {
+        SearchFanOutPolicy(
+            concurrency = SearchCoordinator.PINNED_CONCURRENCY,
+            perSourceTimeoutMs = SearchCoordinator.PINNED_TIMEOUT_MS,
+            budgetMs = SearchCoordinator.SEARCH_BUDGET_MS,
+            maxPages = maxPages,
+        )
+    } else {
+        SearchFanOutPolicy(
+            concurrency = SearchCoordinator.ALL_CONCURRENCY,
+            perSourceTimeoutMs = SearchCoordinator.ALL_TIMEOUT_MS,
+            budgetMs = SearchCoordinator.SEARCH_BUDGET_MS,
+            maxPages = maxPages,
+        )
+    }
+}
+
+/**
+ * True when a failed source outcome should be treated as a soft timeout rather than a hard network failure:
+ * either the coordinator's per-source `withTimeoutOrNull` fired ([wasTimeout]) or the parser/HTTP layer reported a
+ * timeout (e.g. OkHttp call timeout mapped to "источник не ответил вовремя").
+ */
+internal fun isTimeoutFailure(wasTimeout: Boolean, message: String?): Boolean {
+    if (wasTimeout) return true
+    val m = message?.lowercase(Locale.ROOT) ?: return false
+    return "таймаут" in m || "timeout" in m || "timed out" in m || "не ответил вовремя" in m
+}
+
+/**
  * Chooses which sources a search actually contacts.
  *  - PINNED: every (non-broken) pinned source is attempted, even if its health is currently poor.
  *  - ALL: only healthy/searchable sources are attempted (RU first, then pinned, then the rest), capped at
@@ -387,14 +442,10 @@ class SearchCoordinator(
             val hasQuery = query.isNotBlank()
             val constrained = filter.isConstrained()
             val discover = !hasQuery && !constrained
-            val maxPages = when {
-                discover -> 1
-                scopeSel == SearchScope.PINNED -> PINNED_MAX_PAGES
-                else -> ALL_MAX_PAGES
-            }
-            val concurrency = if (scopeSel == SearchScope.PINNED) PINNED_CONCURRENCY else ALL_CONCURRENCY
-            val sourceTimeoutMs = if (scopeSel == SearchScope.PINNED) PINNED_TIMEOUT_MS else ALL_TIMEOUT_MS
-            val workerCount = minOf(concurrency, attempted.size)
+            val policy = searchFanOutPolicy(scopeSel, discover)
+            val maxPages = policy.maxPages
+            val sourceTimeoutMs = policy.perSourceTimeoutMs
+            val workerCount = minOf(policy.concurrency, attempted.size)
             val attemptedIds = attempted.map { it.id }
 
             val resultsBySource = ConcurrentHashMap<String, List<TitleDto>>()
@@ -432,7 +483,7 @@ class SearchCoordinator(
             }
 
             val nextIndex = AtomicInteger(0)
-            val timedOut = withTimeoutOrNull(SEARCH_BUDGET_MS) {
+            val timedOut = withTimeoutOrNull(policy.budgetMs) {
                 coroutineScope {
                     repeat(workerCount) {
                         launch {
@@ -487,11 +538,16 @@ class SearchCoordinator(
                                 when (finalOutcome.status) {
                                     SourceSearchStatus.DONE, SourceSearchStatus.EMPTY ->
                                         healthStore.recordSuccess(src.id, elapsedMs)
-                                    SourceSearchStatus.ERROR -> healthStore.recordFailure(
-                                        src.id,
-                                        if (wasTimeout) "timeout" else finalOutcome.message,
-                                        elapsedMs,
-                                    )
+                                    SourceSearchStatus.ERROR ->
+                                        // Timeouts are soft failures: a loaded emulator/network can time out many
+                                        // healthy sources in one search, and hiding them for 10 minutes after a
+                                        // single flaky search is worse than retrying. Hard errors (DNS/HTTP/parse)
+                                        // keep the original 2-strike/10-minute cooldown.
+                                        if (isTimeoutFailure(wasTimeout, finalOutcome.message)) {
+                                            healthStore.recordTimeout(src.id, elapsedMs)
+                                        } else {
+                                            healthStore.recordFailure(src.id, finalOutcome.message, elapsedMs)
+                                        }
                                     // UNSUPPORTED means the parser has no search endpoint, not that the source is
                                     // dead: keep it healthy for catalog indexing/defaults, just report it honestly.
                                     else -> Unit
@@ -742,9 +798,21 @@ class SearchCoordinator(
          */
         const val MAX_RESULT_ITEMS = 2000
 
-        const val SEARCH_BUDGET_MS = 35_000L
-        const val PINNED_TIMEOUT_MS = 12_000L
-        const val ALL_TIMEOUT_MS = 10_000L
+        /**
+         * Overall live-search budget. 16 sources with [ALL_CONCURRENCY] = 8 fit in two waves of
+         * [ALL_TIMEOUT_MS] = 15 s (30 s worst case); the 40 s cap leaves room for parser init / final publish.
+         */
+        const val SEARCH_BUDGET_MS = 40_000L
+
+        /** Per-source timeout in PINNED scope (5 workers, up to 4 pages per source). */
+        const val PINNED_TIMEOUT_MS = 15_000L
+
+        /**
+         * Per-source timeout in ALL scope. Raised from 10 s: the first cold search may still pay a bounded
+         * filter-options fetch (4 s) plus the list request, and emulator TLS/parse jitter needs headroom.
+         * Timeouts are now recorded as soft failures (see [SourceHealthStore.recordTimeout]).
+         */
+        const val ALL_TIMEOUT_MS = 15_000L
         const val PINNED_CONCURRENCY = 5
         const val ALL_CONCURRENCY = 8
         const val MAX_ALL_SOURCES_PER_SEARCH = 80

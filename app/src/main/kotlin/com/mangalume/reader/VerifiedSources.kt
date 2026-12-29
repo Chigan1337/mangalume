@@ -5,8 +5,10 @@ package com.mangalume.reader
  * Do not edit by hand; regenerate from the audit JSON when parsers or the audit change.
  *
  * - OK_SOURCE_IDS: every audit entry with status OK (399), plus Russian deep-check WORKS
- *   entries that failed the single popular probe but passed the full deep check (MANGACHAN).
- * - OK_RU_SOURCE_IDS: OK entries whose locale is Russian, plus Russian deep-check WORKS.
+ *   entries that failed the single popular probe but passed the full deep check (MANGACHAN),
+ *   plus v0.4.0 live-probed Russian sources made usable by the `api.cdnlibs.org` Referer /
+ *   Site-Id / summary-shim fixes (MANGALIB, YAOILIB — see docs/RU_SOURCES.md).
+ * - OK_RU_SOURCE_IDS: OK entries whose locale is Russian, plus deep-check/live additions.
  * - OK_ADULT_SOURCE_IDS: OK entries flagged isAdult in the audit.
  */
 object VerifiedSources {
@@ -16,12 +18,13 @@ object VerifiedSources {
     const val AUDIT_OK_ADULT: Int = 92
     const val AUDIT_OK_RU: Int = 15
 
-    /** Total verified ids in [OK_SOURCE_IDS] (audit OK + deep-check WORKS additions). */
-    const val OK_COUNT: Int = 400
-    const val OK_NON_ADULT_COUNT: Int = 308
+    /** Total verified ids in [OK_SOURCE_IDS] (audit OK + deep-check WORKS + v0.4.0 LibSocial additions). */
+    const val OK_COUNT: Int = 402
+    const val OK_NON_ADULT_COUNT: Int = 310
     const val OK_ADULT_COUNT: Int = 92
-    const val OK_RU_COUNT: Int = 16
+    const val OK_RU_COUNT: Int = 18
     const val DEEP_WORKS_ADDED: Int = 1
+    const val V04_LIBSOCIAL_ADDED: Int = 2
 
     val OK_SOURCE_IDS: Set<String> = setOf(
         "AINZSCANS", "ALLMANGA", "ANZMANGASHD", "APOLL_COMICS", "AQUAMANGA", "ARABTOONS",
@@ -55,7 +58,7 @@ object VerifiedSources {
         "MANGABALL_TH", "MANGABALL_TR", "MANGABALL_UK", "MANGABALL_VI", "MANGABALL_ZH", "MANGABUFF",
         "MANGACHAN", "MANGADASS", "MANGADNA", "MANGADOTNET", "MANGAECLIPSE", "MANGAFORFREE",
         "MANGAFREAK", "MANGAGEKO", "MANGAGG", "MANGAGO", "MANGAHERE", "MANGAHUB_IO",
-        "MANGAKIMI", "MANGAKIO", "MANGALC", "MANGAMANIACS", "MANGAMOINS", "MANGAONI",
+        "MANGAKIMI", "MANGAKIO", "MANGALC", "MANGALIB", "MANGAMANIACS", "MANGAMOINS", "MANGAONI",
         "MANGAOWL_IO", "MANGAPARK", "MANGAPILL", "MANGAPLUSPARSER_DE", "MANGAPLUSPARSER_EN", "MANGAPLUSPARSER_ES",
         "MANGAPLUSPARSER_FR", "MANGAPLUSPARSER_ID", "MANGAPLUSPARSER_PTBR", "MANGAPLUSPARSER_RU", "MANGAPLUSPARSER_TH", "MANGAPLUSPARSER_VI",
         "MANGAREAD", "MANGASORIGINES", "MANGASTARZ", "MANGASUSHI", "MANGASUSUKU", "MANGASWAT",
@@ -88,15 +91,15 @@ object VerifiedSources {
         "XCOMIC_FR", "XCOMIC_HU", "XCOMIC_ID", "XCOMIC_IT", "XCOMIC_JA", "XCOMIC_KO",
         "XCOMIC_MN", "XCOMIC_PL", "XCOMIC_PT", "XCOMIC_PT_BR", "XCOMIC_RO", "XCOMIC_RU",
         "XCOMIC_TH", "XCOMIC_TR", "XCOMIC_UK", "XCOMIC_VI", "XCOMIC_ZH", "XCOMIC_ZH_HK",
-        "XIUTAKU", "XMANHWA", "XOXOCOMICS", "XSANOMANGA", "YAKSHACOMICS", "YAOIMANGAONLINE",
+        "XIUTAKU", "XMANHWA", "XOXOCOMICS", "XSANOMANGA", "YAKSHACOMICS", "YAOILIB", "YAOIMANGAONLINE",
         "YCSCAN", "YKMH", "YOKAITEAM", "YURILAB", "YURIMOONSUB", "YURIONAIR",
         "YURIONLINE", "ZENMANGA", "ZINMANGA", "ZLIBRARY",
     )
 
     val OK_RU_SOURCE_IDS: Set<String> = setOf(
-        "COMX", "DESUME", "MANGABALL_RU", "MANGABUFF", "MANGACHAN", "MANGAPLUSPARSER_RU",
+        "COMX", "DESUME", "MANGABALL_RU", "MANGABUFF", "MANGACHAN", "MANGALIB", "MANGAPLUSPARSER_RU",
         "READMANGA_RU", "REMANGA", "SEIMANGA", "SELFMANGA", "SENKURO", "TOMILOLIB",
-        "TWOKINDS_RU", "WAMANGA", "XCOMIC_RU", "ZENMANGA",
+        "TWOKINDS_RU", "WAMANGA", "XCOMIC_RU", "YAOILIB", "ZENMANGA",
     )
 
     val OK_ADULT_SOURCE_IDS: Set<String> = setOf(

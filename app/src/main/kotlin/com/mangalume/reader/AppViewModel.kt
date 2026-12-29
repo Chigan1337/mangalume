@@ -657,6 +657,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Refreshes the catalog: incrementally (2 newest pages per source) when any selected source already has a
+     * full index, otherwise a full deep build. [forceFull] always runs the deep rebuild (e.g. "Пересобрать").
+     */
+    fun refreshCatalogIndex(language: String? = "ru", forceFull: Boolean = false) {
+        val srcState = sources.state.value
+        if (!srcState.loaded) {
+            emit("Список источников ещё загружается")
+            return
+        }
+        val lang = normalizeLanguageFilter(language)
+        val selected = srcState.visibleSources(adultEnabled.value)
+            .filter { !it.isBroken && healthStore.isHealthy(it.id) && (lang == null || it.languageCode() == lang) }
+        if (selected.isEmpty()) {
+            emit("Нет проверенных источников для каталога")
+            return
+        }
+        val tagIds = (searchFilter.value.includeTags + DEFAULT_INDEX_TAGS).distinct()
+        try {
+            val started = catalogIndexer.startRefreshOrFull(selected, tagIds = tagIds, forceFull = forceFull)
+            if (started) {
+                container.prefs.edit().putBoolean(PREF_AUTO_CATALOG, true).apply()
+                emit(
+                    (if (forceFull) "Пересборка каталога: " else "Обновление каталога: ") +
+                        "${selected.size} ${pluralSources(selected.size)}"
+                )
+            } else {
+                emit("Индексация каталога уже идёт")
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            emit("Не удалось запустить индексацию: ${t.friendlyMessage()}")
+        }
+    }
+
     /** Stops an in-flight deep catalog indexing pass; already indexed titles stay in the catalog. */
     fun cancelCatalogIndex() {
         try {

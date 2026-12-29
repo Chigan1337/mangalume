@@ -60,6 +60,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,7 +75,6 @@ import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.bestCoverUrl
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.chapterDisplayTitle
-import com.mangalume.reader.data.displayTags
 import com.mangalume.reader.data.historyProgress
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.pluralRecords
@@ -363,6 +365,7 @@ private fun LanguageChip(
     onClick: () -> Unit,
 ) {
     val shape = CircleShape
+    val isSelected = selected
     Row(
         modifier = Modifier
             .heightIn(min = 44.dp)
@@ -377,7 +380,8 @@ private fun LanguageChip(
                     Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
                 }
             )
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { this.selected = isSelected }
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -410,7 +414,7 @@ private fun ContinueHero(entry: HistoryEntryDto, onClick: () -> Unit) {
             .heightIn(min = 200.dp)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = "Продолжить чтение", onClick = onClick)
     ) {
         CoverImage(
             url = title.bestCoverUrl(),
@@ -494,11 +498,12 @@ private fun ContinueHero(entry: HistoryEntryDto, onClick: () -> Unit) {
                 color = Color.White.copy(alpha = 0.66f),
             )
             Spacer(Modifier.height(12.dp))
+            // Visual call-to-action only: the whole hero card above is the single click target
+            // (no nested clickable, so TalkBack exposes one action instead of two).
             Row(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(Ml.Lavender)
-                    .clickable(onClick = onClick)
                     .padding(horizontal = 16.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),

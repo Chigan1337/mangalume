@@ -1,6 +1,7 @@
 package com.mangalume.reader.catalog
 
 import com.mangalume.reader.core.CoreRepository
+import com.mangalume.reader.data.IndexSourceStateDto
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.RawTagDto
@@ -39,6 +40,39 @@ data class CatalogIndexProgress(
     val lastIndexedAt: Long = 0L,
     val message: String? = null,
 )
+
+/**
+ * How a manual "refresh catalog" run indexes its selected sources (see [planCatalogRefresh]): either the fast
+ * incremental [refresh] pass (`deep = false`, newest pages only) or a full deep build ([full]).
+ */
+internal data class CatalogRefreshPlan(
+    val full: List<SourceDto> = emptyList(),
+    val refresh: List<SourceDto> = emptyList(),
+) {
+    val isEmpty: Boolean get() = full.isEmpty() && refresh.isEmpty()
+    val isRefreshOnly: Boolean get() = full.isEmpty() && refresh.isNotEmpty()
+}
+
+/**
+ * Pure mode decision for a manual catalog update ("Обновить каталог"):
+ * - sources that already have their own full index (`lastFullAt > 0` in [status], matching
+ *   `source.id.ifBlank { source.name }` — the same key passed to `core.indexMark`) get the fast incremental
+ *   newest-only refresh (`deep = false`, 2 pages each, seconds);
+ * - sources WITHOUT a full index (fresh install/empty catalog, or a newly added source such as MANGALIB in
+ *   v0.4.0) get a full deep build of just those sources in the same run (refresh phase first, deep phase after);
+ * - [forceFull] = true forces a full deep rebuild of every selected source (old behaviour).
+ */
+internal fun planCatalogRefresh(
+    sources: List<SourceDto>,
+    status: List<IndexSourceStateDto>,
+    forceFull: Boolean = false,
+): CatalogRefreshPlan {
+    if (sources.isEmpty()) return CatalogRefreshPlan()
+    if (forceFull) return CatalogRefreshPlan(full = sources.toList(), refresh = emptyList())
+    val fullIndexedKeys = status.filter { it.lastFullAt > 0L }.mapTo(HashSet()) { it.sourceId }
+    val (full, refresh) = sources.partition { it.id.ifBlank { it.name } !in fullIndexedKeys }
+    return CatalogRefreshPlan(full = full, refresh = refresh)
+}
 
 /**
  * Deep local-catalog indexer for MangaLume v0.3.0.
@@ -101,6 +135,90 @@ class CatalogIndexer(
                 val self = coroutineContext[Job]
                 try {
                     val indexed = runIndexing(snapshot, deep, tagIds)
+                    _state.update {
+                        it.copy(
+                            active = false,
+                            doneSources = it.totalSources,
+                            indexedTitles = indexed,
+                            currentSource = null,
+                            phase = PHASE_DONE,
+                            lastIndexedAt = System.currentTimeMillis(),
+                        )
+                    }
+                } catch (c: CancellationException) {
+                    _state.update {
+                        it.copy(
+                            active = false,
+                            currentSource = null,
+                            phase = PHASE_CANCELLED,
+                            message = MESSAGE_CANCELLED,
+                        )
+                    }
+                    throw c
+                } catch (t: Throwable) {
+                    _state.update {
+                        it.copy(
+                            active = false,
+                            currentSource = null,
+                            phase = PHASE_ERROR,
+                            message = shortError(t),
+                        )
+                    }
+                } finally {
+                    synchronized(jobLock) {
+                        if (job === self) job = null
+                    }
+                }
+            }
+            job = launched
+            return true
+        }
+    }
+
+    /**
+     * Manual catalog update entry point ("Обновить каталог"): if at least one selected source already has a
+     * full index (`lastFullAt > 0` in `core.indexStatus()`), every selected source gets the fast incremental
+     * refresh (`deep = false`, newest pages only, seconds instead of several minutes). If none of the selected
+     * sources has a full index yet (fresh install / empty catalog), or `core.indexStatus()` fails, every selected
+     * source gets a full deep build. [forceFull] = true always rebuilds deeply (old behaviour).
+     * Returns false (no-op) when a run is already active. [start] is unchanged.
+     */
+    fun startRefreshOrFull(
+        sources: List<SourceDto>,
+        tagIds: List<String> = emptyList(),
+        forceFull: Boolean = false,
+    ): Boolean {
+        val snapshot = sources.toList()
+        synchronized(jobLock) {
+            if (job?.isActive == true || _state.value.active) return false
+            _state.update {
+                it.copy(
+                    active = true,
+                    language = "ru",
+                    doneSources = 0,
+                    totalSources = snapshot.size,
+                    indexedTitles = 0,
+                    currentSource = null,
+                    phase = if (forceFull) PHASE_PREPARE else PHASE_REFRESH,
+                    message = null,
+                )
+            }
+            val launched = scope.launch(Dispatchers.IO) {
+                val self = coroutineContext[Job]
+                try {
+                    val status = if (forceFull) {
+                        emptyList()
+                    } else {
+                        try {
+                            core.indexStatus()
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    }
+                    val plan = planCatalogRefresh(snapshot, status, forceFull)
+                    val indexed = runIndexingPlan(plan, tagIds)
                     _state.update {
                         it.copy(
                             active = false,
@@ -213,8 +331,23 @@ class CatalogIndexer(
     // Implementation
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun runIndexing(sources: List<SourceDto>, deep: Boolean, tagIds: List<String>): Int {
-        val aliasesById: Map<String, TagInfo> = if (deep) {
+    private suspend fun runIndexing(sources: List<SourceDto>, deep: Boolean, tagIds: List<String>): Int =
+        if (deep) runMixedIndexing(emptyList(), sources, tagIds) else runMixedIndexing(sources, emptyList(), tagIds)
+
+    private suspend fun runIndexingPlan(plan: CatalogRefreshPlan, tagIds: List<String>): Int =
+        runMixedIndexing(plan.refresh, plan.full, tagIds)
+
+    /**
+     * Runs the fast incremental pass ([refreshSources], `deep = false`) first and the deep pass
+     * ([fullSources], `deep = true`) afterwards, sharing one title counter and one progress state.
+     */
+    private suspend fun runMixedIndexing(
+        refreshSources: List<SourceDto>,
+        fullSources: List<SourceDto>,
+        tagIds: List<String>,
+    ): Int {
+        val anyDeep = fullSources.isNotEmpty()
+        val aliasesById: Map<String, TagInfo> = if (anyDeep) {
             try {
                 core.tagsAliases().associateBy { it.id }
             } catch (c: CancellationException) {
@@ -226,11 +359,23 @@ class CatalogIndexer(
             emptyMap()
         }
         val run = RunContext(
-            deep = deep,
-            tagIds = if (deep) (tagIds + DEFAULT_TAG_IDS).map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct() else emptyList(),
+            deep = anyDeep,
+            tagIds = if (anyDeep) (tagIds + DEFAULT_TAG_IDS).map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct() else emptyList(),
             aliasesById = aliasesById,
         )
         val done = AtomicInteger(0)
+        runPhase(refreshSources, deep = false, run = run, done = done)
+        runPhase(fullSources, deep = true, run = run, done = done)
+        return run.indexedKeys.size
+    }
+
+    private suspend fun runPhase(
+        sources: List<SourceDto>,
+        deep: Boolean,
+        run: RunContext,
+        done: AtomicInteger,
+    ) {
+        if (sources.isEmpty()) return
         coroutineScope {
             val semaphore = Semaphore(SOURCE_CONCURRENCY)
             for (source in sources) {
@@ -267,7 +412,6 @@ class CatalogIndexer(
                 }
             }
         }
-        return run.indexedKeys.size
     }
 
     private suspend fun indexSourceDeep(run: RunContext, sourceId: String, display: String) {
@@ -751,6 +895,10 @@ class CatalogIndexer(
             "TWOKINDS" to SourceIndexProfile(popularPages = 2, newestPages = 1, tagPages = 2, tagBudgetPages = 4),
             // Lists work (63 titles) although filterOptions fails.
             "YAKSHACOMICS" to SourceIndexProfile(popularPages = 5, newestPages = 4, tagPages = 4, tagBudgetPages = 16),
+            // v0.4.0: 60/page, fast API lists; filterOptions 403 -> no native tag passes, cards carry no genres.
+            "MANGALIB" to SourceIndexProfile(popularPages = 30, newestPages = 12, tagPages = 4, tagBudgetPages = 8),
+            // v0.4.0: SlashLib (BL), 60/page but a niche catalogue; filterOptions 403.
+            "YAOILIB" to SourceIndexProfile(popularPages = 12, newestPages = 4, tagPages = 4, tagBudgetPages = 8),
             // Popular/newest fail on host; text search only.
             "HENCHAN" to SourceIndexProfile(popularPages = 1, newestPages = 1, tagPages = 2, tagBudgetPages = 4),
         )

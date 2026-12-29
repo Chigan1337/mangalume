@@ -118,15 +118,19 @@ class SourceLanguageTest {
     @Test
     fun russianVerifiedDefaultsArePresentAndDistinct() {
         val ru = SourceRepository.DEFAULT_RU_SOURCE_IDS
-        assertTrue("expected at least 6 verified Russian defaults, got ${ru.size}", ru.size in 6..10)
+        assertTrue("expected at least 6 verified Russian defaults, got ${ru.size}", ru.size in 6..12)
         assertEquals(ru.size, ru.distinct().size)
         assertTrue("Seimanga must be a Russian default", "SEIMANGA" in ru)
-        for (expected in listOf("MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN")) {
+        for (expected in listOf("MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN", "MANGALIB")) {
             assertTrue("$expected should be a Russian default", expected in ru)
         }
-        // Unverified / failing-on-host Russian sources must never be defaults.
-        for (bad in listOf("MANGALIB", "MINTMANGA", "USAGI", "ALLHENTAI", "ACOMICS", "HENCHAN", "MANGAZAVR", "NUDEMOON")) {
+        // Unverified / failing Russian sources must never be defaults.
+        // MANGALIB moved to defaults in v0.4.0: fixed via api.cdnlibs.org Referer/Site-Id shim (live probe WORKS).
+        for (bad in listOf("MINTMANGA", "USAGI", "ALLHENTAI", "ACOMICS", "HENCHAN", "MANGAZAVR", "NUDEMOON")) {
             assertFalse("$bad must not be a default", bad in ru)
+        }
+        for (fixed in listOf("MANGALIB", "YAOILIB")) {
+            assertTrue("$fixed must be a verified Russian source", fixed in ru || fixed in VerifiedSources.OK_RU_SOURCE_IDS)
         }
     }
 

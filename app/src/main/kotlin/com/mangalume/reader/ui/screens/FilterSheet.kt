@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +34,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -47,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,9 +88,12 @@ import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.ErrorCard
 import com.mangalume.reader.ui.components.LoadingShimmer
 import com.mangalume.reader.ui.components.MlSegmented
+import com.mangalume.reader.ui.components.NoOverscroll
 import com.mangalume.reader.ui.components.Pill
+import com.mangalume.reader.ui.isJunkTagLabel
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,6 +109,13 @@ fun FilterSheet(
     onApply: (FilterDto) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // Explicit close (used by the header X button): animate the sheet away, then report dismissal.
+    val dismissSheet: () -> Unit = {
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) onDismiss()
+        }
+    }
     var draft by remember { mutableStateOf(current.canonicalized(tags).sanitized(adultEnabled)) }
     var tagSearch by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<Int?>(null) }
@@ -131,6 +141,10 @@ fun FilterSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        // The sheet hosts a long filter form. Drag-to-dismiss gestures are disabled on purpose so
+        // scrolling to the end (overscroll) can never wobble or drag the sheet closed; the X button,
+        // a tap on the scrim and system Back still dismiss it.
+        sheetGesturesEnabled = false,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         dragHandle = {
@@ -152,175 +166,190 @@ fun FilterSheet(
                 .fillMaxHeight(0.93f)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Фильтры", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurface)
                     Text(
-                        "Проверяются ядром по каждому источнику",
+                        text = "Проверяются ядром по каждому источнику",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 TextButton(onClick = { draft = FilterDto(); tagSearch = "" }) { Text("Сбросить") }
+                IconButton(onClick = dismissSheet) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть фильтры",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-            ) {
-                // ---------------------------------------------------- Genres
-                FilterSection(
-                    title = "Жанры и темы",
-                    subtitle = "Нажмите — включить ✓ · удерживайте — исключить ⊖ (красный) · нажмите на выбранный — снять",
+            // No platform stretch/glow here: edge overscroll inside a ModalBottomSheet used to wobble it.
+            NoOverscroll {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
-                    SheetTextField(
-                        value = tagSearch,
-                        onValueChange = { tagSearch = it.take(40) },
-                        placeholder = "Найти жанр…",
-                        leadingIcon = Icons.Rounded.Search,
-                        trailing = if (tagSearch.isNotEmpty()) {
-                            {
-                                Box(
-                                    Modifier
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .clickable { tagSearch = "" },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Очистить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        } else null,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    when {
-                        tagsError != null && tags.isEmpty() -> {
-                            ErrorCard(
-                                message = tagsError,
-                                title = "Список жанров недоступен",
-                            )
-                        }
-                        tags.isEmpty() -> {
-                            LoadingShimmer(Modifier.fillMaxWidth().height(72.dp), RoundedCornerShape(16.dp))
-                        }
-                        else -> {
-                            val allowedTags = visibleFilterTags(tags, adultEnabled)
-                            val selectedInclude = draft.includeTags.distinct().mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
-                            val selectedExclude = draft.excludeTags.distinct()
-                                .filter { it !in draft.includeTags }
-                                .mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
-                            val rest = allowedTags
-                                .filter { it.id !in draft.includeTags && it.id !in draft.excludeTags }
-                                .filter { matchesTagQuery(it, tagSearch) }
-                                .sortedBy { it.label.lowercase(Locale.ROOT) }
-                            val ordered = selectedInclude + selectedExclude + rest
-                            if (ordered.isEmpty()) {
-                                Text(
-                                    text = "Жанр не найден. Проверьте написание или очистите поиск.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                ChipFlow {
-                                    ordered.forEach { tag ->
-                                        val included = tag.id in draft.includeTags
-                                        val excluded = tag.id in draft.excludeTags
-                                        TagTriChip(
-                                            tag = tag,
-                                            included = included,
-                                            excluded = excluded,
-                                            onClick = { draft = draft.onTagClick(tag.id) },
-                                            onLongClick = { draft = draft.onTagLongClick(tag.id) },
-                                        )
+                    // ---------------------------------------------------- Genres
+                    FilterSection(
+                        title = "Жанры и темы",
+                        subtitle = "Нажмите — включить ✓ · удерживайте — исключить ⊖ (красный) · нажмите на выбранный — снять",
+                    ) {
+                        SheetTextField(
+                            value = tagSearch,
+                            onValueChange = { tagSearch = it.take(40) },
+                            placeholder = "Найти жанр…",
+                            leadingIcon = Icons.Rounded.Search,
+                            trailing = if (tagSearch.isNotEmpty()) {
+                                {
+                                    Box(
+                                        Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable { tagSearch = "" },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Очистить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
                                     }
                                 }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        when {
+                            tagsError != null && tags.isEmpty() -> {
+                                ErrorCard(
+                                    message = tagsError,
+                                    title = "Список жанров недоступен",
+                                )
                             }
-                            Spacer(Modifier.height(4.dp))
+                            tags.isEmpty() -> {
+                                LoadingShimmer(Modifier.fillMaxWidth().height(72.dp), RoundedCornerShape(16.dp))
+                            }
+                            else -> {
+                                // Hide dictionary placeholders ("Unknown", "n/a", "#", ...) from the picker.
+                                val allowedTags = visibleFilterTags(tags, adultEnabled)
+                                    .filterNot { isJunkTagLabel(it.label) || isJunkTagLabel(it.id) }
+                                val selectedInclude = draft.includeTags.distinct().mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                                val selectedExclude = draft.excludeTags.distinct()
+                                    .filter { it !in draft.includeTags }
+                                    .mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                                val rest = allowedTags
+                                    .filter { it.id !in draft.includeTags && it.id !in draft.excludeTags }
+                                    .filter { matchesTagQuery(it, tagSearch) }
+                                    .sortedBy { it.label.lowercase(Locale.ROOT) }
+                                val ordered = selectedInclude + selectedExclude + rest
+                                if (ordered.isEmpty()) {
+                                    Text(
+                                        text = "Жанр не найден. Проверьте написание или очистите поиск.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    ChipFlow {
+                                        ordered.forEach { tag ->
+                                            val included = tag.id in draft.includeTags
+                                            val excluded = tag.id in draft.excludeTags
+                                            TagTriChip(
+                                                tag = tag,
+                                                included = included,
+                                                excluded = excluded,
+                                                onClick = { draft = draft.onTagClick(tag.id) },
+                                                onLongClick = { draft = draft.onTagLongClick(tag.id) },
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Если выбрано несколько жанров",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                MlSegmented(
+                                    options = listOf("Все выбранные (И)", "Любой из (ИЛИ)"),
+                                    selectedIndex = if (draft.tagMode == "any") 1 else 0,
+                                    onSelect = { draft = draft.copy(tagMode = if (it == 1) "any" else "all") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+
+                    // ---------------------------------------------------- Status
+                    FilterSection(title = "Статус", subtitle = "Несколько значений объединяются по «ИЛИ»") {
+                        ChipFlow {
+                            STATUS_OPTIONS.forEach { opt ->
+                                ToggleChip(
+                                    label = opt.label,
+                                    selected = opt.value in draft.states,
+                                    onClick = { draft = draft.copy(states = toggleValue(draft.states, opt.value)) },
+                                )
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------------ Type
+                    FilterSection(title = "Тип") {
+                        ChipFlow {
+                            visibleTypes.forEach { opt ->
+                                ToggleChip(
+                                    label = opt.label,
+                                    selected = opt.value in draft.types,
+                                    onClick = { draft = draft.copy(types = toggleValue(draft.types, opt.value)) },
+                                )
+                            }
+                        }
+                    }
+
+                    // --------------------------------------------------- Content
+                    FilterSection(title = "Контент") {
+                        ChipFlow {
+                            visibleRatings.forEach { opt ->
+                                ToggleChip(
+                                    label = opt.label,
+                                    selected = opt.value in draft.contentRatings,
+                                    onClick = { draft = draft.copy(contentRatings = toggleValue(draft.contentRatings, opt.value)) },
+                                )
+                            }
+                        }
+                        if (!adultEnabled) {
                             Text(
-                                text = "Если выбрано несколько жанров",
-                                style = MaterialTheme.typography.labelMedium,
+                                text = "Рейтинг 18+, взрослые типы и жанры 18+ (Хентай, 18+) скрыты — включите их в настройках.",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            MlSegmented(
-                                options = listOf("Все выбранные (И)", "Любой из (ИЛИ)"),
-                                selectedIndex = if (draft.tagMode == "any") 1 else 0,
-                                onSelect = { draft = draft.copy(tagMode = if (it == 1) "any" else "all") },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                         }
                     }
-                }
 
-                // ---------------------------------------------------- Status
-                FilterSection(title = "Статус", subtitle = "Несколько значений объединяются по «ИЛИ»") {
-                    ChipFlow {
-                        STATUS_OPTIONS.forEach { opt ->
-                            ToggleChip(
-                                label = opt.label,
-                                selected = opt.value in draft.states,
-                                onClick = { draft = draft.copy(states = toggleValue(draft.states, opt.value)) },
-                            )
+                    // Year filter is intentionally hidden for now: parsers do not expose a reliable
+                    // release year, and an unverifiable filter would silently reject every title.
+
+                    // ------------------------------------------------------ Sort
+                    FilterSection(title = "Сортировка") {
+                        ChipFlow {
+                            SORT_OPTIONS.forEach { opt ->
+                                ToggleChip(
+                                    label = opt.label,
+                                    selected = draft.sort == opt.value,
+                                    onClick = { draft = draft.copy(sort = opt.value) },
+                                )
+                            }
                         }
                     }
+
+                    Spacer(Modifier.height(4.dp))
                 }
-
-                // ------------------------------------------------------ Type
-                FilterSection(title = "Тип") {
-                    ChipFlow {
-                        visibleTypes.forEach { opt ->
-                            ToggleChip(
-                                label = opt.label,
-                                selected = opt.value in draft.types,
-                                onClick = { draft = draft.copy(types = toggleValue(draft.types, opt.value)) },
-                            )
-                        }
-                    }
-                }
-
-                // --------------------------------------------------- Content
-                FilterSection(title = "Контент") {
-                    ChipFlow {
-                        visibleRatings.forEach { opt ->
-                            ToggleChip(
-                                label = opt.label,
-                                selected = opt.value in draft.contentRatings,
-                                onClick = { draft = draft.copy(contentRatings = toggleValue(draft.contentRatings, opt.value)) },
-                            )
-                        }
-                    }
-                    if (!adultEnabled) {
-                        Text(
-                            text = "Рейтинг 18+, взрослые типы и жанры 18+ (Хентай, 18+) скрыты — включите их в настройках.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                // Year filter is intentionally hidden for now: parsers do not expose a reliable
-                // release year, and an unverifiable filter would silently reject every title.
-
-                // ------------------------------------------------------ Sort
-                FilterSection(title = "Сортировка") {
-                    ChipFlow {
-                        SORT_OPTIONS.forEach { opt ->
-                            ToggleChip(
-                                label = opt.label,
-                                selected = draft.sort == opt.value,
-                                onClick = { draft = draft.copy(sort = opt.value) },
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(4.dp))
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -493,6 +522,7 @@ private fun ToggleChip(
         leadingIcon = if (selected) Icons.Rounded.Check else null,
         onClick = onClick,
         textStyle = MaterialTheme.typography.labelMedium,
+        isSelected = selected,
     )
 }
 

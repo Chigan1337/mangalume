@@ -8,6 +8,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.OverscrollEffect
+import androidx.compose.foundation.OverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +31,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,13 +57,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +75,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
@@ -84,6 +95,7 @@ import com.mangalume.reader.ratings.compactAverageText
 import com.mangalume.reader.ratings.hasAverageAcrossSources
 import com.mangalume.reader.sources.TitleDto
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.ui.visibleTitleTags
 
 /** Shared Coil ImageLoader (configured in AppContainer with the parser bridge's OkHttp client). */
 val LocalAppImageLoader = staticCompositionLocalOf<ImageLoader> {
@@ -216,10 +228,14 @@ fun Pill(
     onClick: (() -> Unit)? = null,
     textStyle: TextStyle = MaterialTheme.typography.labelMedium,
     maxLines: Int = 1,
+    isSelected: Boolean? = null,
 ) {
     var m = modifier.clip(CircleShape).background(containerColor)
     if (borderColor != null) m = m.border(1.dp, borderColor, CircleShape)
-    if (onClick != null) m = m.clickable(onClick = onClick)
+    if (onClick != null) m = m.clickable(onClick = onClick, role = Role.Button)
+    if (isSelected != null) {
+        m = m.semantics { selected = isSelected }
+    }
     Row(
         modifier = m.padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -242,9 +258,10 @@ fun Pill(
 }
 
 /**
- * Subtle second badge with the cross-source average rating: `★ 9.1 ср.` on cards or
+ * Badge with the cross-source average rating: `★ 9.1 ср.` on cards or
  * `★ 9.1 · среднее по 5` when [showCount]. Renders nothing unless [aggregate] has an average
- * backed by at least two rated sources, so cards without cross-source data look unchanged.
+ * backed by at least two rated sources. When it renders, it replaces the single-source
+ * [RatingBadge] (the average already includes this source) so only one rating is shown at a time.
  */
 @Composable
 fun AverageRatingBadge(
@@ -276,7 +293,8 @@ fun AverageRatingBadge(
         Text(
             text = text,
             color = Ml.AmberSoft,
-            style = if (large) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelSmall,
+            // Same visual weight as RatingBadge: the average is the only rating shown on cards.
+            style = if (large) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
         )
     }
@@ -300,7 +318,9 @@ fun TitleCard(
 ) {
     val shape = RoundedCornerShape(22.dp)
     val tags = remember(title.key, title.tags, aliasIndex, tagsOverride) {
-        tagsOverride ?: title.displayTags(aliasIndex, 2)
+        // Pull more raw labels than needed so junk placeholders ("Unknown", "#", ...) never take
+        // the two visible card slots, then hide them from the display list.
+        visibleTitleTags(tagsOverride ?: title.displayTags(aliasIndex, 12), max = 2)
     }
     Column(
         modifier = modifier
@@ -339,16 +359,13 @@ fun TitleCard(
                         )
                     )
             )
+            // One rating per card: the cross-source average replaces the single-source rating when
+            // it exists (the average already includes this source); otherwise show the source rating.
             if (aggregate?.hasAverageAcrossSources() == true) {
-                // Own source rating on top, subtle cross-source average underneath.
-                Column(
+                AverageRatingBadge(
+                    aggregate = aggregate,
                     modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    RatingBadge(rating = title.rating)
-                    AverageRatingBadge(aggregate = aggregate)
-                }
+                )
             } else {
                 RatingBadge(
                     rating = title.rating,
@@ -419,20 +436,29 @@ fun CircleIconButton(
     iconSize: Dp = 20.dp,
     enabled: Boolean = true,
 ) {
+    // Keep the requested visual diameter, but never let the tappable area drop below 48dp.
+    val touchSize = if (size < 48.dp) 48.dp else size
     Box(
         modifier = modifier
-            .size(size)
+            .size(touchSize)
             .clip(CircleShape)
-            .background(if (enabled) containerColor else containerColor.copy(alpha = 0.4f))
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = if (enabled) tint else tint.copy(alpha = 0.35f),
-            modifier = Modifier.size(iconSize),
-        )
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(if (enabled) containerColor else containerColor.copy(alpha = 0.4f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = if (enabled) tint else tint.copy(alpha = 0.35f),
+                modifier = Modifier.size(iconSize),
+            )
+        }
     }
 }
 
@@ -443,12 +469,18 @@ fun MlTopHeader(
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
     titleStyle: TextStyle = MaterialTheme.typography.displaySmall,
+    statusBarPadding: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
+    // Screens that put the header inside a scrolling list apply the status-bar inset to the list
+    // itself (so scrolled content never slides under the status bar) and pass `false` here.
+    val baseModifier = if (statusBarPadding) {
+        modifier.fillMaxWidth().statusBarsPadding()
+    } else {
+        modifier.fillMaxWidth()
+    }
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
+        modifier = baseModifier
             .padding(start = if (onBack != null) 14.dp else 20.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -696,6 +728,7 @@ fun MlSegmented(
         modifier = modifier
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .selectableGroup()
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -716,7 +749,7 @@ fun MlSegmented(
                     .weight(1f)
                     .clip(CircleShape)
                     .background(bg)
-                    .clickable { onSelect(index) }
+                    .selectable(selected = selected, role = Role.RadioButton, onClick = { onSelect(index) })
                     .padding(horizontal = 10.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -745,4 +778,43 @@ fun ChipFlow(
     ) {
         content()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Modal bottom-sheet scrolling support
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs [content] with the platform overscroll effect (Android 12+ stretch / glow) disabled for
+ * every scroll container inside.
+ *
+ * Used by modal bottom sheets: their scrollable content sits inside the sheet's nested-scroll drag
+ * connection, so an edge overscroll stretched the content, wobbled the sheet and could turn into
+ * a drag-to-dismiss. The sheets also pass `sheetGesturesEnabled = false` to `ModalBottomSheet`;
+ * closing stays available through the scrim, system Back and an explicit close button.
+ */
+@Composable
+fun NoOverscroll(content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalOverscrollFactory provides NoOverscrollFactory, content = content)
+}
+
+private object NoOverscrollFactory : OverscrollFactory {
+    override fun createOverscrollEffect(): OverscrollEffect = NoOverscrollEffect
+    override fun hashCode(): Int = 0x4E4F4F50
+    override fun equals(other: Any?): Boolean = other === this
+}
+
+/** Pass-through effect: consumes nothing, draws nothing and never reports overscroll in progress. */
+private object NoOverscrollEffect : OverscrollEffect {
+    override fun applyToScroll(
+        delta: Offset,
+        source: NestedScrollSource,
+        performScroll: (Offset) -> Offset,
+    ): Offset = performScroll(delta)
+
+    override suspend fun applyToFling(velocity: Velocity, performFling: suspend (Velocity) -> Velocity) {
+        performFling(velocity)
+    }
+
+    override val isInProgress: Boolean get() = false
 }

@@ -179,4 +179,46 @@ class SearchCoordinatorSelectionTest {
         assertTrue(roundRobinLiveItems(emptyList(), results).isEmpty())
         assertTrue(roundRobinLiveItems(listOf("S1"), emptyMap()).isEmpty())
     }
+
+    @Test
+    fun fanOutPolicyKeepsAllScopeWorstCaseWithinBudget() {
+        val all = searchFanOutPolicy(SearchScope.ALL, discover = false)
+        assertEquals(8, all.concurrency)
+        assertEquals(15_000L, all.perSourceTimeoutMs)
+        assertEquals(40_000L, all.budgetMs)
+        assertEquals(1, all.maxPages)
+        // 16 sources = two 15 s waves = 30 s worst case, inside the 40 s budget.
+        assertEquals(2, all.waves(16))
+        assertEquals(30_000L, all.worstCaseMs(16))
+        assertTrue(all.worstCaseMs(16) <= all.budgetMs)
+        assertEquals(0, all.waves(0))
+        assertEquals(10, all.waves(80))
+
+        // Discover (no query, no constrained filter) is single-page in every scope.
+        assertEquals(1, searchFanOutPolicy(SearchScope.PINNED, discover = true).maxPages)
+        assertEquals(1, searchFanOutPolicy(SearchScope.ALL, discover = true).maxPages)
+
+        val pinned = searchFanOutPolicy(SearchScope.PINNED, discover = false)
+        assertEquals(5, pinned.concurrency)
+        assertEquals(15_000L, pinned.perSourceTimeoutMs)
+        assertEquals(40_000L, pinned.budgetMs)
+        assertEquals(4, pinned.maxPages)
+        assertEquals(1, pinned.waves(4))
+        assertTrue(pinned.worstCaseMs(4) <= pinned.budgetMs)
+    }
+
+    @Test
+    fun timeoutClassificationSeparatesSoftTimeoutsFromHardErrors() {
+        assertTrue(isTimeoutFailure(wasTimeout = true, message = null))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "Источник не ответил вовремя (таймаут)"))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "Источник «SEIMANGA»: источник не ответил вовремя"))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "java.net.SocketTimeoutException: timeout"))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "Request timed out"))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "TIMEOUT"))
+        assertTrue(isTimeoutFailure(wasTimeout = false, message = "Превышен таймаут источника"))
+        assertTrue(!isTimeoutFailure(wasTimeout = false, message = "Источник «X»: сайт источника временно недоступен"))
+        assertTrue(!isTimeoutFailure(wasTimeout = false, message = "Источник «X»: домен источника недоступен (проверьте сеть)"))
+        assertTrue(!isTimeoutFailure(wasTimeout = false, message = "Источник «X»: сайт временно блокирует запросы (403)"))
+        assertTrue(!isTimeoutFailure(wasTimeout = false, message = null))
+    }
 }

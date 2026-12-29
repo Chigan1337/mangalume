@@ -4,10 +4,14 @@
 //! `app/.../ratings/RatingAggregator.kt`:
 //!
 //! - **Matching names.** A title participates with its normalized primary title
-//!   (>= 2 chars) and normalized alt titles (>= 3 chars). Normalization:
-//!   lowercase, `ё → е`, keep only letters/digits (punctuation and whitespace
-//!   are dropped). Volume/part markers are deliberately NOT stripped, so
-//!   «Берсерк 2» and «Берсерк» stay different names (conservative rule).
+//!   (>= 2 chars) and normalized alt titles (>= 3 chars). Normalization
+//!   (`normalize_title`): lowercase, `ё → е`, keep only letters/digits
+//!   (punctuation and whitespace are dropped), then strip a trailing explicit
+//!   volume/part/chapter marker with a number (`том 5`, `т. 5`, `т 5`, `vol. 3`,
+//!   `vol 3`, `volume 5`, `часть 5`, `part 5`, `книга 5`, `глава 5`, `chapter 5`)
+//!   when the remaining base title keeps >= 2 normalized chars. Bare trailing
+//!   numbers are NOT stripped, so «Берсерк 2» and «Берсерк» stay different names
+//!   (conservative rule).
 //! - **Matching.** A catalog series belongs to a query when the normalized name
 //!   sets intersect (primary↔primary, primary↔alt, alt↔alt — alt lists of RU
 //!   sources carry both Russian and original/English titles) AND the authors do
@@ -50,6 +54,11 @@ const MIN_ALT_NAME_CHARS: usize = 3;
 /// Author tokens shorter than this are ignored (initials, particles).
 const MIN_AUTHOR_TOKEN_CHARS: usize = 3;
 
+/// Words that introduce an explicit volume/part/chapter number at the end of a title.
+const VOLUME_MARKERS: &[&str] = &[
+    "том", "т", "vol", "volume", "часть", "part", "книга", "глава", "гл", "chapter", "ch",
+];
+
 // ---------------------------------------------------------------------------
 // Normalization helpers
 // ---------------------------------------------------------------------------
@@ -67,6 +76,53 @@ pub fn normalize_name(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Normalize a title for cross-source matching: like [`normalize_name`], but a
+/// trailing explicit volume/part/chapter marker with a number (`том 5`, `т. 5`,
+/// `vol. 3`, `volume 2`, `часть 5`, `part 5`, `книга 5`, `глава 5`,
+/// `chapter 5`) is stripped first, provided the remaining base title keeps at
+/// least [`MIN_PRIMARY_NAME_CHARS`] normalized chars. Repeated trailing markers
+/// are stripped from the end. Bare trailing numbers are not markers: «Берсерк 2»
+/// stays «берсерк2», and a marker-only title («Том 5») is never emptied.
+pub fn normalize_title(raw: &str) -> String {
+    let full = normalize_name(raw);
+    let mut current = raw;
+    let mut stripped: Option<String> = None;
+    while let Some(base) = strip_trailing_volume_marker(current) {
+        let normalized = normalize_name(base);
+        if normalized.chars().count() < MIN_PRIMARY_NAME_CHARS {
+            break;
+        }
+        stripped = Some(normalized);
+        current = base;
+    }
+    stripped.unwrap_or(full)
+}
+
+/// Splits `"<base> <marker> <number>"` (an explicit marker word followed by
+/// ASCII digits at the very end of `raw`) into `Some(base)`. Marker and number
+/// may be separated by spaces and/or a dot (`т. 5`, `Vol. 3`, `Vol 3`); the
+/// base may end with any punctuation/whitespace and trailing non-alphanumeric
+/// characters after the number (`Том 5.`, `(Том 5)`) are ignored. Returns
+/// `None` when the title does not end with a known marker + number or has no
+/// text before the digits.
+fn strip_trailing_volume_marker(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let before_digits = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+    if before_digits.len() == trimmed.len() || before_digits.is_empty() {
+        return None; // no trailing number, or nothing before the number
+    }
+    let before_marker = before_digits.trim_end().trim_end_matches('.').trim_end();
+    let base = before_marker.trim_end_matches(|c: char| c.is_alphabetic());
+    if base.len() == before_marker.len() {
+        return None; // no alphabetic marker word before the number
+    }
+    let word = before_marker[base.len()..].to_lowercase();
+    if !VOLUME_MARKERS.contains(&word.as_str()) {
+        return None;
+    }
+    Some(base)
 }
 
 /// Split a free-form author string (or a joined author list) into normalized
@@ -292,12 +348,12 @@ impl RatingRow {
             return None;
         }
         let mut aliases: Vec<String> = Vec::new();
-        let primary = normalize_name(title);
+        let primary = normalize_title(title);
         if primary.chars().count() >= MIN_PRIMARY_NAME_CHARS {
             aliases.push(primary);
         }
         for alt in alt_titles {
-            let normalized = normalize_name(alt);
+            let normalized = normalize_title(alt);
             if normalized.chars().count() >= MIN_ALT_NAME_CHARS && !aliases.contains(&normalized) {
                 aliases.push(normalized);
             }
@@ -359,12 +415,12 @@ impl RatingIndex {
     /// Aggregate ratings for one title.
     pub fn aggregate(&self, query: &RatingQuery) -> RatingAggregateDto {
         let mut aliases: Vec<String> = Vec::new();
-        let primary = normalize_name(&query.title);
+        let primary = normalize_title(&query.title);
         if primary.chars().count() >= MIN_PRIMARY_NAME_CHARS {
             aliases.push(primary);
         }
         for alt in &query.alt_titles {
-            let normalized = normalize_name(alt);
+            let normalized = normalize_title(alt);
             if normalized.chars().count() >= MIN_ALT_NAME_CHARS && !aliases.contains(&normalized) {
                 aliases.push(normalized);
             }
@@ -592,6 +648,47 @@ mod tests {
         assert_eq!(normalize_name("Берсерк 2"), "берсерк2");
         assert_ne!(normalize_name("Берсерк 2"), normalize_name("Берсерк"));
         assert_eq!(normalize_name("!!!"), "");
+    }
+
+    #[test]
+    fn normalize_title_strips_trailing_volume_markers() {
+        assert_eq!(normalize_title("Ван Пис. Том 5"), "ванпис");
+        assert_eq!(normalize_title("Ван Пис, том 12"), normalize_title("Ван Пис"));
+        assert_eq!(normalize_title("ВАН ПИС ТОМ 5"), "ванпис");
+        assert_eq!(normalize_title("Berserk Vol. 3"), "berserk");
+        assert_eq!(normalize_title("Berserk vol 3"), "berserk");
+        assert_eq!(normalize_title("Berserk Volume 7"), "berserk");
+        assert_eq!(normalize_title("Berserk Vol.3"), "berserk");
+        assert_eq!(normalize_title("Берсерк т. 5"), "берсерк");
+        assert_eq!(normalize_title("Берсерк т 5"), "берсерк");
+        assert_eq!(normalize_title("Берсерк, часть 5"), "берсерк");
+        assert_eq!(normalize_title("Берсерк part 5"), "берсерк");
+        assert_eq!(normalize_title("Берсерк книга 5"), "берсерк");
+        assert_eq!(normalize_title("Berserk Chapter 5"), "berserk");
+        assert_eq!(normalize_title("Берсерк глава 5"), "берсерк");
+        // Repeated trailing markers are stripped from the end, trailing punctuation is ignored.
+        assert_eq!(normalize_title("Берсерк. Том 5. Часть 2"), "берсерк");
+        assert_eq!(normalize_title("Берсерк. Том 5."), "берсерк");
+        // The marker must be at the end of the title.
+        assert_eq!(normalize_title("Том 5 Берсерк"), "том5берсерк");
+        assert_eq!(normalize_title("Берсерк Том 5 extra"), "берсерктом5extra");
+    }
+
+    #[test]
+    fn normalize_title_keeps_bare_numbers_and_marker_only_titles() {
+        // Bare trailing numbers are not volume markers.
+        assert_eq!(normalize_title("Берсерк 2"), "берсерк2");
+        assert_eq!(normalize_title("Берсерк 2"), normalize_name("Берсерк 2"));
+        assert_ne!(normalize_title("Берсерк 2"), normalize_title("Берсерк"));
+        // Marker-only / too-short bases are never emptied.
+        assert_eq!(normalize_title("Том 5"), "том5");
+        assert_eq!(normalize_title("Vol. 5"), "vol5");
+        assert_eq!(normalize_title("Я Том 5"), "ятом5");
+        // A marker without a number, or a longer word ending in a marker, is part of the title.
+        assert_eq!(normalize_title("Берсерк Том"), "берсерктом");
+        assert_eq!(normalize_title("Берсеркт 5"), "берсеркт5");
+        assert_eq!(normalize_title(""), "");
+        assert_eq!(normalize_title("!!!"), "");
     }
 
     #[test]

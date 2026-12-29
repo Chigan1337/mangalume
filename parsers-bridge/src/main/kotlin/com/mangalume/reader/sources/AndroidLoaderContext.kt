@@ -25,7 +25,9 @@ internal const val BROWSER_USER_AGENT: String =
 
 /**
  * Android implementation of the parser library's [MangaLoaderContext].
- * WebView request interception and Cloudflare automation are intentionally not supported in v1.
+ * JS evaluation runs in a throwaway headless WebView ([WebViewJsExecutor]); cookies are synchronized
+ * bidirectionally between the OkHttp [cookieJar] (`PersistentCookieJar`) and WebView `CookieManager`
+ * by `WebViewCookieSync`. WebView request interception and Cloudflare automation are still not supported.
  */
 internal class AndroidLoaderContext(
     override val httpClient: OkHttpClient,

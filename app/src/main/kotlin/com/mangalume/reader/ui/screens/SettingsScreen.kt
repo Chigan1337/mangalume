@@ -1,9 +1,5 @@
 package com.mangalume.reader.ui.screens
 
-import com.mangalume.reader.enabledVisible
-import com.mangalume.reader.pinnedVisible
-import com.mangalume.reader.visibleSources
-
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -20,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -71,6 +68,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,6 +98,7 @@ import com.mangalume.reader.ui.theme.Ml
 import com.mangalume.reader.update.UpdateInfo
 import com.mangalume.reader.update.UpdateManager
 import com.mangalume.reader.update.UpdateState
+import com.mangalume.reader.visibleSources
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -243,7 +244,12 @@ fun SettingsScreen(vm: AppViewModel) {
     val doneDownloads = remember(downloads) { downloads.count { it.status == DownloadStatus.DONE } }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        // The header below is the first list item, so the status-bar inset lives on the list itself:
+        // scrolled sections are clipped at the status bar instead of sliding under the clock/icons.
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
     ) {
         item(key = "settings_header") {
@@ -251,6 +257,7 @@ fun SettingsScreen(vm: AppViewModel) {
                 title = "Настройки",
                 onBack = vm::back,
                 titleStyle = MaterialTheme.typography.headlineLarge,
+                statusBarPadding = false,
             )
         }
 
@@ -689,8 +696,13 @@ private fun SettingOptionRow(
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
+        val isSelected = selected
         Row(
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.RadioButton, onClick = onClick)
+                .semantics { this.selected = isSelected }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -893,7 +905,7 @@ private fun UpdaterCard(
                     Spacer(Modifier.width(8.dp))
                     Text("Скачать и установить", style = MaterialTheme.typography.labelLarge)
                 }
-                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(44.dp)) {
+                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(48.dp)) {
                     Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Открыть релиз")
@@ -945,7 +957,7 @@ private fun UpdaterCard(
                 ) {
                     Text("Установить", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 }
-                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(44.dp)) {
+                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(48.dp)) {
                     Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Открыть релиз")

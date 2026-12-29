@@ -2,6 +2,7 @@ package com.mangalume.reader.sources
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +14,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,6 +28,11 @@ import kotlin.coroutines.resume
  * Crash-safe JavaScript evaluator built on a throwaway headless [WebView].
  * A fresh WebView is created and destroyed per call (serialized by [mutex]); every failure returns `null`
  * instead of throwing, except coroutine cancellation.
+ *
+ * Cookies are synchronized bidirectionally with OkHttp via [WebViewCookieSync]: the active
+ * `PersistentCookieJar` is pushed into `CookieManager` before loading the URL, and cookies set by
+ * the page / JS / redirects are pulled back into the jar when evaluation finishes, fails, times
+ * out or is cancelled.
  */
 internal class WebViewJsExecutor(context: Context) {
 
@@ -45,6 +52,11 @@ internal class WebViewJsExecutor(context: Context) {
             throw e
         } catch (e: Throwable) {
             null
+        } finally {
+            // CookieManager.flush() may perform I/O: never block the main thread with it.
+            withContext(NonCancellable + Dispatchers.IO) {
+                WebViewCookieSync.flushWebViewStore()
+            }
         }
     }
 
@@ -54,7 +66,18 @@ internal class WebViewJsExecutor(context: Context) {
         } catch (e: Throwable) {
             return null
         }
+        // Every URL the WebView navigates to (initial + redirect hops) is a cookie pull candidate.
+        val visitedUrls = LinkedHashSet<String>()
+        visitedUrls += url
+
+        fun pullCookies() {
+            // WebView -> OkHttp: cookies set by JS, challenges or redirects go back into the jar.
+            runCatching { WebViewCookieSync.pullWebViewToJar(visitedUrls) }
+        }
+
         try {
+            // OkHttp -> WebView: cookies stored by parsers (login, age gate) must be visible to the page.
+            runCatching { WebViewCookieSync.pushJarToWebView(url) }
             return suspendCancellableCoroutine { continuation ->
                 val handler = Handler(Looper.getMainLooper())
                 val finished = AtomicBoolean(false)
@@ -62,6 +85,7 @@ internal class WebViewJsExecutor(context: Context) {
                 fun finish(rawResult: String?) {
                     if (!finished.compareAndSet(false, true)) return
                     handler.removeCallbacksAndMessages(null)
+                    pullCookies()
                     if (continuation.isActive) {
                         continuation.resume(decodeJsResult(rawResult))
                     }
@@ -88,8 +112,17 @@ internal class WebViewJsExecutor(context: Context) {
                 }
 
                 webView.webViewClient = object : WebViewClient() {
+                    override fun onPageStarted(view: WebView?, startedUrl: String?, favicon: Bitmap?) {
+                        if (!finished.get() && !startedUrl.isNullOrBlank()) {
+                            visitedUrls += startedUrl
+                        }
+                    }
+
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                         if (finished.get()) return
+                        if (!loadedUrl.isNullOrBlank()) {
+                            visitedUrls += loadedUrl
+                        }
                         runScript(webView, script) { raw -> finish(raw) }
                     }
 
@@ -113,6 +146,8 @@ internal class WebViewJsExecutor(context: Context) {
                 schedulePoll(FALLBACK_DELAY_MS)
             }
         } finally {
+            // Covers timeout, cancellation, load errors and normal completion.
+            pullCookies()
             runCatching { webView.stopLoading() }
             runCatching { webView.webViewClient = WebViewClient() }
             runCatching { webView.destroy() }

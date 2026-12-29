@@ -6,6 +6,7 @@ import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.CookieJar
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -38,6 +39,14 @@ import java.util.concurrent.TimeUnit
  *   returned `TitleDto.tags` (many sources only put 2-3 genres on list cards, so strict local verification would
  *   otherwise reject genuinely filtered titles). A page that only repeats keys already seen in the session is
  *   treated as the end of the list.
+ *
+ * Search latency notes (live multi-source search timing out in "Все проверенные"):
+ * - `getFilterOptions()` is a network request on many Kotatsu parsers (tag list cached only inside the parser
+ *   instance). It is therefore loaded through [FilterOptionsCache] (persisted across launches), bounded by its own
+ *   short timeout, and degrades to sort orders only; the search hot path never waits on it when cached tags exist.
+ * - Parser/API requests use a tight OkHttp client (5 s connect / 10 s read / 12 s call) so a hung connection
+ *   fails before the coordinator's per-source timeout. `imageHttpClient()` is a derived client that keeps the old
+ *   generous read/call timeouts for covers and page images (same connection pool/cookies/interceptor).
  */
 class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
@@ -51,13 +60,33 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
      */
     private val imageReferers = ConcurrentHashMap<String, String>()
     private val httpClient: OkHttpClient = buildMangaLumeHttpClient(cookieJar, imageReferers)
+
+    /**
+     * Image client derived from [httpClient]: shares connection pool, dispatcher, cookies and the UA/Referer
+     * interceptor, but keeps generous read/call timeouts for large cover/page downloads.
+     */
+    private val imageClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(IMAGE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(IMAGE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .callTimeout(IMAGE_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
     private val loaderContext = AndroidLoaderContext(
         httpClient = httpClient,
         cookieJar = cookieJar,
         parsers = ParsersBundleImpl,
         jsExecutor = jsExecutor,
     )
-    private val filterOptionsCache = ConcurrentHashMap<String, FilterOptionsDto>()
+
+    // Parsed lazily so constructing the facade on the main thread never triggers a disk read.
+    private val filterOptionsPrefs by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(FilterOptionsCache.PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val filterOptionsCache = FilterOptionsCache(
+        loadRaw = { runCatching { filterOptionsPrefs.getString(FilterOptionsCache.PREFS_KEY, null) }.getOrNull() },
+        saveRaw = { raw ->
+            runCatching { filterOptionsPrefs.edit().putString(FilterOptionsCache.PREFS_KEY, raw).apply() }
+        },
+    )
 
     // Parsers used for details/chapters/pages/filterOptions (never for list paging).
     private val detailsParsers = ConcurrentHashMap<String, MangaParser>()
@@ -103,7 +132,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
                 ?: return@withContext SourcePageResult(errors = listOf("Источник не найден: $sourceId"))
             sourceLabel = source.title
             val parser = detailsParserFor(source)
-            val plan = buildSearchPlan(source, parser, query, nativeFilter)
+            val plan = buildSearchPlan(source, parser, query, nativeFilter, refreshStaleFilterOptions = false)
             if (plan.error != null) return@withContext plan.error
             val pageIndex = page.coerceAtLeast(0)
             val offset = paging.offsetFor(source.name, plan.signature, pageIndex)
@@ -152,7 +181,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
                 ?: return@withContext SourcePageResult(errors = listOf("Источник не найден: $sourceId"))
             sourceLabel = source.title
             val parser = detailsParserFor(source)
-            val plan = buildSearchPlan(source, parser, query, nativeFilter)
+            val plan = buildSearchPlan(source, parser, query, nativeFilter, refreshStaleFilterOptions = false)
             if (plan.error != null) return@withContext plan.error
             val explicitOffset = offset.coerceAtLeast(0)
             val listParser = searchParserFor(source, plan.signature)
@@ -217,15 +246,17 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
     override suspend fun filterOptions(sourceId: String): FilterOptionsDto = withContext(Dispatchers.IO) {
         val source = requireSource(sourceId)
-        loadFilterOptions(source, detailsParserFor(source))
+        // Explicit callers (catalog indexer, tag UI) may refresh a positive entry older than the positive TTL
+        // and get a longer bounded timeout; search itself never takes this path when cached tags exist.
+        loadFilterOptions(source, detailsParserFor(source), refreshStale = true)
     }
 
     override suspend fun nativeTags(sourceId: String): List<RawTagDto> = filterOptions(sourceId).tags
 
-    override fun imageHttpClient(): OkHttpClient = httpClient
+    override fun imageHttpClient(): OkHttpClient = imageClient
 
     override fun close() {
-        filterOptionsCache.clear()
+        filterOptionsCache.clearMemory()
         detailsParsers.clear()
         synchronized(parserPoolLock) { searchParsers.clear() }
         paging.clear()
@@ -259,9 +290,29 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         ParsersBundleImpl.findSource(sourceId)
             ?: throw IllegalArgumentException("Неизвестный источник: $sourceId")
 
+    /**
+     * Creates a parser for [source]. LibSocial sources backed by `api.cdnlibs.org` (MangaLib / SlashLib /
+     * HentaiLib) get a thin derived client that adds their `Site-Id` header: the parser's own `intercept()`
+     * is not installed on our shared client, without the header details/pages answer 404.
+     */
+    private fun newParser(source: ParserMangaSource): MangaParser {
+        val siteId = RuSourceOverrides.cdnlibsSiteId(source.name)
+            ?: return ParsersBundleImpl.newParser(source, loaderContext)
+        val client = httpClient.newBuilder()
+            .addInterceptor(RuSourceOverrides.siteIdInterceptor(siteId))
+            .build()
+        val context = AndroidLoaderContext(
+            httpClient = client,
+            cookieJar = cookieJar,
+            parsers = ParsersBundleImpl,
+            jsExecutor = jsExecutor,
+        )
+        return ParsersBundleImpl.newParser(source, context)
+    }
+
     /** Parser for details/chapters/pages/filterOptions (never used for list paging). */
     private fun detailsParserFor(source: ParserMangaSource): MangaParser =
-        detailsParsers.getOrPut(source.name) { ParsersBundleImpl.newParser(source, loaderContext) }
+        detailsParsers.getOrPut(source.name) { newParser(source) }
 
     /**
      * Parser for list paging, pooled per (source, request signature). A dedicated instance per signature keeps
@@ -275,7 +326,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             deque.addFirst(existing)
             return existing.parser
         }
-        val parser = ParsersBundleImpl.newParser(source, loaderContext)
+        val parser = newParser(source)
         deque.addFirst(PooledSearchParser(signature, parser))
         while (deque.size > MAX_PARSERS_PER_SOURCE) deque.removeLast()
         if (searchParsers.size > MAX_POOLED_SOURCES) {
@@ -288,28 +339,61 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         parser
     }
 
-    /** Loads and caches filter options; a failing `getFilterOptions()` degrades to sort orders only. */
-    private suspend fun loadFilterOptions(source: ParserMangaSource, parser: MangaParser): FilterOptionsDto {
-        filterOptionsCache[source.name]?.let { return it }
-        val options = try {
-            val raw = parser.getFilterOptions()
-            FilterOptionsDto(
-                tags = raw.availableTags
-                    .map { tag -> RawTagDto(key = tag.key, title = tag.title) }
-                    .distinctBy { tag -> tag.key.ifEmpty { tag.title } },
-                states = raw.availableStates.map { it.name },
-                contentRatings = raw.availableContentRating.map { it.name },
-                contentTypes = raw.availableContentTypes.map { it.name },
-                demographics = raw.availableDemographics.map { it.name },
-                sortOrders = parser.availableSortOrders.map { it.name },
-            )
+    /**
+     * Loads filter options through [FilterOptionsCache]; a failing or slow `getFilterOptions()` degrades to
+     * previously cached options or sort orders only, and is remembered as a short-lived negative entry.
+     *
+     * [refreshStale] = false (live search hot path): any known-good entry (memory or persisted, any age) is
+     * returned without touching the network, and a fresh negative entry is also honored. Only a cold/expired
+     * source pays a bounded [FILTER_OPTIONS_SEARCH_TIMEOUT_MS] fetch.
+     * [refreshStale] = true (explicit `filterOptions()` / `nativeTags()`): a positive entry older than
+     * [FilterOptionsCache.POSITIVE_TTL_MS] is refreshed with the longer [FILTER_OPTIONS_EXPLICIT_TIMEOUT_MS]
+     * timeout; on failure the old good options are kept.
+     */
+    private suspend fun loadFilterOptions(
+        source: ParserMangaSource,
+        parser: MangaParser,
+        refreshStale: Boolean,
+    ): FilterOptionsDto {
+        val name = source.name
+        val positive = filterOptionsCache.get(name, acceptStalePositive = true)?.takeIf { it.ok }
+        if (positive != null) {
+            if (!refreshStale) return positive.options
+            val fresh = filterOptionsCache.get(name, acceptStalePositive = false)
+            if (fresh != null && fresh.ok) return fresh.options
+            // Positive entry is stale and an explicit refresh was requested: try below, keep it as fallback.
+        } else if (!refreshStale) {
+            // Fresh negative entry: the tag list recently failed/timed out; degrade without burning the
+            // per-source timeout on it again. Local verification still applies the user's filters.
+            filterOptionsCache.get(name, acceptStalePositive = true)?.let { return it.options }
+        }
+        val timeoutMs = if (refreshStale) FILTER_OPTIONS_EXPLICIT_TIMEOUT_MS else FILTER_OPTIONS_SEARCH_TIMEOUT_MS
+        val raw = try {
+            withTimeoutOrNull(timeoutMs) { parser.getFilterOptions() }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            val sortOrders = runCatching { parser.availableSortOrders.map { it.name } }.getOrDefault(emptyList())
-            return FilterOptionsDto(sortOrders = sortOrders)
+        } catch (_: Throwable) {
+            null
         }
-        filterOptionsCache[source.name] = options
+        if (raw == null) {
+            if (positive != null) return positive.options
+            val sortOrders = runCatching { parser.availableSortOrders.map { it.name } }.getOrDefault(emptyList())
+            val degraded = FilterOptionsDto(sortOrders = sortOrders)
+            filterOptionsCache.putFailure(name, degraded)
+            return degraded
+        }
+        val fallbackSortOrders = runCatching { parser.availableSortOrders.map { it.name } }.getOrDefault(emptyList())
+        val options = FilterOptionsDto(
+            tags = raw.availableTags
+                .map { tag -> RawTagDto(key = tag.key, title = tag.title) }
+                .distinctBy { tag -> tag.key.ifEmpty { tag.title } },
+            states = raw.availableStates.map { it.name },
+            contentRatings = raw.availableContentRating.map { it.name },
+            contentTypes = raw.availableContentTypes.map { it.name },
+            demographics = raw.availableDemographics.map { it.name },
+            sortOrders = fallbackSortOrders,
+        )
+        filterOptionsCache.putSuccess(name, options)
         return options
     }
 
@@ -329,6 +413,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         parser: MangaParser,
         query: String,
         nativeFilter: NativeFilterRequest?,
+        refreshStaleFilterOptions: Boolean,
     ): SearchPlan {
         val request = nativeFilter ?: NativeFilterRequest()
         val effectiveQuery = query.trim().ifEmpty { request.query.trim() }
@@ -347,7 +432,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         val includeGroups = if (tagFiltersUnsafe) emptyList() else request.includeTagAliases.filter { it.isNotEmpty() }
         val excludeGroups = if (tagFiltersUnsafe) emptyList() else request.excludeTagAliases.filter { it.isNotEmpty() }
         val availableTags: List<RawTagDto> = if (includeGroups.isNotEmpty() || excludeGroups.isNotEmpty()) {
-            loadFilterOptions(source, parser).tags
+            loadFilterOptions(source, parser, refreshStale = refreshStaleFilterOptions).tags
         } else {
             emptyList()
         }
@@ -512,13 +597,29 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
     private class PooledSearchParser(val signature: String, val parser: MangaParser)
 
-    private companion object {
+    internal companion object {
         const val SORT_POPULARITY = "popularity"
         const val SORT_NEWEST = "newest"
         const val HAS_MORE_MIN_RESULTS = 20
         const val MAX_PARSERS_PER_SOURCE = 8
         const val MAX_POOLED_SOURCES = 256
         const val SIGNATURE_SEP = '\u001F'
+
+        // Parser/API HTTP timeouts: a hung connection must fail before the coordinator's 15 s per-source timeout
+        // (12 s call timeout < 15 s), so the source is reported as a timeout/error instead of holding a worker.
+        const val PARSER_CONNECT_TIMEOUT_MS = 5_000L
+        const val PARSER_READ_TIMEOUT_MS = 10_000L
+        const val PARSER_WRITE_TIMEOUT_MS = 10_000L
+        const val PARSER_CALL_TIMEOUT_MS = 12_000L
+
+        // Image client keeps generous timeouts for large cover/page downloads (old values: 20/30/45 s).
+        const val IMAGE_CONNECT_TIMEOUT_MS = 15_000L
+        const val IMAGE_READ_TIMEOUT_MS = 30_000L
+        const val IMAGE_CALL_TIMEOUT_MS = 45_000L
+
+        // Filter-options fetch limits: cold search hot path vs explicit filterOptions()/nativeTags() calls.
+        const val FILTER_OPTIONS_SEARCH_TIMEOUT_MS = 4_000L
+        const val FILTER_OPTIONS_EXPLICIT_TIMEOUT_MS = 10_000L
 
         /**
          * Sources whose parser advertises `isMultipleTagsSupported = true` but whose backend keeps only the
@@ -563,10 +664,10 @@ private fun buildMangaLumeHttpClient(
     cookieJar: CookieJar,
     imageReferers: ConcurrentHashMap<String, String>,
 ): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(20, TimeUnit.SECONDS)
-    .readTimeout(30, TimeUnit.SECONDS)
-    .writeTimeout(20, TimeUnit.SECONDS)
-    .callTimeout(45, TimeUnit.SECONDS)
+    .connectTimeout(KotatsuSourcesFacade.PARSER_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    .readTimeout(KotatsuSourcesFacade.PARSER_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    .writeTimeout(KotatsuSourcesFacade.PARSER_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    .callTimeout(KotatsuSourcesFacade.PARSER_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     .cookieJar(cookieJar)
     .addInterceptor { chain ->
         val request = chain.request()
@@ -583,6 +684,10 @@ private fun buildMangaLumeHttpClient(
         }
         chain.proceed(builder.build())
     }
+    // api.cdnlibs.org (MangaLib / SlashLib / HentaiLib) requires an allowlisted Referer, otherwise 403.
+    .addInterceptor(RuSourceOverrides.refererInterceptor())
+    // Current API returns data.summary as an object while the bundled parser expects a string.
+    .addInterceptor(RuSourceOverrides.detailsResponseShim())
     .build()
 
 private fun readableError(error: Throwable, sourceLabel: String): String {

@@ -1,7 +1,6 @@
 package com.mangalume.reader.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -346,7 +345,7 @@ private fun DownloadDoneCard(
             ) {
                 FilledTonalButton(
                     onClick = onRead,
-                    modifier = Modifier.weight(1f).height(44.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                     shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                 ) {
@@ -356,7 +355,7 @@ private fun DownloadDoneCard(
                 }
                 OutlinedButton(
                     onClick = onDelete,
-                    modifier = Modifier.height(44.dp),
+                    modifier = Modifier.height(48.dp),
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),

@@ -46,6 +46,7 @@ class SourceRepositorySelectionTest {
         src("SELFMANGA", "ru", contentType = "OTHER"), src("MANGACHAN", "ru"), src("ZENMANGA", "ru"),
         src("XCOMIC_RU", "ru"), src("TOMILOLIB", "ru"), src("WAMANGA", "ru"), src("DESUME", "ru"),
         src("MANGABALL_RU", "ru"), src("ACOMICS", "ru", contentType = "COMICS"), src("USAGI", "ru"),
+        src("MANGALIB", "ru"), src("YAOILIB", "ru"),
         // Global non-adult
         src("MANGAPILL", "en"), src("FLAMECOMICS", "en"), src("COMICK_FUN", ""), src("TOONILY", "en"),
         src("XBATCAT", ""), src("HMANGABAT", "en"), src("ASURASCANS", "en"), src("MANGAPLUSPARSER_EN", "en"),
@@ -60,9 +61,9 @@ class SourceRepositorySelectionTest {
         src("BROKEN_RU", "ru", broken = true),
     )
 
-    /** Verified Russian ids present in this test catalogue: the 10 known defaults + DESUME and MANGABALL_RU. */
+    /** Verified Russian ids present in this test catalogue: RU defaults + DESUME, MANGABALL_RU, YAOILIB. */
     private val expectedCuratedIds: List<String> =
-        SourceRepository.DEFAULT_RU_SOURCE_IDS + listOf("DESUME", "MANGABALL_RU", "MANGAPILL", "FLAMECOMICS")
+        SourceRepository.DEFAULT_RU_SOURCE_IDS + listOf("DESUME", "MANGABALL_RU", "YAOILIB", "MANGAPILL", "FLAMECOMICS")
 
     private val expectedPinned = listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "MANGAPILL", "FLAMECOMICS")
 
@@ -84,19 +85,20 @@ class SourceRepositorySelectionTest {
         val (repo, prefs) = loadedRepo()
         assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
-        assertEquals(14, expectedCuratedIds.size)
-        assertEquals(14, repo.enabledCount())
-        assertEquals(14, repo.enabledHealthyCount())
+        assertEquals(16, expectedCuratedIds.size)
+        assertEquals(16, repo.enabledCount())
+        assertEquals(16, repo.enabledHealthyCount())
         assertEquals(6, repo.pinnedCount())
         assertEquals(1, repo.state.value.brokenCount)
         assertTrue(repo.state.value.sources.none { it.id == "BROKEN_RU" })
         assertNull(repo.languageFilter.value)
         assertEquals(expectedCuratedIds.toSet(), prefs.getStringSet(SourceRepository.KEY_ENABLED, null))
         assertTrue(prefs.getBoolean(SourceRepository.KEY_DEFAULTS_DONE, false))
-        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(4, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
         // Russian verified sources lead the curated list; MANGAPILL + FLAMECOMICS fill the rest.
         assertTrue(repo.state.value.enabledIds.containsAll(SourceRepository.DEFAULT_RU_SOURCE_IDS))
-        assertTrue(repo.state.value.enabledIds.containsAll(listOf("DESUME", "MANGABALL_RU", "MANGAPILL", "FLAMECOMICS")))
+        assertTrue(repo.state.value.enabledIds.containsAll(listOf("DESUME", "MANGABALL_RU", "YAOILIB", "MANGAPILL", "FLAMECOMICS")))
+        assertTrue("MANGALIB" in SourceRepository.DEFAULT_RU_SOURCE_IDS)
         // Unverified / 18+ sources are never part of the first-run selection.
         for (excluded in listOf("ACOMICS", "USAGI", "MANGADEX", "MANGA18", "ALLHENTAI")) {
             assertFalse("$excluded must not be enabled by default", excluded in repo.state.value.enabledIds)
@@ -115,7 +117,7 @@ class SourceRepositorySelectionTest {
         repo.load()
         assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
-        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(4, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
 
         // After the one-time migration the user's own changes stick across reloads.
         repo.setEnabled("ACOMICS", true)
@@ -148,7 +150,7 @@ class SourceRepositorySelectionTest {
         assertEquals(expectedCuratedIds.toSet(), repo2.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo2.state.value.pinnedIds)
 
-        // The untouched v0.2.0 curated set (10 RU + MANGAPILL + FLAMECOMICS) is upgraded to the full v0.3.0 set.
+        // The untouched v0.2.0 curated set (10 RU + MANGAPILL + FLAMECOMICS) is upgraded to the current set.
         val prefs3 = FakePrefs()
         prefs3.edit()
             .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
@@ -163,7 +165,48 @@ class SourceRepositorySelectionTest {
         repo3.load()
         assertEquals(expectedCuratedIds.toSet(), repo3.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo3.state.value.pinnedIds)
-        assertEquals(3, prefs3.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(4, prefs3.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+    }
+
+    @Test
+    fun untouchedV3CuratedSetIsUpgradedToV4IncludingMangaLibAndYaoiLib() = runBlocking {
+        // Untouched v0.3.x curated default set: 10 RU priority + 6 verified RU + MANGAPILL + FLAMECOMICS (18 ids).
+        val v3Curated = (
+            (SourceRepository.DEFAULT_RU_SOURCE_IDS - "MANGALIB") + listOf(
+                "COMX", "DESUME", "MANGABALL_RU", "MANGAPLUSPARSER_RU", "SENKURO", "TWOKINDS_RU",
+                "MANGAPILL", "FLAMECOMICS",
+            )
+            ).toMutableSet()
+        assertEquals(18, v3Curated.size)
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 3)
+            .putStringSet(SourceRepository.KEY_ENABLED, v3Curated)
+            .putStringSet(SourceRepository.KEY_PINNED, expectedPinned.toMutableSet())
+            .apply()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
+        assertTrue("MANGALIB must be enabled after the v0.4.0 upgrade", "MANGALIB" in repo.state.value.enabledIds)
+        assertTrue("YAOILIB must be enabled after the v0.4.0 upgrade", "YAOILIB" in repo.state.value.enabledIds)
+        assertEquals(4, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+
+        // Any manual deviation from the curated set (e.g. an extra unverified source) stops the migration.
+        val catalogIds = catalog.filter { !it.isBroken }.map { it.id }.toSet()
+        val manual = (v3Curated.filter { it in catalogIds } + "ACOMICS").toSet()
+        val prefs2 = FakePrefs()
+        prefs2.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 3)
+            .putStringSet(SourceRepository.KEY_ENABLED, manual.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, expectedPinned.toMutableSet())
+            .apply()
+        val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
+        repo2.load()
+        assertEquals(manual, repo2.state.value.enabledIds)
+        assertFalse("MANGALIB" in repo2.state.value.enabledIds)
+        assertEquals(4, prefs2.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
     }
 
     @Test
@@ -181,7 +224,7 @@ class SourceRepositorySelectionTest {
         repo.load()
         assertEquals(manual, repo.state.value.enabledIds)
         assertEquals(manualPinned, repo.state.value.pinnedIds)
-        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(4, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
 
         // The "enable everything" state from the bug report contains non-legacy ids, so it is not touched either.
         val allNonAdult = nonBroken { !it.isAdult }
@@ -277,7 +320,7 @@ class SourceRepositorySelectionTest {
         assertEquals(healthy { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
         assertEquals(SourceRepository.DEFAULT_RU_SOURCE_IDS.take(6).toSet(), repo.state.value.pinnedIds)
         assertEquals(
-            listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN"),
+            listOf("SEIMANGA", "MANGALIB", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA"),
             repo.state.value.pinnedIds.sortedBy { SourceRepository.DEFAULT_RU_SOURCE_IDS.indexOf(it) },
         )
         assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
@@ -344,7 +387,7 @@ class SourceRepositorySelectionTest {
         val adultDefaults = listOf("NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI")
         assertTrue(repo.state.value.enabledIds.containsAll(adultDefaults))
         assertTrue(repo.state.value.pinnedIds.containsAll(adultDefaults.take(4)))
-        assertEquals(14 + 6, repo.enabledCount())
+        assertEquals(16 + 6, repo.enabledCount())
         assertEquals(6 + 4, repo.pinnedCount())
     }
 

@@ -17,13 +17,13 @@ class SourceHealthStoreTest {
 
     @Test
     fun seedMarksAuditVerifiedSourcesHealthy() {
-        assertEquals(400, VerifiedSources.OK_SOURCE_IDS.size)
-        assertEquals(400, VerifiedSources.OK_COUNT)
-        assertEquals(308, VerifiedSources.OK_NON_ADULT_COUNT)
+        assertEquals(402, VerifiedSources.OK_SOURCE_IDS.size)
+        assertEquals(402, VerifiedSources.OK_COUNT)
+        assertEquals(310, VerifiedSources.OK_NON_ADULT_COUNT)
         assertEquals(92, VerifiedSources.OK_ADULT_COUNT)
         assertEquals(92, VerifiedSources.OK_ADULT_SOURCE_IDS.size)
-        assertEquals(16, VerifiedSources.OK_RU_COUNT)
-        assertEquals(16, VerifiedSources.OK_RU_SOURCE_IDS.size)
+        assertEquals(18, VerifiedSources.OK_RU_COUNT)
+        assertEquals(18, VerifiedSources.OK_RU_SOURCE_IDS.size)
         assertTrue(VerifiedSources.OK_ADULT_SOURCE_IDS.all { it in VerifiedSources.OK_SOURCE_IDS })
         assertTrue(VerifiedSources.OK_RU_SOURCE_IDS.all { it in VerifiedSources.OK_SOURCE_IDS })
         assertTrue("MANGACHAN" in VerifiedSources.OK_RU_SOURCE_IDS)
@@ -151,8 +151,9 @@ class SourceHealthStoreTest {
     fun persistsRuntimeStatsAndSurvivesCorruptJson() {
         val prefs = HealthFakePrefs()
         val s1 = store(prefs)
-        s1.recordFailure("SEIMANGA", "timeout", 300)
-        s1.recordFailure("SEIMANGA", "timeout", 300)
+        // A non-timeout hard error so the entry is not treated as a legacy timeout on reload.
+        s1.recordFailure("SEIMANGA", "HTTP 503", 300)
+        s1.recordFailure("SEIMANGA", "HTTP 503", 300)
         s1.recordSuccess("MANGADEX", 222)
         assertTrue(prefs.contains(SourceHealthStore.SOURCE_HEALTH_KEY))
         val raw = prefs.getString(SourceHealthStore.SOURCE_HEALTH_KEY, null)!!
@@ -165,7 +166,7 @@ class SourceHealthStoreTest {
         val s2 = store(prefs)
         val restored = s2.info("SEIMANGA")!!
         assertEquals(2, restored.failures)
-        assertEquals("timeout", restored.lastError)
+        assertEquals("HTTP 503", restored.lastError)
         assertTrue(restored.verified)
         assertEquals(now + SourceHealthStore.COOLDOWN_MS - 1000, restored.cooldownUntil)
         assertFalse(s2.isHealthy("SEIMANGA"))
@@ -206,6 +207,162 @@ class SourceHealthStoreTest {
         assertTrue(s.isHealthy("MANGABUFF"))
         assertTrue(s.isHealthy("SEIMANGA"))
         assertFalse(prefs.contains(SourceHealthStore.SOURCE_HEALTH_KEY))
+    }
+
+    @Test
+    fun softTimeoutsDoNotCountAsHardFailuresAndExpireOnTheirOwn() {
+        val s = store()
+        // Two timeouts (one flaky ALL-scope search) leave the source healthy and searchable.
+        s.recordTimeout("SEIMANGA", 10_000)
+        var info = s.info("SEIMANGA")!!
+        assertEquals(0, info.failures)
+        assertEquals(1, info.timeouts)
+        assertEquals(now, info.lastTimeoutAt)
+        assertEquals("timeout", info.lastError)
+        assertEquals(0L, info.cooldownUntil)
+        assertTrue(s.isHealthy("SEIMANGA"))
+
+        now += 1000
+        s.recordTimeout("SEIMANGA", 10_000)
+        info = s.info("SEIMANGA")!!
+        assertEquals(0, info.failures)
+        assertEquals(2, info.timeouts)
+        assertTrue(s.isHealthy("SEIMANGA"))
+        assertTrue(s.isSearchable("SEIMANGA"))
+
+        // Third consecutive timeout arms the shorter timeout cooldown and resets the streak.
+        now += 1000
+        s.recordTimeout("SEIMANGA", 10_000)
+        info = s.info("SEIMANGA")!!
+        assertEquals(0, info.failures)
+        assertEquals(0, info.timeouts)
+        assertEquals(now + SourceHealthStore.TIMEOUT_COOLDOWN_MS, info.cooldownUntil)
+        assertFalse(s.isHealthy("SEIMANGA"))
+        assertFalse(s.isSearchable("SEIMANGA"))
+
+        // Unlike hard failures, the timeout cooldown expires on its own (failures stayed 0).
+        now += SourceHealthStore.TIMEOUT_COOLDOWN_MS - 1
+        assertFalse(s.isHealthy("SEIMANGA"))
+        now += 1
+        assertTrue(s.isHealthy("SEIMANGA"))
+    }
+
+    @Test
+    fun successResetsTimeoutStreak() {
+        val s = store()
+        s.recordTimeout("MANGACHAN", 100)
+        s.recordTimeout("MANGACHAN", 100)
+        assertEquals(2, s.info("MANGACHAN")?.timeouts)
+        s.recordSuccess("MANGACHAN", 250)
+        var info = s.info("MANGACHAN")!!
+        assertEquals(0, info.timeouts)
+        assertEquals(0, info.failures)
+        assertNull(info.lastError)
+        assertEquals(1, info.successes)
+        // Streak starts over: two more timeouts still do not cool the source down.
+        s.recordTimeout("MANGACHAN", 100)
+        s.recordTimeout("MANGACHAN", 100)
+        info = s.info("MANGACHAN")!!
+        assertEquals(2, info.timeouts)
+        assertTrue(s.isHealthy("MANGACHAN"))
+    }
+
+    @Test
+    fun oneHardFailureDoesNotClearAnActiveTimeoutCooldown() {
+        val s = store()
+        repeat(SourceHealthStore.TIMEOUT_THRESHOLD) { s.recordTimeout("REMANGA", 100) }
+        val cooledUntil = s.info("REMANGA")!!.cooldownUntil
+        assertEquals(now + SourceHealthStore.TIMEOUT_COOLDOWN_MS, cooledUntil)
+        assertFalse(s.isHealthy("REMANGA"))
+
+        now += 1000
+        s.recordFailure("REMANGA", "HTTP 500", 500)
+        val info = s.info("REMANGA")!!
+        assertEquals(1, info.failures)
+        assertEquals(cooledUntil, info.cooldownUntil)
+        assertFalse("still cooling down after a single hard failure", s.isHealthy("REMANGA"))
+
+        // After the timeout cooldown expires, a single hard failure is tolerated (below FAILURE_THRESHOLD).
+        now = cooledUntil + 1
+        assertTrue(s.isHealthy("REMANGA"))
+    }
+
+    @Test
+    fun timeoutStatsPersistAndLegacyHealthJsonStillLoads() {
+        val prefs = HealthFakePrefs()
+        // JSON written before timeouts/lastTimeoutAt existed decodes with defaults.
+        prefs.edit().putString(
+            SourceHealthStore.SOURCE_HEALTH_KEY,
+            """{"MANGABUFF":{"verified":true,"failures":1,"successes":0,"avgLatencyMs":120}}""",
+        ).apply()
+        val legacy = store(prefs)
+        val legacyInfo = legacy.info("MANGABUFF")!!
+        assertEquals(1, legacyInfo.failures)
+        assertEquals(0, legacyInfo.timeouts)
+        assertEquals(0L, legacyInfo.lastTimeoutAt)
+        assertTrue(legacy.isHealthy("MANGABUFF"))
+
+        // Timeout streak survives a restart and the next timeout still arms the cooldown.
+        val s1 = store(prefs)
+        s1.recordTimeout("SEIMANGA", 100)
+        s1.recordTimeout("SEIMANGA", 100)
+        now += 1000
+        val s2 = store(prefs)
+        val restored = s2.info("SEIMANGA")!!
+        assertEquals(2, restored.timeouts)
+        assertEquals(0, restored.failures)
+        assertEquals(now - 1000, restored.lastTimeoutAt)
+        assertTrue(s2.isHealthy("SEIMANGA"))
+        s2.recordTimeout("SEIMANGA", 100)
+        assertEquals(0, s2.info("SEIMANGA")?.timeouts)
+        assertFalse(s2.isHealthy("SEIMANGA"))
+    }
+
+    @Test
+    fun legacyTimeoutHardFailuresAreMigratedToSoftTimeoutsOnLoad() {
+        val prefs = HealthFakePrefs()
+        val now0 = now
+        // Old v0.3.0/0.3.1 shape: timeouts were recorded as hard failures ("timeout" / bridge timeout message).
+        prefs.edit().putString(
+            SourceHealthStore.SOURCE_HEALTH_KEY,
+            """{
+              "SEIMANGA":{"verified":true,"failures":2,"successes":1,"lastError":"timeout","lastFailAt":$now0,"cooldownUntil":${now0 + 600_000}},
+              "MANGACHAN":{"verified":true,"failures":2,"lastError":"Источник «MangaChan»: источник не ответил вовремя"},
+              "REMANGA":{"verified":true,"failures":2,"lastError":"Источник «Remanga»: сайт временно блокирует запросы (403)"},
+              "ZENMANGA":{"verified":true,"failures":1,"lastError":"timeout"}
+            }""",
+        ).apply()
+        val s = store(prefs)
+        val seimanga = s.info("SEIMANGA")!!
+        assertEquals(0, seimanga.failures)
+        assertEquals(2, seimanga.timeouts)
+        assertEquals(0L, seimanga.cooldownUntil)
+        assertEquals(now0, seimanga.lastTimeoutAt)
+        assertEquals(1, seimanga.successes)
+        assertTrue("timeout-only legacy cooldown must not hide the source after upgrade", s.isHealthy("SEIMANGA"))
+
+        val mangachan = s.info("MANGACHAN")!!
+        assertEquals(0, mangachan.failures)
+        assertEquals(2, mangachan.timeouts)
+        assertTrue(s.isHealthy("MANGACHAN"))
+
+        // Real hard errors keep their 2-strike / 10-minute cooldown.
+        val remanga = s.info("REMANGA")!!
+        assertEquals(2, remanga.failures)
+        assertEquals(0, remanga.timeouts)
+        assertFalse(s.isHealthy("REMANGA"))
+
+        val zenmanga = s.info("ZENMANGA")!!
+        assertEquals(0, zenmanga.failures)
+        assertEquals(1, zenmanga.timeouts)
+        assertTrue(s.isHealthy("ZENMANGA"))
+
+        // Migration is idempotent across subsequent loads and an un-migrated hard failure stays hard.
+        val again = store(prefs)
+        assertEquals(0, again.info("SEIMANGA")?.failures)
+        assertEquals(2, again.info("SEIMANGA")?.timeouts)
+        assertEquals(2, again.info("REMANGA")?.failures)
+        assertFalse(again.isHealthy("REMANGA"))
     }
 
     // ---------------------------------------------------------------------------------------------

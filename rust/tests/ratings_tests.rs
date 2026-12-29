@@ -118,7 +118,7 @@ fn normalizes_yo_case_punctuation_and_whitespace() {
                 "ReadManga",
             ),
             rated("ZENMANGA:2", "ЕЖИК В ТУМАНЕ!!!", 0.9, &[], &[], "ZenManga"),
-            // Volume markers are not stripped: this is a different name.
+            // Bare trailing numbers are not volume markers: this is a different name.
             rated("DESUME:3", "Ёжик в тумане 2", 1.0, &[], &[], "Desume"),
         ],
     );
@@ -137,6 +137,130 @@ fn normalizes_yo_case_punctuation_and_whitespace() {
         .map(|s| s["sourceId"].as_str().unwrap())
         .collect();
     assert_eq!(source_ids, vec!["ZENMANGA", "READMANGA_RU"]);
+}
+
+// ---------------------------------------------------------------------------
+// Volume / part markers (v0.3.2 data quality)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn volume_markers_do_not_split_the_same_title_across_sources() {
+    let t = TestCore::new();
+    index(
+        &t,
+        &[
+            rated("READMANGA_RU:1", "Ван Пис. Том 5", 0.9, &[], &[], "ReadManga"),
+            rated("ZENMANGA:2", "Ван Пис", 0.8, &[], &[], "ZenManga"),
+            rated("DESUME:3", "Ван Пис, Том 12", 0.7, &[], &[], "Desume"),
+            rated("SELFMANGA:4", "Ван Пис 2", 0.5, &[], &[], "SelfManga"),
+        ],
+    );
+
+    // A query with a trailing volume marker matches plain and marked variants alike;
+    // «Ван Пис 2» (bare number) stays separate.
+    let item = agg_one(
+        &t,
+        json!({
+            "key": "READMANGA_RU:1", "title": "Ван Пис. Том 5",
+            "sourceId": "READMANGA_RU", "rating": 0.9
+        }),
+    );
+    assert_eq!(item["count"], json!(3));
+    assert_eq!(item["average"], json!(8.0));
+    let source_ids: Vec<&str> = item["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["sourceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(source_ids, vec!["READMANGA_RU", "ZENMANGA", "DESUME"]);
+
+    // A plain query finds the marked series too.
+    let item = agg_one(
+        &t,
+        json!({ "key": "ZENMANGA:2", "title": "Ван Пис", "sourceId": "ZENMANGA", "rating": 0.8 }),
+    );
+    assert_eq!(item["count"], json!(3));
+    assert_eq!(item["average"], json!(8.0));
+
+    // Bare trailing numbers are not volume markers.
+    let item = agg_one(&t, json!({ "key": "ZENMANGA:9", "title": "Ван Пис 2" }));
+    assert_eq!(item["count"], json!(1));
+    assert_eq!(item["average"], json!(5.0));
+    assert_eq!(item["sources"][0]["key"], "SELFMANGA:4");
+}
+
+#[test]
+fn english_volume_markers_normalize_in_primary_and_alt_titles() {
+    let t = TestCore::new();
+    index(
+        &t,
+        &[
+            rated("XCOMIC_RU:x1", "Berserk Vol. 3", 0.9, &[], &[], "XComic"),
+            rated(
+                "READMANGA_RU:r1",
+                "Берсерк",
+                0.8,
+                &[],
+                &["Berserk, Volume 5"],
+                "ReadManga",
+            ),
+            rated("ZENMANGA:z1", "Berserk", 0.7, &[], &[], "ZenManga"),
+            rated("SELFMANGA:s1", "Berserk 2", 0.5, &[], &[], "SelfManga"),
+            rated("DESUME:d1", "Berserk", 0.6, &[], &[], "Desume"),
+        ],
+    );
+
+    // «Berserk Vol. 3», alt «Berserk, Volume 5» and «Berserk» all normalize to «berserk».
+    let item = agg_one(
+        &t,
+        json!({ "key": "XCOMIC_RU:x1", "title": "Berserk", "sourceId": "XCOMIC_RU", "rating": 0.9 }),
+    );
+    assert_eq!(item["count"], json!(4));
+    assert_eq!(item["average"], json!(7.5)); // (9.0 + 8.0 + 7.0 + 6.0) / 4
+    assert!(item["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["sourceId"] != "SELFMANGA"));
+
+    // «Berserk 2» is a different title: a bare trailing number is not a volume marker.
+    let item = agg_one(
+        &t,
+        json!({ "key": "SELFMANGA:s1", "title": "Berserk 2", "sourceId": "SELFMANGA", "rating": 0.5 }),
+    );
+    assert_eq!(item["count"], json!(1));
+    assert_eq!(item["average"], json!(5.0));
+    assert_eq!(item["sources"][0]["key"], "SELFMANGA:s1");
+}
+
+#[test]
+fn marker_only_titles_are_not_emptied_or_merged() {
+    let t = TestCore::new();
+    index(
+        &t,
+        &[
+            rated("READMANGA_RU:1", "Том 5", 0.8, &[], &[], "ReadManga"),
+            rated("ZENMANGA:2", "Том 5", 0.9, &[], &[], "ZenManga"),
+            rated("DESUME:3", "Vol. 5", 0.7, &[], &[], "Desume"),
+        ],
+    );
+
+    // «Том 5» keeps its normalized name instead of becoming empty, and does not merge with «Vol. 5».
+    let item = agg_one(
+        &t,
+        json!({ "key": "READMANGA_RU:1", "title": "Том 5", "sourceId": "READMANGA_RU", "rating": 0.8 }),
+    );
+    assert_eq!(item["count"], json!(2));
+    assert_eq!(item["average"], json!(8.5));
+
+    let item = agg_one(
+        &t,
+        json!({ "key": "DESUME:3", "title": "Vol. 5", "sourceId": "DESUME", "rating": 0.7 }),
+    );
+    assert_eq!(item["count"], json!(1));
+    assert_eq!(item["average"], json!(7.0));
+    assert_eq!(item["sources"][0]["key"], "DESUME:3");
 }
 
 // ---------------------------------------------------------------------------

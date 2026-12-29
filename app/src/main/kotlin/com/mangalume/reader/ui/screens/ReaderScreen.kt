@@ -62,6 +62,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
@@ -131,6 +132,7 @@ import com.mangalume.reader.data.pluralChapters
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.LocalAppImageLoader
+import com.mangalume.reader.ui.components.NoOverscroll
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
 import kotlinx.coroutines.CoroutineScope
@@ -582,155 +584,165 @@ private fun ReaderSettingsSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissSheet: () -> Unit = {
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) onDismiss()
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        // Sliders and long content: sheet drag gestures are off so dragging the brightness slider or
+        // scrolling to the edge cannot wobble/dismiss the sheet; X, scrim tap and Back still close it.
+        sheetGesturesEnabled = false,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Настройки чтения",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(18.dp),
+        NoOverscroll {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Настройки чтения",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = dismissSheet,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+
+                // Brightness
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Яркость",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "${(state.brightness * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            }
-            Spacer(Modifier.height(16.dp))
+                Slider(
+                    value = state.brightness.coerceIn(ReaderPrefKeys.BRIGHTNESS_MIN, 1f),
+                    onValueChange = { controller.setBrightness(it) },
+                    valueRange = ReaderPrefKeys.BRIGHTNESS_MIN..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.primary,
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
-            // Brightness
-            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Яркость",
+                    text = "Цвет страниц",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = "${(state.brightness * 100f).roundToInt()}%",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Slider(
-                value = state.brightness.coerceIn(ReaderPrefKeys.BRIGHTNESS_MIN, 1f),
-                onValueChange = { controller.setBrightness(it) },
-                valueRange = ReaderPrefKeys.BRIGHTNESS_MIN..1f,
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
+                Spacer(Modifier.height(8.dp))
+                ChipFlow {
+                    ReaderColorMode.entries.forEach { mode ->
+                        ReaderChoiceChip(
+                            label = mode.label,
+                            selected = state.colorMode == mode,
+                            onClick = { controller.setColorMode(mode) },
+                        )
+                    }
+                }
 
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "Цвет страниц",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(8.dp))
-            ChipFlow {
-                ReaderColorMode.entries.forEach { mode ->
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = "Для этого тайтла",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                val activeLayout = ReadingLayout.of(state.mode, state.direction)
+                Text(
+                    text = if (state.usingDefaultLayout) {
+                        "Сейчас как в настройках: «${activeLayout.title}». Выберите вариант ниже, чтобы переопределить только для этого тайтла."
+                    } else {
+                        "Свой режим только для этого тайтла. «Как в настройках» вернёт общий выбор из «Настройки → Чтение»."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                ChipFlow {
                     ReaderChoiceChip(
-                        label = mode.label,
-                        selected = state.colorMode == mode,
-                        onClick = { controller.setColorMode(mode) },
+                        label = "Как в настройках",
+                        selected = state.usingDefaultLayout,
+                        onClick = { controller.clearReadingModeOverride() },
+                    )
+                    ReaderChoiceChip(
+                        label = "Свайп влево",
+                        selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_LTR,
+                        onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.LTR) },
+                    )
+                    ReaderChoiceChip(
+                        label = "Свайп вправо (манга)",
+                        selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_RTL,
+                        onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.RTL) },
+                    )
+                    ReaderChoiceChip(
+                        label = "Вертикально",
+                        selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.VERTICAL,
+                        onClick = { controller.setReadingMode(ReaderMode.VERTICAL, null) },
+                    )
+                    ReaderChoiceChip(
+                        label = "Вебтун",
+                        selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.WEBTOON,
+                        onClick = { controller.setReadingMode(ReaderMode.WEBTOON, null) },
                     )
                 }
-            }
 
-            Spacer(Modifier.height(16.dp))
-            Text(
-                text = "Для этого тайтла",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            val activeLayout = ReadingLayout.of(state.mode, state.direction)
-            Text(
-                text = if (state.usingDefaultLayout) {
-                    "Сейчас как в настройках: «${activeLayout.title}». Выберите вариант ниже, чтобы переопределить только для этого тайтла."
-                } else {
-                    "Свой режим только для этого тайтла. «Как в настройках» вернёт общий выбор из «Настройки → Чтение»."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-            Spacer(Modifier.height(8.dp))
-            ChipFlow {
-                ReaderChoiceChip(
-                    label = "Как в настройках",
-                    selected = state.usingDefaultLayout,
-                    onClick = { controller.clearReadingModeOverride() },
+                Spacer(Modifier.height(14.dp))
+                ReaderSwitchRow(
+                    title = "Кнопки громкости",
+                    subtitle = "Громкость вниз — следующая страница, вверх — предыдущая",
+                    checked = state.volumeKeys,
+                    onCheckedChange = { controller.setVolumeKeys(it) },
                 )
-                ReaderChoiceChip(
-                    label = "Свайп влево",
-                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_LTR,
-                    onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.LTR) },
+                ReaderSwitchRow(
+                    title = "Автоскрытие интерфейса",
+                    subtitle = "Скрывать панели через 3 секунды и при перелистывании",
+                    checked = state.autoHideChrome && !state.keepChrome,
+                    onCheckedChange = { enabled ->
+                        controller.setAutoHideChrome(enabled)
+                        if (enabled) controller.setKeepChrome(false)
+                    },
                 )
-                ReaderChoiceChip(
-                    label = "Свайп вправо (манга)",
-                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_RTL,
-                    onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.RTL) },
-                )
-                ReaderChoiceChip(
-                    label = "Вертикально",
-                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.VERTICAL,
-                    onClick = { controller.setReadingMode(ReaderMode.VERTICAL, null) },
-                )
-                ReaderChoiceChip(
-                    label = "Вебтун",
-                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.WEBTOON,
-                    onClick = { controller.setReadingMode(ReaderMode.WEBTOON, null) },
+                ReaderSwitchRow(
+                    title = "Не скрывать интерфейс",
+                    subtitle = "Оставлять панели на экране во время чтения",
+                    checked = state.keepChrome,
+                    onCheckedChange = { controller.setKeepChrome(it) },
                 )
             }
-
-            Spacer(Modifier.height(14.dp))
-            ReaderSwitchRow(
-                title = "Кнопки громкости",
-                subtitle = "Громкость вниз — следующая страница, вверх — предыдущая",
-                checked = state.volumeKeys,
-                onCheckedChange = { controller.setVolumeKeys(it) },
-            )
-            ReaderSwitchRow(
-                title = "Автоскрытие интерфейса",
-                subtitle = "Скрывать панели через 3 секунды и при перелистывании",
-                checked = state.autoHideChrome && !state.keepChrome,
-                onCheckedChange = { enabled ->
-                    controller.setAutoHideChrome(enabled)
-                    if (enabled) controller.setKeepChrome(false)
-                },
-            )
-            ReaderSwitchRow(
-                title = "Не скрывать интерфейс",
-                subtitle = "Оставлять панели на экране во время чтения",
-                checked = state.keepChrome,
-                onCheckedChange = { controller.setKeepChrome(it) },
-            )
         }
     }
 }
@@ -744,6 +756,7 @@ private fun ReaderChoiceChip(label: String, selected: Boolean, onClick: () -> Un
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
         borderColor = if (selected) MaterialTheme.colorScheme.primary else null,
         textStyle = MaterialTheme.typography.labelMedium,
+        isSelected = selected,
     )
 }
 
@@ -890,10 +903,11 @@ private fun EndOfChapterPill(hasNext: Boolean, onNext: () -> Unit, onExit: () ->
             Spacer(Modifier.width(8.dp))
             Row(
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.primary)
                     .clickable(onClick = if (hasNext) onNext else onExit)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(

@@ -77,6 +77,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -106,7 +107,6 @@ import com.mangalume.reader.data.RelaxKind
 import com.mangalume.reader.data.SavedSearchDto
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.buildTagLabelMap
-import com.mangalume.reader.data.displayTags
 import com.mangalume.reader.data.expression
 import com.mangalume.reader.data.isQuickActive
 import com.mangalume.reader.data.pluralRecords
@@ -121,11 +121,13 @@ import com.mangalume.reader.pinnedVisible
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.MlTopHeader
+import com.mangalume.reader.ui.components.NoOverscroll
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.components.SectionHeader
 import com.mangalume.reader.ui.components.TitleCard
 import com.mangalume.reader.ui.components.TitleCardShimmer
 import com.mangalume.reader.ui.theme.Ml
+import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -287,6 +289,7 @@ fun SearchScreen(vm: AppViewModel) {
                     vm.setSearchScope(SearchScope.PINNED)
                 },
                 textStyle = MaterialTheme.typography.labelMedium,
+                isSelected = scope == SearchScope.PINNED,
             )
             Pill(
                 text = "${SearchScope.ALL.label} ($enabledCount)",
@@ -299,6 +302,7 @@ fun SearchScreen(vm: AppViewModel) {
                     vm.setSearchScope(SearchScope.ALL)
                 },
                 textStyle = MaterialTheme.typography.labelMedium,
+                isSelected = scope == SearchScope.ALL,
             )
         }
 
@@ -446,6 +450,7 @@ fun SearchScreen(vm: AppViewModel) {
                                         vm.toggleQuickFilter(q)
                                     },
                                     textStyle = MaterialTheme.typography.labelLarge,
+                                    isSelected = active,
                                 )
                             }
                             if (adult) {
@@ -458,8 +463,8 @@ fun SearchScreen(vm: AppViewModel) {
                     CatalogPanelCard(
                         catalog = catalog,
                         indexSize = state.indexSize,
-                        onRebuildRu = { vm.buildCatalogIndex("ru") },
-                        onRebuildAll = { vm.buildCatalogIndex(null) },
+                        onRebuildRu = { vm.refreshCatalogIndex("ru") },
+                        onRebuildAll = { vm.refreshCatalogIndex(null, forceFull = true) },
                         onCancel = { vm.cancelCatalogIndex() },
                     )
                 }
@@ -534,8 +539,8 @@ fun SearchScreen(vm: AppViewModel) {
                     CatalogPanelCard(
                         catalog = catalog,
                         indexSize = state.indexSize,
-                        onRebuildRu = { vm.buildCatalogIndex("ru") },
-                        onRebuildAll = { vm.buildCatalogIndex(null) },
+                        onRebuildRu = { vm.refreshCatalogIndex("ru") },
+                        onRebuildAll = { vm.refreshCatalogIndex(null, forceFull = true) },
                         onCancel = { vm.cancelCatalogIndex() },
                     )
                 }
@@ -597,7 +602,7 @@ fun SearchScreen(vm: AppViewModel) {
                             onRelax = { applyFilters(it) },
                             onOpenSources = { vm.openSources() },
                             onRetry = { vm.refreshSearch() },
-                            onBuildCatalog = { vm.buildCatalogIndex("ru") },
+                            onBuildCatalog = { vm.refreshCatalogIndex("ru") },
                             onSearchAllVerified = if (state.scope != SearchScope.ALL) {
                                 {
                                     recentSearches = recordRecentSearch(prefs, query)
@@ -627,7 +632,6 @@ fun SearchScreen(vm: AppViewModel) {
                         title = title,
                         onClick = { vm.openTitle(title, MainTab.SEARCH) },
                         aliasIndex = aliasIndex,
-                        tagsOverride = remember(title.key, aliasIndex) { title.displayTags(aliasIndex, 2) },
                         aggregate = searchRatings[title.key],
                     )
                 }
@@ -894,6 +898,7 @@ private fun DiscoverSuggestions(
                     contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                     onClick = { onQuick(q) },
                     textStyle = MaterialTheme.typography.labelLarge,
+                    isSelected = active,
                 )
             }
             if (showAdultOnly) {
@@ -917,6 +922,7 @@ private fun AdultOnlyChip(
         contentColor = if (active) MaterialTheme.colorScheme.onErrorContainer else Ml.Rose,
         onClick = onClick,
         textStyle = MaterialTheme.typography.labelLarge,
+        isSelected = active,
     )
 }
 
@@ -1208,9 +1214,10 @@ private fun CoverageCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp, end = 8.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = onToggleExpanded)
-                        .padding(vertical = 6.dp, horizontal = 2.dp),
+                        .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -1671,9 +1678,18 @@ private fun SearchHubSheet(
     onClearRecent: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissSheet: () -> Unit = {
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) onDismiss()
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        // Long scrollable content: drag gestures are off so edge overscroll cannot wobble or
+        // dismiss the sheet; the X button, scrim tap and system Back still close it.
+        sheetGesturesEnabled = false,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         dragHandle = {
@@ -1688,132 +1704,144 @@ private fun SearchHubSheet(
             }
         },
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Column {
-                Text("Мои поиски", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurface)
-                Text(
-                    text = "Текущий запрос, сохранённые поиски и недавние запросы.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // ------------------------------------------------ Current search
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth(),
+        NoOverscroll {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Мои поиски", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            text = "Текущий запрос, сохранённые поиски и недавние запросы.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = dismissSheet) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                // ------------------------------------------------ Current search
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(
+                            text = "ТЕКУЩИЙ ПОИСК",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            letterSpacing = 0.7.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = filter.expression(tagLabels, query.trim()),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = onSaveCurrent,
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Icon(Icons.Rounded.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Сохранить текущий поиск", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // ----------------------------------------------- Saved searches
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "ТЕКУЩИЙ ПОИСК",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        letterSpacing = 0.7.sp,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = filter.expression(tagLabels, query.trim()),
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "Сохранённые поиски",
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = onSaveCurrent,
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        Icon(Icons.Rounded.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Сохранить текущий поиск", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = saved.size.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (saved.isEmpty()) {
+                    Text(
+                        text = "Пока ничего не сохранено. Настройте запрос и фильтры и нажмите «Сохранить текущий поиск».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    saved.forEach { s ->
+                        key(s.id) {
+                            SavedSearchRow(
+                                saved = s,
+                                tagLabels = tagLabels,
+                                onApply = { onApplySaved(s) },
+                                onDelete = { onDeleteSaved(s) },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                        }
                     }
                 }
-            }
 
-            // ----------------------------------------------- Saved searches
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Сохранённые поиски",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = saved.size.toString(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (saved.isEmpty()) {
-                Text(
-                    text = "Пока ничего не сохранено. Настройте запрос и фильтры и нажмите «Сохранить текущий поиск».",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                saved.forEach { s ->
-                    key(s.id) {
-                        SavedSearchRow(
-                            saved = s,
-                            tagLabels = tagLabels,
-                            onApply = { onApplySaved(s) },
-                            onDelete = { onDeleteSaved(s) },
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        )
+                // ----------------------------------------------- Recent searches
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Недавние запросы",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (recent.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearRecent,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Очистить", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
-            }
-
-            // ----------------------------------------------- Recent searches
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Недавние запросы",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                if (recent.isNotEmpty()) {
-                    TextButton(
-                        onClick = onClearRecent,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Очистить", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-            if (recent.isEmpty()) {
-                Text(
-                    text = "Здесь появятся запросы, которые вы искали.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                recent.forEach { text ->
-                    key("recent_$text") {
-                        RecentSearchRow(
-                            text = text,
-                            onApply = { onApplyRecent(text) },
-                            onRemove = { onRemoveRecent(text) },
-                        )
+                if (recent.isEmpty()) {
+                    Text(
+                        text = "Здесь появятся запросы, которые вы искали.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    recent.forEach { text ->
+                        key("recent_$text") {
+                            RecentSearchRow(
+                                text = text,
+                                onApply = { onApplyRecent(text) },
+                                onRemove = { onRemoveRecent(text) },
+                            )
+                        }
                     }
                 }
             }

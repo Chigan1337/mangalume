@@ -145,10 +145,13 @@ class SourceRepository(
                         .apply()
                 } else if (defaultsVersion < DEFAULTS_VERSION) {
                     // One-time migration to the current curated defaults: re-seed only when the stored selection is
-                    // still untouched earlier default state (empty, the old English-first ids, or the v0.2.0
-                    // 12-source curated set). Any other enabled set is a manual choice and is left untouched.
+                    // still untouched earlier default state (empty, the old English-first ids, or any earlier
+                    // curated set: v0.2.0 12 sources, v0.3.x 18 RU+global sources). Manual choices are untouched.
                     val legacyIds = OLD_DEFAULT_SOURCE_IDS.toSet()
-                    val v2CuratedIds = (DEFAULT_RU_SOURCE_IDS + DEFAULT_SOURCE_IDS.take(CURATED_GLOBAL_COUNT)).toSet()
+                    val v2CuratedIds = (
+                        DEFAULT_RU_SOURCE_IDS + V3_CURATED_EXTRA_RU_SOURCE_IDS +
+                            DEFAULT_SOURCE_IDS.take(CURATED_GLOBAL_COUNT)
+                        ).toSet()
                     val untouchedLegacy = enabled.isEmpty() ||
                         enabled.all { it in legacyIds || it in v2CuratedIds }
                     if (untouchedLegacy) {
@@ -443,7 +446,7 @@ class SourceRepository(
         const val KEY_LANGUAGE_FILTER = "source_language_filter"
         const val KEY_DEFAULTS_VERSION = "defaults_version"
 
-        private const val DEFAULTS_VERSION = 3
+        private const val DEFAULTS_VERSION = 4
         private const val MAX_DEFAULT_ENABLED = 20
         private const val CURATED_GLOBAL_COUNT = 2
         private const val MAX_DEFAULT_PINNED = 6
@@ -458,9 +461,12 @@ class SourceRepository(
          *  - SELFMANGA: lists/search/details OK; occasionally slow (timed out once when re-probed concurrently).
          *  - MANGACHAN: lists/search/details OK; the site returned transient 502 on some runs.
          *  - ZENMANGA (InkStory), XCOMIC_RU, TOMILOLIB, WAMANGA: all operations OK.
+         *  - MANGALIB (v0.4.0): live probe WORKS — 60/page lists/search, details (1200+ chapters), 50 pages;
+         *    enabled by the api.cdnlibs.org Referer + Site-Id + summary shim in RuSourceOverrides.
+         *  - YAOILIB / SlashLib (v0.4.0): live probe WORKS (60/page, details/chapters/pages) — verified list only.
          */
         internal val DEFAULT_RU_SOURCE_IDS = listOf(
-            "SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN",
+            "SEIMANGA", "MANGALIB", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN",
             "ZENMANGA", "XCOMIC_RU", "TOMILOLIB", "WAMANGA",
         )
 
@@ -485,6 +491,11 @@ class SourceRepository(
         internal val OLD_DEFAULT_SOURCE_IDS = listOf(
             "MANGADEX", "COMICK_FUN", "MANGAPILL", "FLAMECOMICS", "MANGABUFF", "MANGACHAN",
             "TOONILY", "SELFMANGA", "XBATCAT", "HMANGABAT",
+        )
+
+        /** Additional verified RU ids that were part of the untouched v0.3.x curated default set (18 sources). */
+        private val V3_CURATED_EXTRA_RU_SOURCE_IDS = listOf(
+            "COMX", "DESUME", "MANGABALL_RU", "MANGAPLUSPARSER_RU", "SENKURO", "TWOKINDS_RU",
         )
 
         /** 18+ defaults used when no language filter is selected (unchanged list; all verified OK in the audit). */

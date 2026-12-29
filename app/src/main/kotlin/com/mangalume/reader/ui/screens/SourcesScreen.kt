@@ -1,9 +1,5 @@
 package com.mangalume.reader.ui.screens
 
-import com.mangalume.reader.enabledVisible
-import com.mangalume.reader.pinnedVisible
-import com.mangalume.reader.visibleSources
-
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -34,6 +30,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Star
@@ -57,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -67,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.SELECTABLE_LANGUAGES
 import com.mangalume.reader.SourceHealthInfo
+import com.mangalume.reader.SourceHealthStore
 import com.mangalume.reader.data.contentTypeLabel
 import com.mangalume.reader.data.pluralSources
 import com.mangalume.reader.languageCode
@@ -81,6 +80,7 @@ import com.mangalume.reader.ui.components.MlTopHeader
 import com.mangalume.reader.ui.components.MonogramAvatar
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.visibleSources
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,19 +97,34 @@ private fun sourceDisplayTitle(source: SourceDto): String =
 /** Display state derived from the backend health record; `null` (no record yet) counts as unverified. */
 private enum class SourceStatus { VERIFIED_OK, HEALTHY_LEARNED, FAILING_COOLDOWN, UNVERIFIED }
 
+/** Active cooldown: either a hard-failure cooldown or a shorter soft-timeout cooldown. */
+private fun SourceHealthInfo?.inCooldown(now: Long): Boolean =
+    this != null && cooldownUntil > now
+
+/**
+ * Soft timeout cooldown armed by [SourceHealthStore.TIMEOUT_THRESHOLD] consecutive per-source
+ * timeouts: the source is cooling down while no hard failure was recorded (`failures == 0`).
+ */
+private fun SourceHealthInfo?.isTimeoutCooldown(now: Long): Boolean =
+    this != null && cooldownUntil > now && failures == 0
+
 private fun SourceHealthInfo?.status(now: Long): SourceStatus {
     if (this == null) return SourceStatus.UNVERIFIED
+    val failureThreshold = SourceHealthStore.FAILURE_THRESHOLD
     return when {
-        verified && failures < 2 && cooldownUntil <= now -> SourceStatus.VERIFIED_OK
-        !verified && successes > 0 && failures < 2 && cooldownUntil <= now -> SourceStatus.HEALTHY_LEARNED
-        failures >= 2 || cooldownUntil > now -> SourceStatus.FAILING_COOLDOWN
+        verified && failures < failureThreshold && cooldownUntil <= now -> SourceStatus.VERIFIED_OK
+        !verified && successes > 0 && failures < failureThreshold && cooldownUntil <= now -> SourceStatus.HEALTHY_LEARNED
+        failures >= failureThreshold || cooldownUntil > now -> SourceStatus.FAILING_COOLDOWN
         else -> SourceStatus.UNVERIFIED
     }
 }
 
-/** "Проблемные" tab predicate: health data exists and marks the source unverified or failing. */
-private fun SourceHealthInfo?.isProblem(): Boolean =
-    this?.let { it.failures > 0 || !it.verified } == true
+/**
+ * "Проблемные" tab predicate: health data exists and marks the source unverified, failing or in an
+ * active cooldown (hard-failure or timeout cooldown, since `isHealthy` skips both).
+ */
+private fun SourceHealthInfo?.isProblem(now: Long): Boolean =
+    this?.let { it.failures > 0 || !it.verified || it.cooldownUntil > now } == true
 
 private fun SourceHealthInfo?.isHealthy(now: Long): Boolean {
     val st = status(now)
@@ -146,12 +161,13 @@ fun SourcesScreen(vm: AppViewModel) {
     }
     val totalEnabledCount = remember(allVisible, state.enabledIds) { allVisible.count { it.id in state.enabledIds } }
     val healthyCount = remember(visible, health, now) { visible.count { health[it.id].isHealthy(now) } }
-    val problemCount = remember(visible, health) { visible.count { health[it.id].isProblem() } }
+    // Includes soft timeout cooldowns (cooldownUntil > now), which are not hard failures.
+    val problemCount = remember(visible, health, now) { visible.count { health[it.id].isProblem(now) } }
     // Sources that "Включить проверенные" leaves out: failing, cooling down, unverified or without a health record.
     val unverifiedCount = remember(visible, health, now) {
         visible.count { !health[it.id].isHealthy(now) }
     }
-    val filtered = remember(visible, search, tab, state.enabledIds, state.pinnedIds, health) {
+    val filtered = remember(visible, search, tab, state.enabledIds, state.pinnedIds, health, now) {
         val q = search.trim().lowercase(Locale.ROOT)
         val searched = if (q.isEmpty()) {
             visible
@@ -167,7 +183,7 @@ fun SourcesScreen(vm: AppViewModel) {
         val byTab = when (tab) {
             SOURCE_TAB_ENABLED -> searched.filter { it.id in state.enabledIds }
             SOURCE_TAB_PINNED -> searched.filter { it.id in state.pinnedIds && it.id in state.enabledIds }
-            SOURCE_TAB_PROBLEM -> searched.filter { health[it.id].isProblem() }
+            SOURCE_TAB_PROBLEM -> searched.filter { health[it.id].isProblem(now) }
             else -> searched
         }
         // Useful sources first: pinned, then enabled, then the rest — stable alphabetically by title.
@@ -256,7 +272,7 @@ fun SourcesScreen(vm: AppViewModel) {
                             }
                             if (search.isNotEmpty()) {
                                 Box(
-                                    modifier = Modifier.size(32.dp).clip(CircleShape).clickable { search = "" },
+                                    modifier = Modifier.size(40.dp).clip(CircleShape).clickable(role = Role.Button) { search = "" },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
@@ -562,6 +578,7 @@ private fun SourceTabChip(
         leadingIcon = if (selected) Icons.Rounded.Check else null,
         onClick = onClick,
         textStyle = MaterialTheme.typography.labelMedium,
+        isSelected = selected,
     )
 }
 
@@ -662,8 +679,10 @@ private fun SourceRow(
 
 /**
  * Compact health line under the source metadata: status badge (Mint = verified/working, amber/error = problematic,
- * muted = never checked), optional "Сбои: N" / "Пауза до HH:mm" / "~N мс" details. Problematic rows get at most one
- * extra line with the truncated last error and a compact "Сбросить" action that clears runtime health stats.
+ * muted = never checked), optional "Сбои: N" / "Таймауты подряд: N" / "Пауза до HH:mm" / "~N мс" details.
+ * Repeated soft timeouts show the amber "Таймаут-кулдаун" status ("до HH:mm") without turning into a hard failure;
+ * hard failures keep the red "Проблемный" status. Problematic rows get at most one extra line with the truncated
+ * last error and a compact "Сбросить" action that clears runtime health stats.
  */
 @Composable
 private fun SourceHealthLine(
@@ -672,27 +691,35 @@ private fun SourceHealthLine(
     onResetHealth: (() -> Unit)? = null,
 ) {
     val status = health.status(now)
+    val hardFailure = (health?.failures ?: 0) >= SourceHealthStore.FAILURE_THRESHOLD
+    val timeoutCooldown = health.isTimeoutCooldown(now)
     val tint = when (status) {
         SourceStatus.VERIFIED_OK, SourceStatus.HEALTHY_LEARNED -> Ml.Mint
-        SourceStatus.FAILING_COOLDOWN ->
-            if ((health?.failures ?: 0) >= 2) MaterialTheme.colorScheme.error else Ml.Amber
+        SourceStatus.FAILING_COOLDOWN -> if (hardFailure) MaterialTheme.colorScheme.error else Ml.Amber
         SourceStatus.UNVERIFIED -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val icon = when (status) {
         SourceStatus.VERIFIED_OK, SourceStatus.HEALTHY_LEARNED -> Icons.Rounded.CheckCircle
-        SourceStatus.FAILING_COOLDOWN -> Icons.Rounded.ErrorOutline
+        SourceStatus.FAILING_COOLDOWN -> if (hardFailure) Icons.Rounded.ErrorOutline else Icons.Rounded.Schedule
         SourceStatus.UNVERIFIED -> Icons.Rounded.Info
     }
     val label = when (status) {
         SourceStatus.VERIFIED_OK -> "Проверен"
         SourceStatus.HEALTHY_LEARNED -> "Работает"
-        SourceStatus.FAILING_COOLDOWN -> "Проблемный"
+        SourceStatus.FAILING_COOLDOWN -> if (timeoutCooldown) "Таймаут-кулдаун" else "Проблемный"
         SourceStatus.UNVERIFIED -> "Не проверялся"
     }
     val details = ArrayList<String>()
     if (health != null) {
         if (health.failures > 0) details.add("Сбои: ${health.failures}")
-        if (health.cooldownUntil > now) details.add("Пауза до ${cooldownClock(health.cooldownUntil)}")
+        // Soft timeouts are counted separately from hard failures (HTTP errors, DNS, parse errors).
+        if (health.timeouts > 0) details.add("Таймауты подряд: ${health.timeouts}")
+        if (health.cooldownUntil > now) {
+            details.add(
+                if (timeoutCooldown) "до ${cooldownClock(health.cooldownUntil)}"
+                else "Пауза до ${cooldownClock(health.cooldownUntil)}"
+            )
+        }
         if (health.avgLatencyMs > 0) details.add("~${health.avgLatencyMs} мс")
     }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -716,7 +743,13 @@ private fun SourceHealthLine(
             )
         }
     }
-    val lastError = health?.lastError?.replace('\n', ' ')?.trim().orEmpty()
+    val rawError = health?.lastError?.replace('\n', ' ')?.trim().orEmpty()
+    // The store records bare "timeout" for soft timeouts; show a human-readable line instead.
+    val lastError = if (rawError.equals(SourceHealthStore.DEFAULT_TIMEOUT_ERROR, ignoreCase = true)) {
+        "Источник не ответил вовремя"
+    } else {
+        rawError
+    }
     if (status == SourceStatus.FAILING_COOLDOWN && (lastError.isNotEmpty() || onResetHealth != null)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
