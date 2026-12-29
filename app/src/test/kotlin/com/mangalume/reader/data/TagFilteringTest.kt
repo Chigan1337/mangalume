@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -164,6 +165,138 @@ class TagFilteringTest {
         assertTrue(legacy === legacy.canonicalized(emptyList()))
     }
 
+    @Test
+    fun canonicalizedKeepsExcludedTagsDeduplicatedAndDropsTagsAlsoIncluded() {
+        val legacy = FilterDto(
+            includeTags = listOf("erotica"),
+            excludeTags = listOf("Эротика", "Smut", "harem", "harem", "  ", "Сёнэн-ай"),
+        )
+        val canonical = legacy.canonicalized(dictionary)
+        assertEquals(listOf("erotica"), canonical.includeTags)
+        assertEquals(listOf("harem", "yaoi"), canonical.excludeTags)
+        // Already-canonical overlapping lists are still rewritten: include wins.
+        val overlapping = FilterDto(includeTags = listOf("erotica"), excludeTags = listOf("erotica", "harem"))
+        val fixed = overlapping.canonicalized(dictionary)
+        assertEquals(listOf("erotica"), fixed.includeTags)
+        assertEquals(listOf("harem"), fixed.excludeTags)
+        // Exclude-only filters keep their canonical excludes and stay include-free.
+        val excludeOnly = FilterDto(excludeTags = listOf("Сёнэн-ай", "Yaoi", "Постапокалиптика")).canonicalized(dictionary)
+        assertTrue(excludeOnly.includeTags.isEmpty())
+        assertEquals(listOf("yaoi", "post-apocalyptic"), excludeOnly.excludeTags)
+    }
+
+    // ------------------------------------------------------------------ genre picker tap / long-press
+
+    @Test
+    fun tapTogglesIncludeAndClearsExclusionButNeverExcludes() {
+        // normal -> include
+        val included = FilterDto().onTagClick("erotica")
+        assertEquals(listOf("erotica"), included.includeTags)
+        assertTrue(included.excludeTags.isEmpty())
+        // included -> removed from include
+        val cleared = included.onTagClick("erotica")
+        assertTrue(cleared.includeTags.isEmpty())
+        assertTrue(cleared.excludeTags.isEmpty())
+        // excluded -> include (moved out of excludeTags, other excludes kept)
+        val base = FilterDto(includeTags = listOf("fantasy"), excludeTags = listOf("harem", "ecchi"))
+        val fromExcluded = base.onTagClick("harem")
+        assertEquals(listOf("fantasy", "harem"), fromExcluded.includeTags)
+        assertEquals(listOf("ecchi"), fromExcluded.excludeTags)
+        // tapping an included tag off keeps excludes untouched
+        val withoutFantasy = base.onTagClick("fantasy")
+        assertTrue(withoutFantasy.includeTags.isEmpty())
+        assertEquals(listOf("harem", "ecchi"), withoutFantasy.excludeTags)
+    }
+
+    @Test
+    fun longPressTogglesExcludeDirectlyFromEveryState() {
+        // normal -> exclude only (never include)
+        val excluded = FilterDto().onTagLongClick("yaoi")
+        assertTrue(excluded.includeTags.isEmpty())
+        assertEquals(listOf("yaoi"), excluded.excludeTags)
+        // excluded -> back to normal
+        val cleared = excluded.onTagLongClick("yaoi")
+        assertTrue(cleared.includeTags.isEmpty())
+        assertTrue(cleared.excludeTags.isEmpty())
+        // included -> moved from include to exclude, other includes/excludes kept
+        val base = FilterDto(includeTags = listOf("fantasy", "erotica"), excludeTags = listOf("harem"))
+        val moved = base.onTagLongClick("erotica")
+        assertEquals(listOf("fantasy"), moved.includeTags)
+        assertEquals(listOf("harem", "erotica"), moved.excludeTags)
+        // long-press removes only the pressed exclusion and leaves includes alone
+        val unExcluded = moved.onTagLongClick("harem")
+        assertEquals(listOf("fantasy"), unExcluded.includeTags)
+        assertEquals(listOf("erotica"), unExcluded.excludeTags)
+        // long-press on an already excluded tag that is not included
+        val justExcluded = base.onTagLongClick("harem")
+        assertEquals(listOf("fantasy", "erotica"), justExcluded.includeTags)
+        assertTrue(justExcluded.excludeTags.isEmpty())
+    }
+
+    @Test
+    fun tapAndLongPressSequencesStayExclusiveDeduplicatedAndIgnoreBlankIds() {
+        var f = FilterDto()
+        f = f.onTagClick("erotica")
+        assertEquals(listOf("erotica"), f.includeTags)
+        f = f.onTagLongClick("erotica")
+        assertTrue(f.includeTags.isEmpty())
+        assertEquals(listOf("erotica"), f.excludeTags)
+        f = f.onTagLongClick("erotica")
+        assertTrue(f.includeTags.isEmpty())
+        assertTrue(f.excludeTags.isEmpty())
+        f = f.onTagLongClick("erotica")
+        assertEquals(listOf("erotica"), f.excludeTags)
+        // long-press then tap swaps exclusion for inclusion
+        f = f.onTagClick("erotica")
+        assertEquals(listOf("erotica"), f.includeTags)
+        assertTrue(f.excludeTags.isEmpty())
+
+        // Mixed sequence over several tags never duplicates or keeps a tag in both states.
+        val ids = listOf("erotica", "ecchi", "harem", "yaoi", "fantasy")
+        for (id in ids) {
+            f = if (id.length % 2 == 0) f.onTagClick(id) else f.onTagLongClick(id)
+        }
+        assertNoOverlapOrDuplicates(f)
+
+        // Unknown (non-dictionary) ids are safe.
+        val unknown = FilterDto().onTagLongClick("not-a-real-tag")
+        assertEquals(listOf("not-a-real-tag"), unknown.excludeTags)
+        val reIncluded = unknown.onTagClick("not-a-real-tag")
+        assertEquals(listOf("not-a-real-tag"), reIncluded.includeTags)
+        assertTrue(reIncluded.excludeTags.isEmpty())
+        assertTrue(unknown.onTagLongClick("not-a-real-tag").excludeTags.isEmpty())
+
+        // Blank ids are no-ops; surrounding whitespace is trimmed.
+        val base = FilterDto(includeTags = listOf("erotica"), excludeTags = listOf("harem"))
+        assertSame(base, base.onTagClick("  "))
+        assertSame(base, base.onTagLongClick(""))
+        assertEquals(listOf("erotica", "yaoi"), base.onTagClick(" yaoi ").includeTags)
+        assertEquals(listOf("harem", "yaoi"), base.onTagLongClick(" yaoi ").excludeTags)
+
+        // Dirty legacy input (duplicates / blanks / overlap) is cleaned on the next interaction.
+        val dirty = FilterDto(
+            includeTags = listOf("erotica", "erotica", " "),
+            excludeTags = listOf("harem", "harem", "erotica"),
+        )
+        val cleanedByTap = dirty.onTagClick("fantasy")
+        assertEquals(listOf("erotica", "fantasy"), cleanedByTap.includeTags)
+        assertEquals(listOf("harem"), cleanedByTap.excludeTags)
+        val cleanedByLongPress = dirty.onTagLongClick("yaoi")
+        assertEquals(listOf("erotica"), cleanedByLongPress.includeTags)
+        assertEquals(listOf("harem", "yaoi"), cleanedByLongPress.excludeTags)
+        assertNoOverlapOrDuplicates(cleanedByTap)
+        assertNoOverlapOrDuplicates(cleanedByLongPress)
+    }
+
+    private fun assertNoOverlapOrDuplicates(filter: FilterDto) {
+        assertEquals(filter.includeTags.size, filter.includeTags.distinct().size)
+        assertEquals(filter.excludeTags.size, filter.excludeTags.distinct().size)
+        assertTrue(
+            "include and exclude share a tag: $filter",
+            filter.includeTags.intersect(filter.excludeTags.toSet()).isEmpty(),
+        )
+    }
+
     // ------------------------------------------------------------------ native filter compilation
 
     @Test
@@ -246,6 +379,36 @@ class TagFilteringTest {
         assertTrue(reqs.single().includeTagAliases.isEmpty())
         assertEquals(1, reqs.single().excludeTagAliases.size)
         assertEquals("query", reqs.single().query)
+    }
+
+    @Test
+    fun excludeOnlyFilterCompilesWithExcludeAliasesAndEmptyIncludes() {
+        for (mode in listOf("all", "any")) {
+            val filter = FilterDto(
+                excludeTags = listOf("yaoi", "Эротика"),
+                tagMode = mode,
+                states = listOf("ONGOING"),
+                types = listOf("MANGA"),
+            )
+            val reqs = compileNativeFilters("", filter, dictionary)
+            assertEquals("mode=$mode", 1, reqs.size)
+            val req = reqs.single()
+            assertTrue("mode=$mode", req.includeTagAliases.isEmpty())
+            assertEquals("mode=$mode", listOf("yaoi", "erotica"), req.excludeTagAliases.map { it.first() })
+            assertTrue("mode=$mode", "Smut" in req.excludeTagAliases[1])
+            assertEquals(listOf("ONGOING"), req.includeStates)
+            assertEquals(listOf("MANGA"), req.includeTypes)
+        }
+        // OR mode with several includes carries the same excludes on every variant.
+        val any = FilterDto(includeTags = listOf("erotica", "ecchi"), excludeTags = listOf("yaoi"), tagMode = "any")
+        val variants = compileNativeFilters("", any, dictionary)
+        assertEquals(2, variants.size)
+        assertTrue(variants.all { r -> r.excludeTagAliases.size == 1 && r.excludeTagAliases.single().first() == "yaoi" })
+        // A legacy exclude-only filter canonicalized first sends the same alias groups.
+        val legacy = FilterDto(excludeTags = listOf("Сёнэн-ай")).canonicalized(dictionary)
+        val req = compileNativeFilters("", legacy, dictionary).single()
+        assertTrue(req.includeTagAliases.isEmpty())
+        assertEquals("yaoi", req.excludeTagAliases.single().first())
     }
 
     // ------------------------------------------------------------------ result merge cap

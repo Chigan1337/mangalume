@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
@@ -78,6 +79,7 @@ import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.BuildConfig
 import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.R
+import com.mangalume.reader.ReadingLayout
 import com.mangalume.reader.data.formatBytes
 import com.mangalume.reader.data.pluralChapters
 import com.mangalume.reader.data.pluralRecords
@@ -118,6 +120,13 @@ fun SettingsScreen(vm: AppViewModel) {
     // ------------------------------------------------- Content-language separation
     // Shared preferences "mangalume_prefs" (same instance as container.prefs, see LanguagePreferences.kt).
     val prefs = vm.container.prefs
+    // ----------------------------------------------------- Default reading layout
+    // Global preference ("Настройки → Чтение") for titles that have no per-title override in the reader.
+    var readingLayout by remember { mutableStateOf(vm.reader.defaultLayout()) }
+    val selectReadingLayout: (ReadingLayout) -> Unit = { layout ->
+        vm.reader.setDefaultLayout(layout)
+        readingLayout = layout
+    }
     var searchLanguage by remember { mutableStateOf(LanguagePreferences.searchSettings(prefs).language) }
     var strictLanguage by remember { mutableStateOf(LanguagePreferences.searchSettings(prefs).strict) }
     val selectSearchLanguage: (String) -> Unit = { code ->
@@ -343,19 +352,19 @@ fun SettingsScreen(vm: AppViewModel) {
                     }
                     Spacer(Modifier.height(12.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LanguageOptionRow(
+                        SettingOptionRow(
                             title = "Русский",
                             subtitle = "Только русскоязычные источники и тайтлы",
                             selected = searchLanguage == LANGUAGE_RU,
                             onClick = { selectSearchLanguage(LANGUAGE_RU) },
                         )
-                        LanguageOptionRow(
+                        SettingOptionRow(
                             title = "English",
                             subtitle = "English-language sources",
                             selected = searchLanguage == LANGUAGE_EN,
                             onClick = { selectSearchLanguage(LANGUAGE_EN) },
                         )
-                        LanguageOptionRow(
+                        SettingOptionRow(
                             title = "Все языки",
                             subtitle = "Смешанная выдача, русские источники первыми",
                             selected = searchLanguage == LANGUAGE_ALL,
@@ -395,6 +404,62 @@ fun SettingsScreen(vm: AppViewModel) {
                     actionEnabled = true,
                     onAction = vm::openSources,
                 )
+            }
+        }
+
+        // ---------------------------------------------------------- Reading
+        item(key = "settings_reading") {
+            SettingsSection(title = "Чтение", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SettingIcon(Icons.Rounded.MenuBook, Ml.Lavender)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(
+                                text = "Режим чтения по умолчанию",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Применяется ко всем тайтлам, для которых не выбран свой режим в ридере. Тип тайтла (манга, манхва, вебтун) больше не меняет направление автоматически.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReadingLayout.entries.forEach { layout ->
+                            SettingOptionRow(
+                                title = layout.title,
+                                subtitle = layout.subtitle,
+                                selected = readingLayout == layout,
+                                onClick = { selectReadingLayout(layout) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Pill(
+                        text = "Сейчас: ${readingLayout.title}",
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        leadingIcon = Icons.Rounded.CheckCircle,
+                        textStyle = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                SettingsDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingIcon(Icons.Rounded.Tune, Ml.Mint)
+                    Text(
+                        text = "Для отдельного тайтла режим можно переопределить в ридере: «Настройки чтения» → «Для этого тайтла». Пункт «Как в настройках» вернёт общий выбор.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f).padding(start = 12.dp),
+                    )
+                }
             }
         }
 
@@ -599,9 +664,9 @@ private fun SettingSwitchRow(
     }
 }
 
-/** Selectable card for one search-language option (title + explanation + check mark when selected). */
+/** Selectable card for one exclusive option (title + explanation + check mark and highlight when selected). */
 @Composable
-private fun LanguageOptionRow(
+private fun SettingOptionRow(
     title: String,
     subtitle: String,
     selected: Boolean,

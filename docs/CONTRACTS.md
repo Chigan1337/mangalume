@@ -171,7 +171,7 @@ Implementation class: `com.mangalume.reader.sources.KotatsuSourcesFacade(context
 - Search is the hero feature: query field, active filter chips, filter sheet with canonical tags (from `tags.aliases`), include ✓ / exclude ⊖ tri-state, status/type/rating filters, sort, scope (закреплённые/все включённые источники), streaming results with per-source progress and honest coverage, saved searches (`saved.*`), zero-result relaxations, local cached results fallback from `catalog.search`.
 - 18+ off by default: adult sources and ADULT content rating hidden until the user enables 18+ in settings with a confirmation dialog. No 18+ covers/titles in Updates/notifications when off.
 - Library/History/progress persisted through Rust core. Reader calls `history.update` on page/chapter changes (debounced). Adding/removing library through core.
-- Reader: paged LTR/RTL, vertical, webtoon; prefetch next pages; dark chrome; page counter; progress bar; tap zones; chapter list/jump; loads page URLs from bridge and images via Coil using `facade.imageHttpClient()`.
+- Reader: paged LTR (default, swipe left = next) / RTL (swipe right = next), vertical, webtoon; global default in Settings → «Чтение» + per-title override in the reader sheet (see §6.4); prefetch next pages; dark chrome; page counter; progress bar; tap zones; chapter list/jump; loads page URLs from bridge and images via Coil using `facade.imageHttpClient()`.
 - Sources screen: real list from `listSources()`, search/filter, enable/disable persisted locally (SharedPreferences), "Включить все" action, 18+ sources hidden until enabled, per-source health/last error when available.
 - Downloads screen: at least queue UI for current chapter downloads? If full download manager is not ready, show a working offline-cache/state screen with local downloads directory and clear message. Do not fake data.
 - Errors from sources must be shown non-blockingly (snackbar/banners), never crash. No hardcoded demo catalog data in release flows.
@@ -308,6 +308,11 @@ class CatalogIndexer(
 - Ключи: `search_language` (`ru` по умолчанию | `en` | `all`), `strict_language_search` (`true` по умолчанию), `library_language_filter` (`all` по умолчанию). Правила матчинга — `docs/LANGUAGE_SEPARATION.md`.
 - `SearchCoordinator`: источники фильтруются `sourceMatchesLanguage`, кэш и live — `titlesMatchingLanguage`; если для языка не осталось источников — сообщение, без расширения на все языки.
 - UI: «Настройки → Язык контента», онбординг (`onLanguageChange` → `AppViewModel.applyOnboardingLanguage`), чипы языка в библиотеке; смена языка синхронизирует `source_language_filter`.
+
+### 6.4 Чтение (`ReadingPreferences.kt`, prefs `mangalume_prefs`)
+- Глобальный ключ `reader_default_layout`: `paged_ltr` (по умолчанию) | `paged_rtl` | `vertical` | `webtoon`. Выбор — «Настройки → Чтение» через `ReaderController.defaultLayout()` / `setDefaultLayout(layout)`; per-title ключи из настроек не пишутся. Тип тайтла (MANGA / ONE_SHOT / MANHWA / WEBTOON) больше не выбирает режим и направление автоматически.
+- Per-title override: `reader_mode_<titleKey>` (`PAGED` | `VERTICAL` | `WEBTOON`) и `reader_dir_<titleKey>` (`LTR` | `RTL`) — как в v0.2.0/v0.3.0, пишутся только `setReadingMode()` из шторки ридера. Читаемое переопределение важнее глобального ключа; `clearReadingModeOverride()` удаляет оба ключа и возвращает глобальный выбор. `ReaderUiState.usingDefaultLayout` показывает, что тайтл идёт по общему выбору.
+- `resolveReadingLayout(titleKey, getString)` — чистая функция без Android-зависимостей: per-title override → глобальный ключ → `PAGED + LTR`; отсутствующие/некорректные значения игнорируются. В `PAGED`: LTR — следующая страница свайпом влево (тап по правой трети), RTL — свайпом вправо; VERTICAL/WEBTOON всегда LTR.
 
 ## 7. v0.3.0: агрегированный рейтинг (среднее по источникам)
 

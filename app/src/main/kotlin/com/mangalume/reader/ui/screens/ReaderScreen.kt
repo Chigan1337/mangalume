@@ -120,6 +120,7 @@ import com.mangalume.reader.ReaderController
 import com.mangalume.reader.ReaderMode
 import com.mangalume.reader.ReaderUiState
 import com.mangalume.reader.ReadingDirection
+import com.mangalume.reader.ReadingLayout
 import com.mangalume.reader.data.ReaderColorMode
 import com.mangalume.reader.data.ReaderPrefKeys
 import com.mangalume.reader.data.chapterDisplayTitle
@@ -664,30 +665,46 @@ private fun ReaderSettingsSheet(
 
             Spacer(Modifier.height(16.dp))
             Text(
-                text = "Режим чтения",
+                text = "Для этого тайтла",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
+            )
+            val activeLayout = ReadingLayout.of(state.mode, state.direction)
+            Text(
+                text = if (state.usingDefaultLayout) {
+                    "Сейчас как в настройках: «${activeLayout.title}». Выберите вариант ниже, чтобы переопределить только для этого тайтла."
+                } else {
+                    "Свой режим только для этого тайтла. «Как в настройках» вернёт общий выбор из «Настройки → Чтение»."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp),
             )
             Spacer(Modifier.height(8.dp))
             ChipFlow {
                 ReaderChoiceChip(
-                    label = "Постранично LTR",
-                    selected = state.mode == ReaderMode.PAGED && state.direction == ReadingDirection.LTR,
+                    label = "Как в настройках",
+                    selected = state.usingDefaultLayout,
+                    onClick = { controller.clearReadingModeOverride() },
+                )
+                ReaderChoiceChip(
+                    label = "Свайп влево",
+                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_LTR,
                     onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.LTR) },
                 )
                 ReaderChoiceChip(
-                    label = "Постранично RTL",
-                    selected = state.mode == ReaderMode.PAGED && state.direction == ReadingDirection.RTL,
+                    label = "Свайп вправо (манга)",
+                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.PAGED_RTL,
                     onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.RTL) },
                 )
                 ReaderChoiceChip(
                     label = "Вертикально",
-                    selected = state.mode == ReaderMode.VERTICAL,
+                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.VERTICAL,
                     onClick = { controller.setReadingMode(ReaderMode.VERTICAL, null) },
                 )
                 ReaderChoiceChip(
                     label = "Вебтун",
-                    selected = state.mode == ReaderMode.WEBTOON,
+                    selected = !state.usingDefaultLayout && activeLayout == ReadingLayout.WEBTOON,
                     onClick = { controller.setReadingMode(ReaderMode.WEBTOON, null) },
                 )
             }

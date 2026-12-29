@@ -687,6 +687,9 @@ object ReaderPrefKeys {
     const val AUTO_HIDE_CHROME = "reader_auto_hide_chrome"
     const val KEEP_CHROME = "reader_keep_chrome"
 
+    /** Global default reading layout (Settings → «Чтение»); value is ReadingLayout.prefKey. */
+    const val DEFAULT_LAYOUT = "reader_default_layout"
+
     const val BRIGHTNESS_MIN = 0.35f
     const val BRIGHTNESS_DEFAULT = 1f
 }

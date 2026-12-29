@@ -70,11 +70,56 @@ fun FilterDto.canonicalized(tags: List<TagInfo>): FilterDto {
     if (tags.isEmpty()) return this
     val include = includeTags.filter { it.isNotBlank() }.map { canonicalFilterTagId(it, tags) }.distinct()
     val exclude = excludeTags.filter { it.isNotBlank() }.map { canonicalFilterTagId(it, tags) }.distinct()
-    if (include == includeTags && exclude == excludeTags) return this
+    val cleanExclude = exclude.filter { it !in include }
+    // Compare the cleaned excludes too: an already-canonical filter that still lists the same tag in
+    // both includeTags and excludeTags must be rewritten (include wins), not returned as-is.
+    if (include == includeTags && cleanExclude == excludeTags) return this
     return copy(
         includeTags = include,
-        excludeTags = exclude.filter { it !in include },
+        excludeTags = cleanExclude,
     )
+}
+
+/**
+ * Genre picker tap: toggles the tag in [FilterDto.includeTags] only.
+ *
+ * - not included (normal or excluded) -> added to includeTags (and removed from excludeTags);
+ * - already included -> removed from includeTags.
+ *
+ * [FilterDto.excludeTags] is otherwise left untouched, and the two lists never share a tag id.
+ * Blank ids are ignored; blank/duplicate/overlapping entries already present are cleaned up.
+ */
+fun FilterDto.onTagClick(rawTagId: String): FilterDto {
+    val tagId = rawTagId.trim()
+    if (tagId.isEmpty()) return this
+    val include = includeTags.filter { it.isNotBlank() }.distinct()
+    val exclude = excludeTags.filter { it.isNotBlank() }.distinct().filter { it !in include }
+    return if (tagId in include) {
+        copy(includeTags = include - tagId, excludeTags = exclude)
+    } else {
+        copy(includeTags = include + tagId, excludeTags = exclude - tagId)
+    }
+}
+
+/**
+ * Genre picker long-press: toggles the tag in [FilterDto.excludeTags] directly (red «⊖» chip).
+ *
+ * - not excluded (normal or included) -> added to excludeTags (and removed from includeTags);
+ * - already excluded -> removed from excludeTags.
+ *
+ * [FilterDto.includeTags] is otherwise left untouched, and the two lists never share a tag id.
+ * Blank ids are ignored; blank/duplicate/overlapping entries already present are cleaned up.
+ */
+fun FilterDto.onTagLongClick(rawTagId: String): FilterDto {
+    val tagId = rawTagId.trim()
+    if (tagId.isEmpty()) return this
+    val include = includeTags.filter { it.isNotBlank() }.distinct()
+    val exclude = excludeTags.filter { it.isNotBlank() }.distinct().filter { it !in include }
+    return if (tagId in exclude) {
+        copy(includeTags = include, excludeTags = exclude - tagId)
+    } else {
+        copy(includeTags = include - tagId, excludeTags = exclude + tagId)
+    }
 }
 
 /**

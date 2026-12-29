@@ -1,8 +1,10 @@
 package com.mangalume.reader.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,7 +54,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,6 +79,8 @@ import com.mangalume.reader.data.buildTagLabelMap
 import com.mangalume.reader.data.canonicalized
 import com.mangalume.reader.data.expression
 import com.mangalume.reader.data.matchesTagQuery
+import com.mangalume.reader.data.onTagClick
+import com.mangalume.reader.data.onTagLongClick
 import com.mangalume.reader.data.pluralTitles
 import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.data.visibleFilterTags
@@ -167,7 +178,7 @@ fun FilterSheet(
                 // ---------------------------------------------------- Genres
                 FilterSection(
                     title = "Жанры и темы",
-                    subtitle = "Нажмите на жанр: включить ✓ → исключить ⊖ → снять",
+                    subtitle = "Нажмите — включить ✓ · удерживайте — исключить ⊖ (красный) · нажмите на выбранный — снять",
                 ) {
                     SheetTextField(
                         value = tagSearch,
@@ -201,8 +212,10 @@ fun FilterSheet(
                         }
                         else -> {
                             val allowedTags = visibleFilterTags(tags, adultEnabled)
-                            val selectedInclude = draft.includeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
-                            val selectedExclude = draft.excludeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                            val selectedInclude = draft.includeTags.distinct().mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
+                            val selectedExclude = draft.excludeTags.distinct()
+                                .filter { it !in draft.includeTags }
+                                .mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
                             val rest = allowedTags
                                 .filter { it.id !in draft.includeTags && it.id !in draft.excludeTags }
                                 .filter { matchesTagQuery(it, tagSearch) }
@@ -223,19 +236,8 @@ fun FilterSheet(
                                             tag = tag,
                                             included = included,
                                             excluded = excluded,
-                                            onClick = {
-                                                draft = when {
-                                                    included -> draft.copy(
-                                                        includeTags = draft.includeTags - tag.id,
-                                                        excludeTags = draft.excludeTags + tag.id,
-                                                    )
-                                                    excluded -> draft.copy(excludeTags = draft.excludeTags - tag.id)
-                                                    else -> draft.copy(
-                                                        includeTags = draft.includeTags + tag.id,
-                                                        excludeTags = draft.excludeTags - tag.id,
-                                                    )
-                                                }
-                                            },
+                                            onClick = { draft = draft.onTagClick(tag.id) },
+                                            onLongClick = { draft = draft.onTagLongClick(tag.id) },
                                         )
                                     }
                                 }
@@ -404,35 +406,78 @@ private fun FilterSection(
     }
 }
 
+/**
+ * Genre picker chip. Tap toggles include (green ✓), long-press toggles exclude (red ⊖).
+ * Local copy of the [Pill] look because the shared Pill only supports plain clickable.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TagTriChip(
     tag: TagInfo,
     included: Boolean,
     excluded: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val container = when {
-        included -> MaterialTheme.colorScheme.primaryContainer
         excluded -> MaterialTheme.colorScheme.errorContainer
+        included -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val content = when {
-        included -> MaterialTheme.colorScheme.onPrimaryContainer
         excluded -> MaterialTheme.colorScheme.onErrorContainer
+        included -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    Pill(
-        text = tag.label,
-        containerColor = container,
-        contentColor = content,
-        leadingIcon = when {
-            included -> Icons.Rounded.Check
-            excluded -> Icons.Rounded.RemoveCircleOutline
-            else -> null
-        },
-        onClick = onClick,
-        textStyle = MaterialTheme.typography.labelMedium,
-    )
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(container)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+                onClickLabel = if (included) "Убрать жанр" else "Включить жанр",
+                onLongClickLabel = if (excluded) "Убрать исключение" else "Исключить жанр",
+            )
+            .semantics {
+                role = Role.Button
+                selected = included
+                stateDescription = when {
+                    excluded -> "Исключён"
+                    included -> "Включён"
+                    else -> "Не выбран"
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        when {
+            excluded -> Icon(
+                imageVector = Icons.Rounded.RemoveCircleOutline,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(14.dp),
+            )
+            included -> Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = tag.label,
+            color = content,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable

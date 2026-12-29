@@ -9,7 +9,6 @@ import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.SourcesFacade
 import com.mangalume.reader.sources.TitleDto
 import java.io.File
-import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,10 +26,30 @@ import kotlinx.coroutines.withContext
 enum class ReaderMode(val label: String) {
     PAGED("Страницы"),
     VERTICAL("Вертикально"),
-    WEBTOON("Вебтун"),
+    WEBTOON("Вебтун");
+
+    companion object {
+        /** Parses a stored mode name (`PAGED` / `VERTICAL` / `WEBTOON`); missing or unknown → `null`. */
+        fun fromKey(key: String?): ReaderMode? {
+            val clean = key?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            return entries.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+        }
+    }
 }
 
-enum class ReadingDirection { LTR, RTL }
+enum class ReadingDirection {
+    LTR, RTL;
+
+    companion object {
+        /** Parses a stored direction name (`LTR` / `RTL`); missing or unknown → `null`. */
+        fun fromKey(key: String?): ReadingDirection? {
+            val clean = key?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            return entries.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+        }
+    }
+}
 
 sealed interface PageState {
     data object Loading : PageState
@@ -61,6 +80,8 @@ data class ReaderUiState(
     val offline: Boolean = false,
     val mode: ReaderMode = ReaderMode.PAGED,
     val direction: ReadingDirection = ReadingDirection.LTR,
+    /** True while the title follows the global default from Settings → «Чтение» (no per-title override). */
+    val usingDefaultLayout: Boolean = true,
     val toolbarVisible: Boolean = true,
     val currentPage: Int = 0,
     val chapterListVisible: Boolean = false,
@@ -79,7 +100,8 @@ data class ReaderUiState(
 
 /**
  * Owns the reader pipeline: chapter loading, local-first page resolution, lazy URL resolution
- * around the current page, debounced progress persistence and per-title mode overrides.
+ * around the current page, debounced progress persistence, the global default reading layout
+ * (Settings → «Чтение») and per-title mode overrides (reader sheet).
  */
 class ReaderController(
     private val scope: CoroutineScope,
@@ -115,8 +137,7 @@ class ReaderController(
         prefetchedChapterKey = null
         rawPages = emptyList()
         val title = req.title
-        val mode = resolveMode(title)
-        val direction = resolveDirection(title)
+        val layout = resolveLayout(title)
         if (req.chapters.isNotEmpty()) {
             val idx = resolveIndex(req, req.chapters)
             val chapter = req.chapters[idx]
@@ -132,8 +153,9 @@ class ReaderController(
                     currentPage = startPage.coerceAtLeast(0),
                     pagesLoading = true,
                     pages = emptyList(),
-                    mode = mode,
-                    direction = direction,
+                    mode = layout.mode,
+                    direction = layout.direction,
+                    usingDefaultLayout = !layout.fromTitleOverride,
                 )
             )
             loadChapterInternal(idx, startPage, savePrevious = false)
@@ -145,8 +167,9 @@ class ReaderController(
                     chapters = emptyList(),
                     pagesLoading = true,
                     pages = emptyList(),
-                    mode = mode,
-                    direction = direction,
+                    mode = layout.mode,
+                    direction = layout.direction,
+                    usingDefaultLayout = !layout.fromTitleOverride,
                 )
             )
             val token = loadToken
@@ -507,7 +530,47 @@ class ReaderController(
 
     /** Re-reads preference values (they may have been changed in Settings) while the reader is open. */
     fun syncPrefs() {
-        _state.update { if (it.open) applyPrefs(it) else it }
+        _state.update { s ->
+            if (!s.open) return@update s
+            val withPrefs = applyPrefs(s)
+            // A title without its own override follows the global default from Settings → «Чтение».
+            val title = s.title
+            if (title != null && s.usingDefaultLayout) {
+                val layout = resolveLayout(title)
+                if (withPrefs.mode != layout.mode || withPrefs.direction != layout.direction) {
+                    withPrefs.copy(
+                        mode = layout.mode,
+                        direction = layout.direction,
+                        viewEpoch = withPrefs.viewEpoch + 1,
+                    )
+                } else {
+                    withPrefs
+                }
+            } else {
+                withPrefs
+            }
+        }
+    }
+
+    /** Global default layout for titles without a per-title override (Settings → «Чтение»). */
+    fun defaultLayout(): ReadingLayout = readDefaultLayout { key -> prefString(key) }
+
+    /**
+     * Persists the global default layout. Only titles without their own override follow it; per-title
+     * keys (`reader_mode_<key>` / `reader_dir_<key>`) are never written from Settings. When such a
+     * title is currently open, it switches to the new layout live.
+     */
+    fun setDefaultLayout(layout: ReadingLayout) {
+        runCatching { prefs.edit().putString(ReaderPrefKeys.DEFAULT_LAYOUT, layout.prefKey).apply() }
+        _state.update { s ->
+            if (!s.open || !s.usingDefaultLayout) return@update s
+            if (s.mode == layout.mode && s.direction == layout.direction) return@update s
+            s.copy(
+                mode = layout.mode,
+                direction = layout.direction,
+                viewEpoch = s.viewEpoch + 1,
+            )
+        }
     }
 
     fun setColorMode(mode: ReaderColorMode) {
@@ -554,18 +617,55 @@ class ReaderController(
         _state.update { if (it.open) it.copy(chapterListVisible = !it.chapterListVisible) else it }
     }
 
+    /**
+     * Per-title override chosen in the reader sheet: writes only `reader_mode_<key>` / `reader_dir_<key>`,
+     * the global default stays untouched. `direction = null` keeps the current direction in PAGED mode;
+     * vertical/webtoon always normalize to LTR because direction has no meaning there.
+     */
     fun setReadingMode(mode: ReaderMode, direction: ReadingDirection? = null) {
         val s = _state.value
         val title = s.title ?: return
-        val newDirection = direction ?: s.direction
-        prefs.edit()
-            .putString(modeKey(title.key), mode.name)
-            .putString(dirKey(title.key), newDirection.name)
-            .apply()
+        val newDirection = when {
+            mode != ReaderMode.PAGED -> ReadingDirection.LTR
+            direction != null -> direction
+            else -> s.direction
+        }
+        runCatching {
+            prefs.edit()
+                .putString(titleModeKey(title.key), mode.name)
+                .putString(titleDirectionKey(title.key), newDirection.name)
+                .apply()
+        }
         _state.update {
+            if (!it.open || it.title?.key != title.key) return@update it
             it.copy(
                 mode = mode,
                 direction = newDirection,
+                usingDefaultLayout = false,
+                chapterListVisible = false,
+                toolbarVisible = true,
+                viewEpoch = it.viewEpoch + 1,
+            )
+        }
+    }
+
+    /** Drops this title's per-title override so it follows Settings → «Чтение» again. */
+    fun clearReadingModeOverride() {
+        val s = _state.value
+        val title = s.title ?: return
+        runCatching {
+            prefs.edit()
+                .remove(titleModeKey(title.key))
+                .remove(titleDirectionKey(title.key))
+                .apply()
+        }
+        val layout = resolveLayout(title)
+        _state.update {
+            if (!it.open || it.title?.key != title.key) return@update it
+            it.copy(
+                mode = layout.mode,
+                direction = layout.direction,
+                usingDefaultLayout = true,
                 chapterListVisible = false,
                 toolbarVisible = true,
                 viewEpoch = it.viewEpoch + 1,
@@ -582,33 +682,11 @@ class ReaderController(
         return idx.coerceIn(0, chapters.lastIndex)
     }
 
-    private fun resolveMode(title: TitleDto): ReaderMode {
-        val saved = prefs.getString(modeKey(title.key), null)
-        if (saved != null) {
-            val parsed = ReaderMode.entries.firstOrNull { it.name == saved }
-            if (parsed != null) return parsed
-        }
-        return when (title.contentType?.uppercase(Locale.ROOT)) {
-            "MANHWA", "WEBTOON" -> ReaderMode.WEBTOON
-            else -> ReaderMode.PAGED
-        }
-    }
+    private fun prefString(key: String): String? = runCatching { prefs.getString(key, null) }.getOrNull()
 
-    private fun resolveDirection(title: TitleDto): ReadingDirection {
-        val saved = prefs.getString(dirKey(title.key), null)
-        if (saved != null) {
-            val parsed = ReadingDirection.entries.firstOrNull { it.name == saved }
-            if (parsed != null) return parsed
-        }
-        return when (title.contentType?.uppercase(Locale.ROOT)) {
-            "MANGA", "ONE_SHOT" -> ReadingDirection.RTL
-            else -> ReadingDirection.LTR
-        }
-    }
-
-    private fun modeKey(titleKey: String): String = "reader_mode_$titleKey"
-
-    private fun dirKey(titleKey: String): String = "reader_dir_$titleKey"
+    /** Per-title override wins, otherwise the global default from Settings → «Чтение» (else PAGED + LTR). */
+    private fun resolveLayout(title: TitleDto): ResolvedReadingLayout =
+        resolveReadingLayout(title.key) { key -> prefString(key) }
 
     private companion object {
         const val NEXT_PREFETCH_PAGES = 3
