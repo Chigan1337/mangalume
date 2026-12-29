@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Download
@@ -30,23 +33,32 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.ModelTraining
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -72,6 +84,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -80,6 +96,10 @@ import com.mangalume.reader.BuildConfig
 import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.R
 import com.mangalume.reader.ReadingLayout
+import com.mangalume.reader.ai.AiConfig
+import com.mangalume.reader.ai.AiConnectionCheck
+import com.mangalume.reader.ai.AiDefaults
+import com.mangalume.reader.ai.AiReasoning
 import com.mangalume.reader.data.formatBytes
 import com.mangalume.reader.data.pluralChapters
 import com.mangalume.reader.data.pluralRecords
@@ -112,6 +132,7 @@ fun SettingsScreen(vm: AppViewModel) {
     val defaultAll by vm.defaultScopeAll.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
     val downloads by vm.downloadsState.collectAsStateWithLifecycle()
+    val aiConfig by vm.aiConfig.collectAsStateWithLifecycle()
 
     var confirmAdult by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
@@ -134,12 +155,20 @@ fun SettingsScreen(vm: AppViewModel) {
         val normalized = normalizeSearchLanguage(code)
         LanguagePreferences.setSearchLanguage(prefs, normalized)
         searchLanguage = normalized
-        // Keep the Sources screen language filter and "enable all / enable language" scope in sync.
-        vm.setLanguageFilter(if (normalized == LANGUAGE_ALL) null else normalized)
+        // Switching the content language must also enable healthy sources of that language (otherwise a
+        // Russian-only selection yields "Нет источников на языке English") and refresh an active search.
+        if (normalized == LANGUAGE_ALL) {
+            vm.setLanguageFilter(null)
+        } else {
+            vm.enableLanguage(normalized)
+            vm.setLanguageFilter(normalized)
+        }
+        if (vm.searchState.value.requestId != 0L) vm.refreshSearch()
     }
     val changeStrictLanguage: (Boolean) -> Unit = { checked ->
         LanguagePreferences.setStrictLanguageSearch(prefs, checked)
         strictLanguage = checked
+        if (vm.searchState.value.requestId != 0L) vm.refreshSearch()
     }
     val languageStatus = when {
         searchLanguage == LANGUAGE_ALL -> "Сейчас: Все языки"
@@ -249,7 +278,8 @@ fun SettingsScreen(vm: AppViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .imePadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
     ) {
         item(key = "settings_header") {
@@ -334,6 +364,13 @@ fun SettingsScreen(vm: AppViewModel) {
                     title = "Включено источников",
                     value = "$enabledCount из $visibleSourceCount",
                 )
+            }
+        }
+
+        // ----------------------------------------------------------- AI search
+        item(key = "settings_ai") {
+            SettingsSection(title = "ИИ-поиск", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                AiSettingsSection(vm = vm, saved = aiConfig)
             }
         }
 
@@ -808,6 +845,314 @@ private fun AboutLine(text: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI search settings (OpenAI-compatible gateway, web toggle, connection check)
+// ---------------------------------------------------------------------------
+
+private sealed interface AiCheckUi {
+    data object Idle : AiCheckUi
+    data object Checking : AiCheckUi
+    data class Ok(val message: String) : AiCheckUi
+    data class Error(val message: String) : AiCheckUi
+}
+
+@Composable
+private fun AiSettingsSection(vm: AppViewModel, saved: AiConfig) {
+    val scope = rememberCoroutineScope()
+    var baseUrl by remember { mutableStateOf(saved.baseUrl) }
+    var apiKey by remember { mutableStateOf(saved.apiKey) }
+    var model by remember { mutableStateOf(saved.model) }
+    var reasoning by remember { mutableStateOf(AiReasoning.fromApi(saved.reasoningEffort)) }
+    var webEnabled by remember { mutableStateOf(saved.webSearchEnabled) }
+    var keyVisible by remember { mutableStateOf(false) }
+    var checkUi by remember { mutableStateOf<AiCheckUi>(AiCheckUi.Idle) }
+    var checkSeq by remember { mutableStateOf(0) }
+    val resetCheck: () -> Unit = {
+        checkSeq += 1
+        checkUi = AiCheckUi.Idle
+    }
+
+    // Sync the draft when the persisted config changes (save / reset).
+    LaunchedEffect(saved) {
+        baseUrl = saved.baseUrl
+        apiKey = saved.apiKey
+        model = saved.model
+        reasoning = AiReasoning.fromApi(saved.reasoningEffort)
+        webEnabled = saved.webSearchEnabled
+    }
+
+    fun draft(): AiConfig = AiConfig(
+        baseUrl = baseUrl,
+        apiKey = apiKey,
+        model = model,
+        reasoningEffort = reasoning.apiValue,
+        webSearchEnabled = webEnabled,
+    )
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        cursorColor = MaterialTheme.colorScheme.primary,
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SettingIcon(Icons.Rounded.AutoAwesome, Ml.Lavender)
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(
+                    text = "Подключение к ИИ",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "OpenAI-совместимый API. Пустые поля возвращаются к значениям по умолчанию из сборки. Изменения применяются после «Сохранить».",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = baseUrl,
+            onValueChange = { baseUrl = it; resetCheck() },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Адрес API") },
+            placeholder = { Text(AiDefaults.BUILTIN_BASE_URL) },
+            leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+            supportingText = { Text("Например: https://api.airaw.top/v1") },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            colors = fieldColors,
+        )
+
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = { apiKey = it; resetCheck() },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("API-ключ") },
+            placeholder = { Text("sk-…") },
+            leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+            trailingIcon = {
+                IconButton(onClick = { keyVisible = !keyVisible }) {
+                    Icon(
+                        imageVector = if (keyVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (keyVisible) "Скрыть ключ" else "Показать ключ",
+                    )
+                }
+            },
+            supportingText = {
+                Text(
+                    if (apiKey.isBlank()) {
+                        "Пусто — используется ключ по умолчанию из сборки (если он задан)."
+                    } else {
+                        "Ключ хранится только на этом устройстве и никуда не отправляется, кроме выбранного API."
+                    }
+                )
+            },
+            visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            colors = fieldColors,
+        )
+
+        OutlinedTextField(
+            value = model,
+            onValueChange = { model = it; resetCheck() },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Модель") },
+            placeholder = { Text(AiDefaults.BUILTIN_MODEL) },
+            leadingIcon = { Icon(Icons.Rounded.ModelTraining, contentDescription = null) },
+            supportingText = { Text("По умолчанию: ${AiDefaults.BUILTIN_MODEL}") },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
+            colors = fieldColors,
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SettingIcon(Icons.Rounded.Psychology, Ml.Amber)
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text(
+                        text = "Глубина размышлений",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Параметр reasoning_effort для планирования и подбора. Выше — точнее, но дольше.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            AiReasoning.entries.forEach { option ->
+                SettingOptionRow(
+                    title = option.label + if (option == AiReasoning.HIGH) " · по умолчанию" else "",
+                    subtitle = option.subtitle,
+                    selected = reasoning == option,
+                    onClick = {
+                        reasoning = option
+                        resetCheck()
+                    },
+                )
+            }
+        }
+
+        Button(
+            onClick = {
+                vm.saveAiConfig(draft())
+                resetCheck()
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Сохранить", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(
+            onClick = {
+                val seq = checkSeq + 1
+                checkSeq = seq
+                checkUi = AiCheckUi.Checking
+                val snapshot = draft()
+                scope.launch {
+                    val result = try {
+                        vm.testAiConnection(snapshot)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        AiConnectionCheck(false, t.message?.takeIf { it.isNotBlank() } ?: "Не удалось проверить подключение", 0L)
+                    }
+                    if (seq == checkSeq) {
+                        checkUi = if (result.ok) {
+                            AiCheckUi.Ok(
+                                result.message + if (result.latencyMs > 0L) " · ${result.latencyMs} мс" else ""
+                            )
+                        } else {
+                            AiCheckUi.Error(result.message)
+                        }
+                    }
+                }
+            },
+            enabled = checkUi !is AiCheckUi.Checking,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            if (checkUi is AiCheckUi.Checking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.dp,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                )
+            } else {
+                Icon(Icons.Rounded.Psychology, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (checkUi is AiCheckUi.Checking) "Проверяю подключение…" else "Проверить подключение",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+            )
+        }
+
+        when (val c = checkUi) {
+            AiCheckUi.Idle -> Unit
+            AiCheckUi.Checking -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(15.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.dp,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Проверяю подключение к ИИ…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            is AiCheckUi.Ok -> Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = Ml.Mint,
+                    modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = c.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Ml.Mint,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            is AiCheckUi.Error -> Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = c.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        TextButton(
+            onClick = {
+                resetCheck()
+                vm.resetAiConfig()
+            },
+            modifier = Modifier.align(Alignment.End),
+        ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Сбросить к значениям по умолчанию", style = MaterialTheme.typography.labelMedium)
+        }
+    }
+
+    SettingsDivider()
+    SettingSwitchRow(
+        icon = Icons.Rounded.TravelExplore,
+        tint = Ml.Mint,
+        title = "Искать в интернете",
+        subtitle = "Веб-агент параллельно ищет в AniList, Shikimori, Википедии, Bing и DuckDuckGo. Если сеть недоступна, поиск продолжится по каталогу и источникам.",
+        checked = webEnabled,
+        onCheckedChange = {
+            webEnabled = it
+            resetCheck()
+        },
+    )
+    SettingsDivider()
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        SettingIcon(Icons.Rounded.AutoAwesome, Ml.Lavender)
+        Text(
+            text = "Как работает ИИ-поиск: ИИ разбирает описание на жанры и запросы, затем одновременно ищет в локальном каталоге, онлайн-источниках и сети, а в конце выбирает лучшие совпадения и объясняет выбор. Найденные в сети тайтлы, которых нет в источниках, показываются отдельным блоком «Из сети» со ссылкой на сайт.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).padding(start = 12.dp),
         )
     }
 }

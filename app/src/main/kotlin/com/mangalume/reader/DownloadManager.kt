@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -72,6 +74,9 @@ class DownloadManager(
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
 
     private val jobs = ConcurrentHashMap<String, Job>()
+
+    /** Limits parallel chapter downloads so a big queue does not open dozens of connections at once. */
+    private val downloadPermits = Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
     init {
         scope.launch { scanCompleted() }
@@ -165,10 +170,15 @@ class DownloadManager(
         val job = scope.launch(Dispatchers.IO) {
             val self = currentCoroutineContext()[Job]
             try {
-                runDownload(task)
+                downloadPermits.withPermit { runDownload(task) }
             } catch (c: CancellationException) {
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching { chapterDir(task.sourceId, task.chapterKey).deleteRecursively() }
+                    // Only clean up when no replacement job was started for the same task id: a quick
+                    // "cancel -> enqueue again" must not let the old cancelled job delete the new folder.
+                    val replaced = self != null && jobs[task.id]?.let { it !== self } == true
+                    if (!replaced) {
+                        runCatching { chapterDir(task.sourceId, task.chapterKey).deleteRecursively() }
+                    }
                 }
                 throw c
             } catch (t: Throwable) {
@@ -268,8 +278,24 @@ class DownloadManager(
         client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
             val body = response.body
-            if (body.contentLength() > MAX_PAGE_BYTES) throw IllegalStateException("Слишком большой файл страницы")
-            return body.bytes()
+            val declared = body.contentLength()
+            if (declared > MAX_PAGE_BYTES) throw IllegalStateException("Слишком большой файл страницы")
+            // Chunked responses report -1 as content length: enforce the cap while streaming too.
+            val out = java.io.ByteArrayOutputStream(
+                if (declared in 1..MAX_PAGE_BYTES) declared.toInt() else 32 * 1024
+            )
+            body.byteStream().use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_PAGE_BYTES) throw IllegalStateException("Слишком большой файл страницы")
+                    out.write(buffer, 0, read)
+                }
+            }
+            return out.toByteArray()
         }
     }
 
@@ -349,5 +375,6 @@ class DownloadManager(
         private const val MANIFEST = "manifest.json"
         private const val MAX_MANIFEST_BYTES = 512L * 1024L
         private const val MAX_PAGE_BYTES = 64L * 1024L * 1024L
+        private const val MAX_CONCURRENT_DOWNLOADS = 3
     }
 }

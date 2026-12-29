@@ -9,6 +9,7 @@ import coil3.disk.directory
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.mangalume.reader.ai.AiSearchController
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
 import com.mangalume.reader.data.friendlyMessage
@@ -58,6 +59,8 @@ class AppContainer(app: Application) {
     val imageLoader: ImageLoader
     val downloadManager: DownloadManager
     val searchCoordinator: SearchCoordinator
+    /** Agent-style AI search (intent plan → catalog/live/web → LLM synthesis), owned by the app scope. */
+    val aiSearch: AiSearchController
 
     init {
         val pair: Pair<SourcesFacade, String?> = try {
@@ -78,6 +81,13 @@ class AppContainer(app: Application) {
         catalogIndexer = CatalogIndexer(appScope, facade, core)
         downloadManager = DownloadManager(app, facade, appScope, json)
         searchCoordinator = SearchCoordinator(appScope, facade, core, sourceRepository, healthStore)
+        aiSearch = AiSearchController(
+            scope = appScope,
+            core = core,
+            facade = facade,
+            sources = sourceRepository,
+            prefs = prefs,
+        )
 
         imageLoader = ImageLoader.Builder(app.applicationContext)
             .components {

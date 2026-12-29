@@ -13,6 +13,8 @@ import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
@@ -24,8 +26,33 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+/** Parses a GitHub asset digest (`sha256:<64 hex>`) into lowercase hex, or null if malformed/absent. */
+internal fun parseSha256Digest(raw: String?): String? {
+    val clean = raw?.trim()?.lowercase(Locale.ROOT)?.removePrefix("sha256:") ?: return null
+    return clean.takeIf { value ->
+        value.length == 64 && value.all { c -> c in '0'..'9' || c in 'a'..'f' }
+    }
+}
+
+/** SHA-256 of [file] as lowercase hex, or null on I/O errors. */
+internal fun sha256Hex(file: File): String? = try {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) digest.update(buffer, 0, read)
+        }
+    }
+    digest.digest().joinToString("") { "%02x".format(it) }
+} catch (_: Throwable) {
+    null
+}
 
 /** Metadata of the latest GitHub release of MangaLume. */
 data class UpdateInfo(
@@ -36,6 +63,8 @@ data class UpdateInfo(
     val apkUrl: String,
     val sizeBytes: Long,
     val htmlUrl: String,
+    /** GitHub asset digest, e.g. `sha256:…` (empty when the API did not provide one). */
+    val digest: String = "",
 )
 
 sealed interface UpdateState {
@@ -125,6 +154,11 @@ class UpdateManager(
         if (url.isBlank()) {
             throw IOException("В релизе нет ссылки на APK-файл. Откройте релиз на GitHub.")
         }
+        val parsedUrl = url.toHttpUrlOrNull()
+        if (parsedUrl == null || !parsedUrl.isHttps || !parsedUrl.host.equals("github.com", ignoreCase = true)) {
+            throw FriendlyIOException("Ссылка на обновление должна вести на GitHub по HTTPS.")
+        }
+        val expectedHash = parseSha256Digest(info.digest)
         val dir = File(appContext.cacheDir, UPDATES_DIR)
         if (!dir.isDirectory && !dir.mkdirs()) {
             throw IOException("Не удалось подготовить папку для загрузки обновления.")
@@ -134,10 +168,18 @@ class UpdateManager(
         val target = File(dir, "$baseName.apk")
         val part = File(dir, "$baseName.apk.part")
 
-        // Reuse a previously completed download of the same version.
-        if (target.isFile && target.length() > 0L && (info.sizeBytes <= 0L || target.length() == info.sizeBytes)) {
-            notifyProgress(onProgress, 1f)
-            return@withContext target
+        // Reuse a previously completed download only when it matches the release digest (or, if the API gave
+        // no digest, a known non-zero size). A same-named file of unknown origin is never trusted.
+        if (target.isFile && target.length() > 0L) {
+            val reusable = if (expectedHash != null) {
+                sha256Hex(target) == expectedHash
+            } else {
+                info.sizeBytes > 0L && target.length() == info.sizeBytes
+            }
+            if (reusable) {
+                notifyProgress(onProgress, 1f)
+                return@withContext target
+            }
         }
 
         runCatching { if (part.exists()) part.delete() }
@@ -208,6 +250,16 @@ class UpdateManager(
                 }
                 if (expected > 0L && downloaded != expected) {
                     throw FriendlyIOException("Загрузка прервалась: получено $downloaded из $expected байт. Попробуйте ещё раз.")
+                }
+            }
+
+            // Authenticity check: the APK must match the SHA-256 digest published in the GitHub release API.
+            if (expectedHash != null) {
+                val actualHash = sha256Hex(part)
+                if (actualHash == null || !actualHash.equals(expectedHash, ignoreCase = true)) {
+                    throw FriendlyIOException(
+                        "Файл обновления повреждён или подменён (контрольная сумма SHA-256 не совпала). Попробуйте ещё раз."
+                    )
                 }
             }
 
@@ -319,6 +371,7 @@ class UpdateManager(
             apkUrl = chosen?.string("browser_download_url").orEmpty(),
             sizeBytes = chosen?.long("size") ?: 0L,
             htmlUrl = htmlUrl,
+            digest = chosen?.string("digest").orEmpty(),
         )
     }
 

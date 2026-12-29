@@ -263,6 +263,9 @@ class SearchCoordinator(
     val state: StateFlow<SearchState> = _state.asStateFlow()
 
     private var searchJob: Job? = null
+
+    /** Written on the main thread, read by search workers: @Volatile guarantees visibility of cancellation. */
+    @Volatile
     private var requestCounter = 0L
 
     @Volatile
@@ -377,9 +380,9 @@ class SearchCoordinator(
             val attempted = selection.attempted
             val skipped = selection.skipped
 
-            // Skip-audit logging for large "all" selections: how many sources were not contacted by category.
-            val allEnabled = if (scopeSel == SearchScope.ALL) srcState.enabledVisible(adult) else emptyList()
-            val skippedNotHealthy = allEnabled.count { !healthStore.isSearchable(it.id, now) }
+            // Skip-audit logging: how many language-matched sources were not contacted, by category. Counting
+            // over rawSelected keeps the "unhealthy" number honest when a language filter is active.
+            val skippedNotHealthy = rawSelected.count { !healthStore.isSearchable(it.id, now) }
             val skippedByCap = (skipped - skippedNotHealthy).coerceAtLeast(0)
 
             val languageLabel = searchLanguageLabel(wantedLanguage)
@@ -691,7 +694,8 @@ class SearchCoordinator(
         scope.launch(Dispatchers.IO) {
             if (id != requestCounter) return@launch
             try {
-                core.catalogIndex(all)
+                // Live cards are sparse (2-3 tags, often no rating): preserve previously enriched catalog data.
+                core.catalogIndex(all, preserveEnriched = true)
             } catch (c: CancellationException) {
                 throw c
             } catch (_: Throwable) {

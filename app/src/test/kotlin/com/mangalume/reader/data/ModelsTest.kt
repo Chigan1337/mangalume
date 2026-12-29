@@ -46,7 +46,8 @@ class ModelsTest {
         )
         val safe = filter.sanitized(adultEnabled = false)
         assertEquals(listOf("isekai"), safe.includeTags)
-        assertEquals(listOf("harem"), safe.excludeTags)
+        // Exclusions are kept even for adult-only tags: excluding "adult" only hides titles.
+        assertEquals(listOf("adult", "harem"), safe.excludeTags)
         assertEquals(listOf("MANGA"), safe.types)
         assertEquals(listOf("SAFE"), safe.contentRatings)
         // Enabling adult mode keeps the selections that are still there.

@@ -5,6 +5,8 @@ package com.mangalume.reader.sources
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.CookieJar
@@ -137,7 +139,11 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             val pageIndex = page.coerceAtLeast(0)
             val offset = paging.offsetFor(source.name, plan.signature, pageIndex)
             val listParser = searchParserFor(source, plan.signature)
-            val mangas = listParser.getList(offset = offset, order = plan.sortOrder, filter = plan.filter)
+            // A pooled parser can be hit by a live search and the background indexer at the same time; its
+            // PagedMangaParser Paginator cache is not thread-safe, so serialize list calls per pooled parser.
+            val mangas = listParser.mutex.withLock {
+                listParser.parser.getList(offset = offset, order = plan.sortOrder, filter = plan.filter)
+            }
             val keys = mangas.map { it.id.toString() }
             val repeated = paging.record(source.name, plan.signature, pageIndex, offset, keys)
             if (repeated) {
@@ -150,7 +156,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
                     nextOffset = offset + mangas.size,
                 )
             }
-            val titles = mapTitles(plan, listParser, mangas)
+            val titles = mapTitles(plan, listParser.parser, mangas)
             SourcePageResult(
                 titles = titles,
                 errors = emptyList(),
@@ -185,8 +191,10 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             if (plan.error != null) return@withContext plan.error
             val explicitOffset = offset.coerceAtLeast(0)
             val listParser = searchParserFor(source, plan.signature)
-            val mangas = listParser.getList(offset = explicitOffset, order = plan.sortOrder, filter = plan.filter)
-            val titles = mapTitles(plan, listParser, mangas)
+            val mangas = listParser.mutex.withLock {
+                listParser.parser.getList(offset = explicitOffset, order = plan.sortOrder, filter = plan.filter)
+            }
+            val titles = mapTitles(plan, listParser.parser, mangas)
             SourcePageResult(
                 titles = titles,
                 errors = emptyList(),
@@ -312,22 +320,24 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
     /** Parser for details/chapters/pages/filterOptions (never used for list paging). */
     private fun detailsParserFor(source: ParserMangaSource): MangaParser =
-        detailsParsers.getOrPut(source.name) { newParser(source) }
+        // computeIfAbsent is atomic: details() and chapters() requested in parallel for the same title must
+        // share one parser instance instead of racing and creating two.
+        detailsParsers.computeIfAbsent(source.name) { newParser(source) }
 
     /**
      * Parser for list paging, pooled per (source, request signature). A dedicated instance per signature keeps
      * `PagedMangaParser`'s internal `Paginator` page cache consistent for that signature's page size.
      */
-    private fun searchParserFor(source: ParserMangaSource, signature: String): MangaParser = synchronized(parserPoolLock) {
+    private fun searchParserFor(source: ParserMangaSource, signature: String): PooledSearchParser = synchronized(parserPoolLock) {
         val deque = searchParsers.getOrPut(source.name) { ArrayDeque() }
         val existing = deque.firstOrNull { it.signature == signature }
         if (existing != null) {
             deque.remove(existing)
             deque.addFirst(existing)
-            return existing.parser
+            return existing
         }
-        val parser = newParser(source)
-        deque.addFirst(PooledSearchParser(signature, parser))
+        val pooled = PooledSearchParser(signature, newParser(source))
+        deque.addFirst(pooled)
         while (deque.size > MAX_PARSERS_PER_SOURCE) deque.removeLast()
         if (searchParsers.size > MAX_POOLED_SOURCES) {
             val iterator = searchParsers.keys.iterator()
@@ -336,7 +346,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
                 if (key != source.name) iterator.remove()
             }
         }
-        parser
+        pooled
     }
 
     /**
@@ -595,7 +605,12 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         return sb.toString()
     }
 
-    private class PooledSearchParser(val signature: String, val parser: MangaParser)
+    private class PooledSearchParser(
+        val signature: String,
+        val parser: MangaParser,
+        /** Serializes [MangaParser.getList] calls on the shared instance (Paginator state is not thread-safe). */
+        val mutex: Mutex = Mutex(),
+    )
 
     internal companion object {
         const val SORT_POPULARITY = "popularity"

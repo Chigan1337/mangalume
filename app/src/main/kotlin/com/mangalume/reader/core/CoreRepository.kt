@@ -209,9 +209,9 @@ class CoreRepository(
 
     // --------------------------------------------------------------- catalog
 
-    suspend fun catalogIndex(titles: List<TitleDto>): Int {
+    suspend fun catalogIndex(titles: List<TitleDto>, preserveEnriched: Boolean = false): Int {
         if (titles.isEmpty()) return 0
-        val params = json.encodeToString(TitlesParams.serializer(), TitlesParams(titles))
+        val params = json.encodeToString(TitlesParams.serializer(), TitlesParams(titles, preserveEnriched))
         return call("catalog.index", params, IndexResponse.serializer()).indexed
     }
 

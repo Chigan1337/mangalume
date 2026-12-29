@@ -43,7 +43,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -84,6 +86,7 @@ import com.mangalume.reader.visibleSources
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 private const val SOURCE_TAB_ALL = 0
 private const val SOURCE_TAB_ENABLED = 1
@@ -111,20 +114,25 @@ private fun SourceHealthInfo?.isTimeoutCooldown(now: Long): Boolean =
 private fun SourceHealthInfo?.status(now: Long): SourceStatus {
     if (this == null) return SourceStatus.UNVERIFIED
     val failureThreshold = SourceHealthStore.FAILURE_THRESHOLD
+    // Mirrors SourceHealthStore.isHealthy: an expired hard cooldown makes the source eligible again, while
+    // failures >= threshold with no cooldown timestamp at all stays blocked.
+    val blocked = cooldownUntil > now || (failures >= failureThreshold && cooldownUntil <= 0L)
     return when {
-        verified && failures < failureThreshold && cooldownUntil <= now -> SourceStatus.VERIFIED_OK
-        !verified && successes > 0 && failures < failureThreshold && cooldownUntil <= now -> SourceStatus.HEALTHY_LEARNED
-        failures >= failureThreshold || cooldownUntil > now -> SourceStatus.FAILING_COOLDOWN
+        verified && !blocked -> SourceStatus.VERIFIED_OK
+        !verified && successes > 0 && !blocked -> SourceStatus.HEALTHY_LEARNED
+        blocked -> SourceStatus.FAILING_COOLDOWN
         else -> SourceStatus.UNVERIFIED
     }
 }
 
 /**
- * "Проблемные" tab predicate: health data exists and marks the source unverified, failing or in an
- * active cooldown (hard-failure or timeout cooldown, since `isHealthy` skips both).
+ * "Проблемные" tab predicate: health data exists and marks the source unverified, unhealthy, in an active
+ * cooldown (hard-failure or timeout cooldown) or with a pending soft-timeout streak.
  */
 private fun SourceHealthInfo?.isProblem(now: Long): Boolean =
-    this?.let { it.failures > 0 || !it.verified || it.cooldownUntil > now } == true
+    this?.let { info ->
+        !info.verified || !info.isHealthy(now) || info.cooldownUntil > now || info.timeouts > 0
+    } == true
 
 private fun SourceHealthInfo?.isHealthy(now: Long): Boolean {
     val st = status(now)
@@ -146,7 +154,15 @@ fun SourcesScreen(vm: AppViewModel) {
     var confirmEnableAllProblem by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val focusManager = LocalFocusManager.current
-    val now = remember(health) { System.currentTimeMillis() }
+    // Ticking clock: cooldowns expire while the screen stays open (recomputed every 30 seconds).
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(health) {
+        now = System.currentTimeMillis()
+        while (true) {
+            delay(30_000L)
+            now = System.currentTimeMillis()
+        }
+    }
 
     val allVisible = remember(state, adult) { state.visibleSources(adult) }
     val languages = remember(allVisible) {

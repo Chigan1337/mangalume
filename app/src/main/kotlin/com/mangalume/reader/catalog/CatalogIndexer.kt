@@ -112,6 +112,19 @@ class CatalogIndexer(
     private var job: Job? = null
 
     /**
+     * Monotonic run id guarded by [jobLock]. Each start/cancel bumps it, so a cancelled job that is still
+     * unwinding can never overwrite the state of a newer run (cancel -> immediate restart race).
+     */
+    private var runToken: Long = 0L
+
+    private fun updateIfCurrent(token: Long, transform: (CatalogIndexProgress) -> CatalogIndexProgress) {
+        synchronized(jobLock) {
+            if (token != runToken) return
+            _state.update(transform)
+        }
+    }
+
+    /**
      * Starts indexing in [scope] on [Dispatchers.IO]. Returns false (no-op) when a run is already active.
      * [deep] = true: full deep indexing; [deep] = false: incremental newest-only refresh.
      */
@@ -131,11 +144,12 @@ class CatalogIndexer(
                     message = null,
                 )
             }
+            val token = ++runToken
             val launched = scope.launch(Dispatchers.IO) {
                 val self = coroutineContext[Job]
                 try {
                     val indexed = runIndexing(snapshot, deep, tagIds)
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             doneSources = it.totalSources,
@@ -146,7 +160,7 @@ class CatalogIndexer(
                         )
                     }
                 } catch (c: CancellationException) {
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             currentSource = null,
@@ -156,7 +170,7 @@ class CatalogIndexer(
                     }
                     throw c
                 } catch (t: Throwable) {
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             currentSource = null,
@@ -203,6 +217,7 @@ class CatalogIndexer(
                     message = null,
                 )
             }
+            val token = ++runToken
             val launched = scope.launch(Dispatchers.IO) {
                 val self = coroutineContext[Job]
                 try {
@@ -219,7 +234,7 @@ class CatalogIndexer(
                     }
                     val plan = planCatalogRefresh(snapshot, status, forceFull)
                     val indexed = runIndexingPlan(plan, tagIds)
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             doneSources = it.totalSources,
@@ -230,7 +245,7 @@ class CatalogIndexer(
                         )
                     }
                 } catch (c: CancellationException) {
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             currentSource = null,
@@ -240,7 +255,7 @@ class CatalogIndexer(
                     }
                     throw c
                 } catch (t: Throwable) {
-                    _state.update {
+                    updateIfCurrent(token) {
                         it.copy(
                             active = false,
                             currentSource = null,
@@ -263,6 +278,8 @@ class CatalogIndexer(
     fun cancel() {
         val current: Job?
         synchronized(jobLock) {
+            // Invalidate the old run first: its unwinding coroutine must not touch the state of a newer run.
+            runToken++
             current = job
             job = null
         }

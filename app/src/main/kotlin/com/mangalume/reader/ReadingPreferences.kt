@@ -35,7 +35,7 @@ enum class ReadingLayout(
         mode = ReaderMode.VERTICAL,
         direction = ReadingDirection.LTR,
         title = "Вертикально",
-        subtitle = "Плавная прокрутка страниц вниз.",
+        subtitle = "Сплошная лента страниц: листается прокруткой вниз, без прилипания к страницам.",
     ),
     WEBTOON(
         prefKey = "webtoon",

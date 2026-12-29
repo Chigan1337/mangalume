@@ -96,7 +96,10 @@ internal data class IdParams(val id: String)
 internal data class TitleParams(val title: TitleDto)
 
 @Serializable
-internal data class TitlesParams(val titles: List<TitleDto>)
+internal data class TitlesParams(
+    val titles: List<TitleDto>,
+    val preserveEnriched: Boolean = false,
+)
 
 @Serializable
 internal data class LimitParams(val limit: Int)
@@ -327,7 +330,8 @@ fun resolveTag(raw: RawTagDto, aliasIndex: Map<String, TagInfo>): TagInfo? {
 
 fun canonicalTagIds(title: TitleDto, aliasIndex: Map<String, TagInfo>): Set<String> {
     if (title.tags.isEmpty() || aliasIndex.isEmpty()) return emptySet()
-    val result = HashSet<String>()
+    // LinkedHashSet keeps the source tag order, so AI ranking / reasons / rollups are deterministic.
+    val result = LinkedHashSet<String>()
     for (raw in title.tags) {
         resolveTag(raw, aliasIndex)?.let { result.add(it.id) }
     }
@@ -619,17 +623,32 @@ fun FilterDto.relaxations(tagLabels: Map<String, String>): List<FilterRelaxation
     return out
 }
 
-/** Removes adult content selections when 18+ mode is off. */
+/**
+ * Removes adult content selections when 18+ mode is off, deduplicates every list (a duplicate tag id used to
+ * crash Lazy grid keys in SearchScreen for saved/imported filters) and keeps include/exclude disjoint.
+ *
+ * Excluded tags are NOT stripped when 18+ is off: excluding "adult"/"mature" only hides titles and must keep
+ * working (dropping the exclusion would actually show more content).
+ */
 fun FilterDto.sanitized(adultEnabled: Boolean): FilterDto {
-    if (adultEnabled) return this
-    val ratings = contentRatings.filter { !it.equals("ADULT", ignoreCase = true) }
-    val filteredTypes = types.filter { it.uppercase(Locale.ROOT) !in ADULT_TYPE_VALUES }
-    val include = includeTags.filter { it.lowercase(Locale.ROOT) !in ADULT_FILTER_TAG_IDS }
-    val exclude = excludeTags.filter { it.lowercase(Locale.ROOT) !in ADULT_FILTER_TAG_IDS }
-    if (include.size == includeTags.size && exclude.size == excludeTags.size &&
-        ratings.size == contentRatings.size && filteredTypes.size == types.size
+    val include = includeTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .let { list -> if (adultEnabled) list else list.filter { it.lowercase(Locale.ROOT) !in ADULT_FILTER_TAG_IDS } }
+    val exclude = excludeTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().filter { it !in include }
+    val cleanStates = states.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    val cleanTypes = types.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .let { list -> if (adultEnabled) list else list.filter { it.uppercase(Locale.ROOT) !in ADULT_TYPE_VALUES } }
+    val ratings = contentRatings.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .let { list -> if (adultEnabled) list else list.filter { !it.equals("ADULT", ignoreCase = true) } }
+    if (include == includeTags && exclude == excludeTags && cleanStates == states &&
+        cleanTypes == types && ratings == contentRatings
     ) return this
-    return copy(includeTags = include, excludeTags = exclude, contentRatings = ratings, types = filteredTypes)
+    return copy(
+        includeTags = include,
+        excludeTags = exclude,
+        states = cleanStates,
+        types = cleanTypes,
+        contentRatings = ratings,
+    )
 }
 
 /** Applies a quick filter chip as a toggle. */

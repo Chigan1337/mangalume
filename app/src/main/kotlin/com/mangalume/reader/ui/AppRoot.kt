@@ -61,6 +61,7 @@ import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.MainTab
 import com.mangalume.reader.Screen
 import com.mangalume.reader.ui.components.LocalAppImageLoader
+import com.mangalume.reader.ui.screens.AiSearchScreen
 import com.mangalume.reader.ui.screens.DownloadsScreen
 import com.mangalume.reader.ui.screens.LibraryScreen
 import com.mangalume.reader.ui.screens.OnboardingScreen
@@ -92,6 +93,7 @@ private fun screenKey(screen: Screen): String = when (screen) {
     Screen.Reader -> "reader"
     Screen.Sources -> "sources"
     Screen.Settings -> "settings"
+    Screen.AiSearch -> "ai_search"
 }
 
 @Composable
@@ -121,7 +123,12 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
     // Back handling: onboarding blocks back, secondary screens pop, non-start tabs return to Library,
     // Library tab does not intercept (app exits). Reader handles its own back.
     BackHandler(enabled = !onboardingDone) { }
-    BackHandler(enabled = onboardingDone && (current is Screen.Title || current is Screen.Sources || current is Screen.Settings)) {
+    BackHandler(
+        enabled = onboardingDone && (
+            current is Screen.Title || current is Screen.Sources ||
+                current is Screen.Settings || current is Screen.AiSearch
+            )
+    ) {
         vm.back()
     }
     BackHandler(enabled = onboardingDone && current is Screen.Tab && current.tab != MainTab.LIBRARY) {
@@ -157,6 +164,7 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
                                 is Screen.Title -> TitleScreen(vm, screen.title, screen.fromTab)
                                 Screen.Sources -> SourcesScreen(vm)
                                 Screen.Settings -> SettingsScreen(vm)
+                                Screen.AiSearch -> AiSearchScreen(vm)
                                 Screen.Reader -> Unit
                             }
                         }

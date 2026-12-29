@@ -636,6 +636,17 @@ pub fn saved_delete(conn: &Connection, id: &str) -> ApiResult<()> {
 /// Upsert titles into the catalog index (series, canonical tag links, FTS5).
 /// Validation happens before any write, so a bad batch leaves the index intact.
 pub fn index_titles(conn: &mut Connection, titles: &[TitleDto]) -> ApiResult<usize> {
+    index_titles_with(conn, titles, false)
+}
+
+/// Like [index_titles], with an optional [preserve_enriched] mode: when true, a sparse incoming title
+/// (live-search card) is merged into the stored `title_json` instead of replacing it, so it cannot wipe
+/// tags/rating/description enriched by deep indexer passes or a details fetch.
+pub fn index_titles_with(
+    conn: &mut Connection,
+    titles: &[TitleDto],
+    preserve_enriched: bool,
+) -> ApiResult<usize> {
     for (i, title) in titles.iter().enumerate() {
         if title.key.trim().is_empty() {
             return Err(format!("Не указан ключ тайтла: titles[{i}].key"));
@@ -649,14 +660,106 @@ pub fn index_titles(conn: &mut Connection, titles: &[TitleDto]) -> ApiResult<usi
         .transaction()
         .map_err(|e| format!("Не удалось начать транзакцию индексации: {e}"))?;
     for title in titles {
-        upsert_series(&tx, title, indexed_at)?;
+        upsert_series(&tx, title, indexed_at, preserve_enriched)?;
     }
     tx.commit()
         .map_err(|e| format!("Не удалось зафиксировать индексацию: {e}"))?;
     Ok(titles.len())
 }
 
-fn upsert_series(tx: &Transaction<'_>, title: &TitleDto, indexed_at: i64) -> ApiResult<()> {
+/// Merges a stored catalog [TitleDto] with a newly indexed one, keeping the richer data from either side:
+/// a sparse live-search card (2-3 tags, rating 0, empty description) must not wipe tags/rating/description
+/// that the deep indexer, a details fetch or another pass already enriched.
+fn merge_catalog_title(existing: TitleDto, mut incoming: TitleDto) -> TitleDto {
+    if incoming.title.trim().is_empty() {
+        incoming.title = existing.title.clone();
+    }
+    if incoming.source_id.trim().is_empty() {
+        incoming.source_id = existing.source_id.clone();
+    }
+    if incoming.source_name.trim().is_empty() {
+        incoming.source_name = existing.source_name.clone();
+    }
+    if incoming.url.trim().is_empty() {
+        incoming.url = existing.url.clone();
+    }
+    if incoming.public_url.trim().is_empty() {
+        incoming.public_url = existing.public_url.clone();
+    }
+    if incoming.alt_titles.is_empty() {
+        incoming.alt_titles = existing.alt_titles.clone();
+    }
+    if incoming.authors.is_empty() {
+        incoming.authors = existing.authors.clone();
+    }
+    let incoming_canonical = crate::filter::item_canonical_tags(&incoming).len();
+    let existing_canonical = crate::filter::item_canonical_tags(&existing).len();
+    if existing_canonical > incoming_canonical || (incoming.tags.is_empty() && !existing.tags.is_empty()) {
+        incoming.tags = existing.tags.clone();
+    }
+    if incoming.rating <= 0.0 && existing.rating > 0.0 {
+        incoming.rating = existing.rating;
+    }
+    if incoming.description.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && existing
+            .description
+            .as_deref()
+            .map(str::trim)
+            .map(|d| !d.is_empty())
+            .unwrap_or(false)
+    {
+        incoming.description = existing.description.clone();
+    }
+    if incoming.content_rating.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        incoming.content_rating = existing.content_rating.clone();
+    }
+    if incoming.content_type.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        incoming.content_type = existing.content_type.clone();
+    }
+    if incoming.state.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        incoming.state = existing.state.clone();
+    }
+    if incoming.cover_url.is_none() {
+        incoming.cover_url = existing.cover_url.clone();
+    }
+    if incoming.large_cover_url.is_none() {
+        incoming.large_cover_url = existing.large_cover_url.clone();
+    }
+    if incoming.year.is_none() {
+        incoming.year = existing.year;
+    }
+    if incoming.chapter_count <= 0 {
+        incoming.chapter_count = existing.chapter_count;
+    }
+    incoming.updated_at = incoming.updated_at.max(existing.updated_at);
+    incoming.canonical_tags = None;
+    incoming
+}
+
+fn upsert_series(
+    tx: &Transaction<'_>,
+    title: &TitleDto,
+    indexed_at: i64,
+    preserve_enriched: bool,
+) -> ApiResult<()> {
+    // In preserve_enriched mode (live-search cards) read the stored title first and merge into it so a sparse
+    // row cannot degrade tags/rating/description enriched earlier. Deep indexer passes replace the row.
+    let merged: TitleDto = if preserve_enriched {
+        match tx.query_row(
+            "SELECT title_json FROM series WHERE key = ?1",
+            params![title.key],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(raw) => match serde_json::from_str::<TitleDto>(&raw) {
+                Ok(existing) => merge_catalog_title(existing, title.clone()),
+                Err(_) => title.clone(),
+            },
+            Err(_) => title.clone(),
+        }
+    } else {
+        title.clone()
+    };
+    let title = &merged;
     let alt_titles: String = title
         .alt_titles
         .iter()
@@ -1379,7 +1482,7 @@ mod tests {
         };
         assert_eq!(index_titles(&mut conn, &[first.clone(), second.clone()]).unwrap(), 2);
 
-        // Update, clear tags and alt titles, then re-upsert several times.
+        // Update, clear tags and alt titles, then re-upsert several times (default replace mode).
         first.title = "Brand New Title".into();
         first.alt_titles.clear();
         first.tags.clear();

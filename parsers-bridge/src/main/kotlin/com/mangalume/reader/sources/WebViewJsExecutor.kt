@@ -123,7 +123,16 @@ internal class WebViewJsExecutor(context: Context) {
                         if (!loadedUrl.isNullOrBlank()) {
                             visitedUrls += loadedUrl
                         }
-                        runScript(webView, script) { raw -> finish(raw) }
+                        runScript(webView, script) { raw ->
+                            if (finished.get()) return@runScript
+                            // The value may not be ready when onPageFinished fires (challenge scripts still
+                            // running): keep polling instead of returning null immediately.
+                            if (decodeJsResult(raw) != null) {
+                                finish(raw)
+                            } else {
+                                schedulePoll(POLL_INTERVAL_MS)
+                            }
+                        }
                     }
 
                     override fun onReceivedError(

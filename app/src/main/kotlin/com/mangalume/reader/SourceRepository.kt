@@ -303,7 +303,9 @@ class SourceRepository(
             .filter { (adultEnabled.value || !it.isAdult) && (lang == null || it.languageCode() == lang) }
             .map { it.id }
             .toSet()
-        val newEnabled = if (adultEnabled.value) targets else s.enabledIds + targets
+        // Always additive: enabling everything (even including unverified/problem sources) must never silently
+        // disable sources of another language or sources the user enabled manually.
+        val newEnabled = s.enabledIds + targets
         val newPinned = s.pinnedIds.intersect(newEnabled)
         persistIds(newEnabled, newPinned)
         _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }

@@ -42,7 +42,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
-import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -106,6 +105,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -119,6 +119,7 @@ import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.PageState
 import com.mangalume.reader.ReaderController
 import com.mangalume.reader.ReaderMode
+import com.mangalume.reader.ReaderTapZone
 import com.mangalume.reader.ReaderUiState
 import com.mangalume.reader.ReadingDirection
 import com.mangalume.reader.ReadingLayout
@@ -129,6 +130,10 @@ import com.mangalume.reader.data.colorFilterFor
 import com.mangalume.reader.data.formatChapterNumber
 import com.mangalume.reader.data.formatDate
 import com.mangalume.reader.data.pluralChapters
+import com.mangalume.reader.readerPageGapDp
+import com.mangalume.reader.readerScrollDistancePx
+import com.mangalume.reader.readerTapZone
+import com.mangalume.reader.readerUsesContinuousScroll
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.LocalAppImageLoader
@@ -235,13 +240,16 @@ private fun ReaderStage(
     val pages = state.pages
     val lastIndex = pages.lastIndex
     val startPage = state.currentPage.coerceIn(0, lastIndex.coerceAtLeast(0))
-    val isWebtoon = state.mode == ReaderMode.WEBTOON
-    val pagerState: PagerState? = if (!isWebtoon) {
+    // PAGED snaps one page per screen in a pager; VERTICAL and WEBTOON share the continuous strip.
+    val isContinuous = readerUsesContinuousScroll(state.mode)
+    val pagerState: PagerState? = if (!isContinuous) {
         rememberPagerState(initialPage = startPage, pageCount = { pages.size })
     } else {
         null
     }
-    val listState: LazyListState? = if (isWebtoon) {
+    // ReaderStage lives inside key(chapterKey, mode, viewEpoch) in ReaderScreen, so every chapter or
+    // mode change recreates the list anchored at startPage (the saved/last visible page).
+    val listState: LazyListState? = if (isContinuous) {
         rememberLazyListState(initialFirstVisibleItemIndex = startPage)
     } else {
         null
@@ -300,10 +308,9 @@ private fun ReaderStage(
                 scope.launch { pagerState.animateScrollToPage(target) }
             }
         } else if (listState != null) {
-            val viewport = listState.layoutInfo.viewportSize.height
-            val distance = (if (viewport > 0) viewport.toFloat() else 1600f) * 0.85f
+            val distance = readerScrollDistancePx(listState.layoutInfo.viewportSize.height, forward)
             scope.launch {
-                listState.animateScrollBy(if (forward) distance else -distance)
+                listState.animateScrollBy(distance)
             }
         }
         return true
@@ -319,8 +326,9 @@ private fun ReaderStage(
             .onPreviewKeyEvent { event -> handleVolumeKey(event) }
             .focusable()
     ) {
-        // Pages with tap zones: left / right thirds turn pages (mirrored for RTL), center toggles chrome.
-        // Double tap toggles 1x <-> 2.5x zoom around the screen center.
+        // Tap zones: left / right thirds move one step (turn a page in PAGED, mirrored for RTL; glide
+        // ~85% of the viewport up/down in the continuous strip), center toggles chrome. Side zones are
+        // disabled while zoomed. Double tap toggles 1x <-> 2.5x zoom around the screen center.
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -328,22 +336,34 @@ private fun ReaderStage(
                     detectTapGestures(
                         onDoubleTap = { zoom.toggle() },
                         onTap = { offset ->
-                            val width = size.width.toFloat()
-                            val x = offset.x
-                            if (zoom.scale > 1.5f) {
-                                // Zoomed in: page-turn zones are disabled, only the middle toggles chrome.
-                                if (x >= width / 3f && x <= width * 2f / 3f) controller.toggleChrome()
-                            } else if (pagerState != null) {
+                            val zone = readerTapZone(offset.x, size.width.toFloat())
+                            if (pagerState != null) {
+                                if (zoom.scale > 1.5f) {
+                                    // Zoomed in: page-turn zones are disabled, only the middle toggles chrome.
+                                    if (zone == ReaderTapZone.CENTER) controller.toggleChrome()
+                                } else {
+                                    when (zone) {
+                                        ReaderTapZone.LEFT -> {
+                                            val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
+                                            if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                                        }
+                                        ReaderTapZone.RIGHT -> {
+                                            val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
+                                            if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                                        }
+                                        ReaderTapZone.CENTER -> controller.toggleChrome()
+                                    }
+                                }
+                            } else if (listState != null) {
                                 when {
-                                    x < width / 3f -> {
-                                        val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
-                                        if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                                    zone == ReaderTapZone.CENTER -> controller.toggleChrome()
+                                    // Zoomed: pan owns the drags, side zones stay inert.
+                                    zoom.zoomed -> Unit
+                                    else -> {
+                                        val forward = zone == ReaderTapZone.RIGHT
+                                        val distance = readerScrollDistancePx(listState.layoutInfo.viewportSize.height, forward)
+                                        scope.launch { listState.animateScrollBy(distance) }
                                     }
-                                    x > width * 2f / 3f -> {
-                                        val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
-                                        if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
-                                    }
-                                    else -> controller.toggleChrome()
                                 }
                             } else {
                                 controller.toggleChrome()
@@ -353,7 +373,7 @@ private fun ReaderStage(
                 }
         ) {
             when {
-                pagerState != null && state.mode == ReaderMode.PAGED -> {
+                pagerState != null -> {
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),
@@ -370,26 +390,14 @@ private fun ReaderStage(
                         )
                     }
                 }
-                pagerState != null -> {
-                    VerticalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxSize(),
-                        beyondViewportPageCount = 1,
-                        key = { it },
-                    ) { page ->
-                        PagedViewerPage(
-                            view = pages.getOrNull(page) ?: PageState.Loading,
-                            pageNumber = page + 1,
-                            onRetry = { controller.retryPage(page) },
-                            zoom = zoom,
-                            colorFilter = pageColorFilter,
-                        )
-                    }
-                }
                 listState != null -> {
-                    // Webtoon: zoom applies to the visible viewport (so content stays centered on what
-                    // the reader sees). Gesture scrolling pauses while zoomed; pan moves the zoomed page.
-                    val webtoonZoomed = zoom.zoomed
+                    // Continuous strip (VERTICAL and WEBTOON): pages stack in one LazyColumn and the
+                    // reader drags/flings freely, stopping anywhere between pages. VERTICAL inserts a
+                    // subtle separator between pages; WEBTOON stays full-bleed with no gaps.
+                    // Zoom applies to the visible viewport (so content stays centered on what the
+                    // reader sees). Gesture scrolling pauses while zoomed; pan moves the zoomed page.
+                    val continuousZoomed = zoom.zoomed
+                    val pageGap = readerPageGapDp(state.mode).dp
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -405,18 +413,19 @@ private fun ReaderStage(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 64.dp),
-                            userScrollEnabled = !webtoonZoomed,
+                            userScrollEnabled = !continuousZoomed,
                         ) {
                             items(count = pages.size, key = { it }) { index ->
-                                WebtoonPage(
+                                ContinuousStripItem(
                                     view = pages.getOrNull(index) ?: PageState.Loading,
                                     pageNumber = index + 1,
                                     onRetry = { controller.retryPage(index) },
                                     colorFilter = pageColorFilter,
+                                    separatorBelow = if (index < pages.lastIndex) pageGap else 0.dp,
                                 )
                             }
-                            item(key = "webtoon_end") {
-                                WebtoonEndCard(
+                            item(key = "continuous_end") {
+                                ContinuousEndCard(
                                     hasNext = state.hasNextChapter,
                                     onNext = { controller.nextChapter() },
                                     onExit = onExit,
@@ -469,8 +478,8 @@ private fun ReaderStage(
             )
         }
 
-        // ------------------------------------------- End-of-chapter pill (paged)
-        if (!isWebtoon) {
+        // ------------------------------- End-of-chapter pill (paged only; continuous modes end with the in-list card)
+        if (!isContinuous) {
             AnimatedVisibility(
                 visible = atEnd,
                 enter = fadeIn(tween(200)) + slideInVertically(tween(240)) { it },
@@ -928,8 +937,9 @@ private fun EndOfChapterPill(hasNext: Boolean, onNext: () -> Unit, onExit: () ->
     }
 }
 
+/** End-of-chapter card shown at the bottom of the continuous strip (VERTICAL and WEBTOON). */
 @Composable
-private fun WebtoonEndCard(hasNext: Boolean, onNext: () -> Unit, onExit: () -> Unit) {
+private fun ContinuousEndCard(hasNext: Boolean, onNext: () -> Unit, onExit: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1180,8 +1190,46 @@ private fun PagedReaderImage(
     }
 }
 
+/**
+ * One item of the continuous strip. [separatorBelow] > 0 adds a thin divider under the page
+ * (VERTICAL mode); at 0.dp the page is rendered exactly as before with no extra spacing (WEBTOON).
+ */
 @Composable
-private fun WebtoonPage(
+private fun ContinuousStripItem(
+    view: PageState,
+    pageNumber: Int,
+    onRetry: () -> Unit,
+    colorFilter: ColorFilter?,
+    separatorBelow: Dp,
+) {
+    if (separatorBelow > 0.dp) {
+        Column(Modifier.fillMaxWidth()) {
+            ContinuousPage(
+                view = view,
+                pageNumber = pageNumber,
+                onRetry = onRetry,
+                colorFilter = colorFilter,
+            )
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(separatorBelow)
+                    .background(Color.White.copy(alpha = 0.12f))
+            )
+        }
+    } else {
+        ContinuousPage(
+            view = view,
+            pageNumber = pageNumber,
+            onRetry = onRetry,
+            colorFilter = colorFilter,
+        )
+    }
+}
+
+/** A fit-width page for the continuous vertical strip (shared by VERTICAL and WEBTOON). */
+@Composable
+private fun ContinuousPage(
     view: PageState,
     pageNumber: Int,
     onRetry: () -> Unit,
@@ -1216,7 +1264,7 @@ private fun WebtoonPage(
         is PageState.Ready -> ReaderImage(
             view = view,
             contentScale = ContentScale.FillWidth,
-            webtoon = true,
+            fillWidth = true,
             onRetry = onRetry,
             colorFilter = colorFilter,
         )
@@ -1227,7 +1275,7 @@ private fun WebtoonPage(
 private fun ReaderImage(
     view: PageState.Ready,
     contentScale: ContentScale,
-    webtoon: Boolean,
+    fillWidth: Boolean,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit,
     colorFilter: ColorFilter?,
@@ -1245,19 +1293,19 @@ private fun ReaderImage(
             else -> null
         }
     }
-    val boxModifier = if (webtoon) {
+    val boxModifier = if (fillWidth) {
         Modifier.fillMaxWidth().aspectRatio(ratio ?: 0.68f)
     } else {
         modifier
     }
-    val imageModifier = if (webtoon) {
+    val imageModifier = if (fillWidth) {
         Modifier.fillMaxWidth().aspectRatio(ratio ?: 0.68f)
     } else {
         Modifier.fillMaxSize()
     }
 
     Box(
-        modifier = boxModifier.background(if (webtoon) Color(0xFF0B0A12) else Color.Transparent),
+        modifier = boxModifier.background(if (fillWidth) Color(0xFF0B0A12) else Color.Transparent),
         contentAlignment = Alignment.Center,
     ) {
         when {
@@ -1283,7 +1331,7 @@ private fun ReaderImage(
                 colorFilter = colorFilter,
                 modifier = imageModifier,
                 onSuccess = { success ->
-                    if (webtoon) {
+                    if (fillWidth) {
                         val size = success.painter.intrinsicSize
                         if (size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
                             ratio = size.width / size.height

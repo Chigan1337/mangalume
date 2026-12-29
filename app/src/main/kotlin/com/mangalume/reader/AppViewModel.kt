@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.request.ImageRequest
+import com.mangalume.reader.ai.AiConfig
+import com.mangalume.reader.ai.AiConnectionCheck
+import com.mangalume.reader.ai.AiSearchState
 import com.mangalume.reader.catalog.CatalogIndexProgress
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
@@ -25,6 +28,7 @@ import com.mangalume.reader.data.readingOrderChapters
 import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.toggleQuick
+import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
 import com.mangalume.reader.ratings.hasAverageAcrossSources
 import com.mangalume.reader.ratings.toRatingQuery
@@ -65,6 +69,7 @@ sealed interface Screen {
     data object Reader : Screen
     data object Sources : Screen
     data object Settings : Screen
+    data object AiSearch : Screen
 }
 
 data class UserMessage(
@@ -167,6 +172,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Progress of the deep background catalog indexer (active/phase/doneSources/totalSources/indexedTitles). */
     val catalogIndexState: StateFlow<CatalogIndexProgress> = catalogIndexer.state
 
+    // ----------------------------------------------------------------- AI search
+    /** Live AI search state (plan → catalog/live/web → synthesis) owned by [AppContainer.aiSearch]. */
+    val aiState: StateFlow<AiSearchState> = container.aiSearch.state
+    val aiConfig: StateFlow<AiConfig> = container.aiSearch.config
+    val aiHistory: StateFlow<List<String>> = container.aiSearch.history
+
     // --------------------------------------------------- updates / title / etc
     val updates = MutableStateFlow(UpdatesState())
     val titleState = MutableStateFlow(TitleUiState())
@@ -247,7 +258,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (progress.active) return@collect
                 val finishedNow = wasActive
                 val keyChanged = key != catalogHandledKey
-                if ((finishedNow || keyChanged) && progress.indexedTitles > 0) {
+                // Notify only a successful PHASE_DONE run: a cancelled/errored run must not show "Каталог обновлён".
+                val completedOk = progress.phase == CatalogIndexer.PHASE_DONE
+                if ((finishedNow || keyChanged) && progress.indexedTitles > 0 && completedOk) {
                     catalogHandledKey = key
                     val count = progress.indexedTitles
                     // Silent startup refresh: skip the snackbar, but still refresh the active search below.
@@ -296,9 +309,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         backStack.value = backStack.value + Screen.Settings
     }
 
+    /** Opens the dedicated full-screen AI search route (existing Search stays untouched). */
+    fun openAiSearch() {
+        if (backStack.value.lastOrNull() is Screen.AiSearch) return
+        backStack.value = backStack.value + Screen.AiSearch
+    }
+
+    /** Opens AI settings from the AI screen; cancels any in-flight AI request first. */
+    fun openAiSearchSettings() {
+        container.aiSearch.resetToIdle(keepQuery = true)
+        openSettings()
+    }
+
     fun back() {
         val stack = backStack.value
         val top = stack.lastOrNull() ?: return
+        // Leaving the AI screen cancels its in-flight LLM/web/source calls and returns to the hero input.
+        if (top is Screen.AiSearch) container.aiSearch.resetToIdle(keepQuery = true)
         when (top) {
             is Screen.Reader -> closeReader()
             is Screen.Tab -> {
@@ -840,6 +867,55 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         runSearch(title.title, filter, SearchScope.ALL)
     }
 
+    // ---------------------------------------------------------------- AI search
+
+    /** Starts (or restarts) the agent-style AI search for [query]; respects 18+ and language settings. */
+    fun runAiSearch(query: String, forceRefresh: Boolean = false) {
+        container.aiSearch.search(
+            rawQuery = query,
+            adultAllowed = adultEnabled.value,
+            language = LanguagePreferences.searchSettings(container.prefs).language,
+            forcePlanRefresh = forceRefresh,
+            providedTags = tags.value,
+        )
+    }
+
+    fun cancelAiSearch() {
+        container.aiSearch.cancel()
+    }
+
+    /** «Изменить запрос»: back to the hero input, keeping the last query for editing. */
+    fun resetAiToIdle(keepQuery: Boolean = true) {
+        container.aiSearch.resetToIdle(keepQuery)
+    }
+
+    fun removeAiHistory(query: String) {
+        container.aiSearch.removeHistory(query)
+    }
+
+    fun clearAiHistory() {
+        container.aiSearch.clearHistory()
+    }
+
+    /** Persists AI settings (empty/default values fall back to BuildConfig defaults). */
+    fun saveAiConfig(config: AiConfig) {
+        container.aiSearch.updateConfig(config)
+        emit("Настройки ИИ сохранены")
+    }
+
+    fun resetAiConfig() {
+        container.aiSearch.resetConfigToDefaults()
+        emit("Настройки ИИ сброшены к значениям по умолчанию")
+    }
+
+    /** Checks the given draft config (base URL / key / model) against GET /models with a tiny-chat fallback. */
+    suspend fun testAiConnection(config: AiConfig): AiConnectionCheck = container.aiSearch.testConnection(config)
+
+    override fun onCleared() {
+        container.aiSearch.cancel()
+        super.onCleared()
+    }
+
     // ----------------------------------------------------------------- sources
 
     private fun onSourcesChanged() {
@@ -934,6 +1010,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             // Stop any in-flight feed that could still publish adult titles, and leave adult-only screens.
             updatesJob?.cancel()
             inboxJob?.cancel()
+            container.aiSearch.onAdultDisabled()
             val top = backStack.value.lastOrNull()
             val adultDetailOpen = (top is Screen.Title && (top.title.isAdultContent() || titleState.value.title?.isAdultContent() == true)) ||
                 (top is Screen.Reader && titleState.value.title?.isAdultContent() == true)
@@ -948,7 +1025,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            container.clearImageCache()
+            // Disk cache clearing can touch hundreds of files: never block the main thread on it.
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { container.clearImageCache() }
+            }
         }
         updates.update { st ->
             if (enabled) st.copy(signature = "", loadedAt = 0L)
@@ -1641,7 +1721,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         reader.close()
         val stack = backStack.value
         if (stack.lastOrNull() is Screen.Reader) backStack.value = stack.dropLast(1)
-        refreshHistory()
+        // Do not refreshHistory() here: recordProgress already updated `history` optimistically, while the
+        // async history.update write may not be committed yet — reloading now could overwrite it with stale data.
     }
 
     fun continueReading(entry: HistoryEntryDto) {

@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmarks
@@ -210,6 +211,13 @@ fun SearchScreen(vm: AppViewModel) {
                 else -> "$enabledCount ${pluralSources(enabledCount)} · закреплено $pinnedCount"
             },
             actions = {
+                CircleIconButton(
+                    icon = Icons.Rounded.AutoAwesome,
+                    contentDescription = "ИИ-поиск",
+                    onClick = vm::openAiSearch,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
                 CircleIconButton(Icons.Rounded.Hub, "Источники", onClick = vm::openSources)
                 CircleIconButton(Icons.Rounded.Settings, "Настройки", onClick = vm::openSettings)
             },
@@ -267,6 +275,15 @@ fun SearchScreen(vm: AppViewModel) {
                 }
             }
         }
+
+        // -------------------------------------------------- Prominent AI search entry
+        AiSearchEntryCard(
+            onClick = vm::openAiSearch,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(top = 10.dp),
+        )
 
         // ------------------------------------------------------------- Scope row
         Row(

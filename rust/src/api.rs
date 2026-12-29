@@ -297,7 +297,7 @@ fn dispatch_with_conn(
         }
         "catalog.index" => {
             let p: CatalogIndexParams = parse_params(params_json)?;
-            let indexed = store::index_titles(conn, &p.titles)?;
+            let indexed = store::index_titles_with(conn, &p.titles, p.preserve_enriched)?;
             // Catalog rows (titles, alt titles, authors, ratings) changed:
             // the cached rating index is stale now.
             if indexed > 0 {
@@ -493,6 +493,10 @@ struct HistoryListParams {
 struct CatalogIndexParams {
     #[serde(default, deserialize_with = "null_default")]
     titles: Vec<TitleDto>,
+    /// true = keep previously enriched tags/rating/description when the incoming title is sparser
+    /// (live-search cards); false = replace the stored row (deep indexer passes).
+    #[serde(default)]
+    preserve_enriched: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

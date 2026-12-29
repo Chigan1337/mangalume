@@ -113,10 +113,12 @@ fun LibraryScreen(vm: AppViewModel) {
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
     val sourcesState by vm.sourcesState.collectAsStateWithLifecycle()
-    val adultLibrary = remember(rawLibrary, adult) {
+    // sourcesState.sources is a key: when the source list finishes loading, adult-source filtering must
+    // re-evaluate instead of staying frozen with the initial empty source map.
+    val adultLibrary = remember(rawLibrary, adult, sourcesState.sources) {
         if (adult) rawLibrary else rawLibrary.filter { !it.isAdultContent() && !vm.isAdultSource(it.sourceId) }
     }
-    val adultHistory = remember(rawHistory, adult) {
+    val adultHistory = remember(rawHistory, adult, sourcesState.sources) {
         if (adult) rawHistory else rawHistory.filter { !it.title.isAdultContent() && !vm.isAdultSource(it.title.sourceId) }
     }
     // Source locale lookup: TitleDto carries no language, so content language comes from SourceDto.locale

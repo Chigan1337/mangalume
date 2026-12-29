@@ -304,6 +304,15 @@ pub fn updates_sync(
         )
         .map_err(|e| format!("Не удалось прочитать снимок глав: {e}"))?;
     let is_baseline = baseline || existing_count == 0;
+    // A failed or empty parser response must never wipe the stored snapshot: otherwise every old chapter would be
+    // reported as new on the next successful sync (and the inbox would be flooded).
+    if !is_baseline && chapters.is_empty() {
+        return Ok(UpdatesSyncOutcome {
+            is_baseline: false,
+            new_chapters: Vec::new(),
+            total: 0,
+        });
+    }
     let mut new_chapters: Vec<ChapterDto> = Vec::new();
 
     if is_baseline {
@@ -700,9 +709,9 @@ pub fn library_migrate(
         .transaction()
         .map_err(|e| format!("Не удалось начать транзакцию переноса: {e}"))?;
 
-    let existing: Option<(String, i64, i64, i64)> = tx
+    let existing: Option<(String, i64, i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT chapter_json, page, total_pages, finished
+            "SELECT chapter_json, page, total_pages, finished, read_at, updated_at
              FROM history WHERE title_key = ?1",
             params![from_key],
             |row| {
@@ -711,6 +720,8 @@ pub fn library_migrate(
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             },
         )
@@ -729,7 +740,7 @@ pub fn library_migrate(
     .map_err(|e| format!("Не удалось добавить тайтл в библиотеку: {e}"))?;
 
     let mut moved_history = false;
-    if let Some((old_chapter_json, old_page, old_total, old_finished)) = existing {
+    if let Some((old_chapter_json, old_page, old_total, old_finished, old_read_at, old_updated_at)) = existing {
         let old_chapter = parse_chapter_json(&old_chapter_json, "history")?;
         let new_chapter = match chapter {
             Some(provided) => provided.clone(),
@@ -744,6 +755,9 @@ pub fn library_migrate(
         let new_total = total_pages.unwrap_or(old_total).max(0);
         let new_finished = finished.unwrap_or(old_finished != 0);
         let chapter_json = chapter_to_json(&new_chapter)?;
+        // Preserve the original reading timestamps instead of resetting them to "now".
+        let keep_read_at = if old_read_at > 0 { old_read_at } else { now };
+        let keep_updated_at = old_updated_at.max(now);
         tx.execute(
             "INSERT INTO history
                  (title_key, title_json, chapter_json, page, total_pages, finished, read_at, updated_at)
@@ -763,8 +777,8 @@ pub fn library_migrate(
                 new_page,
                 new_total,
                 if new_finished { 1_i64 } else { 0_i64 },
-                now,
-                now
+                keep_read_at,
+                keep_updated_at
             ],
         )
         .map_err(|e| format!("Не удалось перенести историю: {e}"))?;
@@ -776,6 +790,119 @@ pub fn library_migrate(
     }
 
     if from_key != to_title.key {
+        // Move read marks, the chapter snapshot and the update inbox to the new source key, remapping each
+        // chapter key from `oldSource:rest` to `newSource:rest`. Without this the migrated title loses all
+        // read marks and notification state.
+        let remap = |old_chapter_key: &str| -> String {
+            match old_chapter_key.split_once(':') {
+                Some((_, rest)) if !rest.is_empty() => format!("{}:{}", to_title.source_id, rest),
+                _ => format!("{}:{}", to_title.source_id, old_chapter_key),
+            }
+        };
+
+        let read_rows: Vec<(String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT chapter_key, read_at FROM chapter_read WHERE title_key = ?1")
+                .map_err(|e| format!("Не удалось прочитать отметки о прочтении: {e}"))?;
+            let mapped = stmt
+                .query_map(params![from_key], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(|e| format!("Не удалось прочитать отметки о прочтении: {e}"))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(|e| format!("Не удалось прочитать отметки о прочтении: {e}"))?);
+            }
+            rows
+        };
+        for (old_key, read_at) in &read_rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO chapter_read (title_key, chapter_key, read_at) VALUES (?1, ?2, ?3)",
+                params![to_title.key, remap(old_key), read_at],
+            )
+            .map_err(|e| format!("Не удалось перенести отметки о прочтении: {e}"))?;
+        }
+        tx.execute("DELETE FROM chapter_read WHERE title_key = ?1", params![from_key])
+            .map_err(|e| format!("Не удалось удалить старые отметки о прочтении: {e}"))?;
+
+        let snapshot_rows: Vec<(String, String, i64, f64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT chapter_key, title_json, upload_date, number, snapshot_at
+                     FROM title_chapters WHERE title_key = ?1",
+                )
+                .map_err(|e| format!("Не удалось прочитать снимок глав: {e}"))?;
+            let mapped = stmt
+                .query_map(params![from_key], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, f64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("Не удалось прочитать снимок глав: {e}"))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(|e| format!("Не удалось прочитать снимок глав: {e}"))?);
+            }
+            rows
+        };
+        for (old_key, old_json, upload_date, number, snapshot_at) in &snapshot_rows {
+            let new_key = remap(old_key);
+            let new_json = match parse_chapter_json(old_json, "title_chapters") {
+                Ok(mut dto) => {
+                    dto.source_id = to_title.source_id.clone();
+                    dto.key = new_key.clone();
+                    chapter_to_json(&dto).unwrap_or_else(|_| old_json.clone())
+                }
+                Err(_) => old_json.clone(),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO title_chapters
+                     (title_key, chapter_key, title_json, upload_date, number, snapshot_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![to_title.key, new_key, new_json, upload_date, number, snapshot_at],
+            )
+            .map_err(|e| format!("Не удалось перенести снимок глав: {e}"))?;
+        }
+        tx.execute("DELETE FROM title_chapters WHERE title_key = ?1", params![from_key])
+            .map_err(|e| format!("Не удалось удалить старый снимок глав: {e}"))?;
+
+        let inbox_rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT chapter_key, chapter_json, detected_at FROM update_inbox WHERE title_key = ?1")
+                .map_err(|e| format!("Не удалось прочитать входящие обновления: {e}"))?;
+            let mapped = stmt
+                .query_map(params![from_key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                })
+                .map_err(|e| format!("Не удалось прочитать входящие обновления: {e}"))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(|e| format!("Не удалось прочитать входящие обновления: {e}"))?);
+            }
+            rows
+        };
+        for (old_key, old_json, detected_at) in &inbox_rows {
+            let new_key = remap(old_key);
+            let new_json = match parse_chapter_json(old_json, "update_inbox") {
+                Ok(mut dto) => {
+                    dto.source_id = to_title.source_id.clone();
+                    dto.key = new_key.clone();
+                    chapter_to_json(&dto).unwrap_or_else(|_| old_json.clone())
+                }
+                Err(_) => old_json.clone(),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO update_inbox (title_key, chapter_key, chapter_json, detected_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![to_title.key, new_key, new_json, detected_at],
+            )
+            .map_err(|e| format!("Не удалось перенести входящие обновления: {e}"))?;
+        }
+        tx.execute("DELETE FROM update_inbox WHERE title_key = ?1", params![from_key])
+            .map_err(|e| format!("Не удалось удалить старые входящие обновления: {e}"))?;
+
         tx.execute("DELETE FROM library WHERE key = ?1", params![from_key])
             .map_err(|e| format!("Не удалось удалить старый тайтл из библиотеки: {e}"))?;
     }
@@ -989,7 +1116,23 @@ pub fn backup_export(conn: &Connection) -> ApiResult<(String, i64)> {
 /// The payload is parsed and validated completely before the transaction.
 /// The catalog index (`series`) is left untouched.
 pub fn backup_import(conn: &mut Connection, data: &str) -> ApiResult<BackupImportOutcome> {
-    let payload: BackupPayload = serde_json::from_str(data)
+    // The payload struct defaults `schema` to 1, so a random JSON object like `{}` or `{"library":[]}` would
+    // otherwise pass validation and wipe every table. Require an explicit numeric schema field first.
+    let raw: serde_json::Value = serde_json::from_str(data)
+        .map_err(|e| format!("Некорректные данные резервной копии: {e}"))?;
+    let explicit_schema = raw.get("schema").and_then(|v| v.as_i64());
+    match explicit_schema {
+        None => {
+            return Err(
+                "В резервной копии отсутствует поле schema — версия резервной копии не указана".to_string(),
+            )
+        }
+        Some(1) => {}
+        Some(other) => {
+            return Err(format!("Неподдерживаемая версия резервной копии: {other}"));
+        }
+    }
+    let payload: BackupPayload = serde_json::from_value(raw)
         .map_err(|e| format!("Некорректные данные резервной копии: {e}"))?;
     if payload.schema != 1 {
         return Err(format!(

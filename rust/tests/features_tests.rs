@@ -385,7 +385,7 @@ fn library_migrate_moves_history_progress_and_library_entry() {
     }));
 
     // Move without explicit chapter/page/finished: chapter key is remapped,
-    // existing progress is preserved and readAt becomes now.
+    // existing progress is preserved and readAt keeps its original value.
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -413,9 +413,8 @@ fn library_migrate_moves_history_progress_and_library_entry() {
     assert_eq!(entry["totalPages"], 20);
     assert_eq!(entry["finished"], false);
     let read_at = entry["readAt"].as_i64().unwrap();
-    assert!(read_at >= before, "readAt must be refreshed to now");
-    assert!(read_at > 1000);
-    assert!(entry["updatedAt"].as_i64().unwrap() > 0);
+    assert_eq!(read_at, 1000, "readAt must be preserved across migration");
+    assert!(entry["updatedAt"].as_i64().unwrap() >= before, "updatedAt is refreshed");
 
     // Explicit chapter + page/totalPages/finished override everything.
     let old_b = title("OLD:2", "Old Two");

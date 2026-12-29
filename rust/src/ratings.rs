@@ -586,7 +586,9 @@ pub fn load_index(conn: &Connection) -> ApiResult<RatingIndex> {
                     COALESCE(json_extract(title_json, '$.sourceId'), ''),
                     COALESCE(json_extract(title_json, '$.sourceName'), '')
              FROM series
-             WHERE rating > 0",
+             WHERE rating > 0
+               AND COALESCE(content_rating_norm, '') <> 'ADULT'
+               AND COALESCE(content_type_norm, '') NOT IN ('HENTAI', 'DOUJINSHI', 'GAME_CG', 'ARTIST_CG')",
         )
         .map_err(|e| format!("Не удалось подготовить индекс рейтингов: {e}"))?;
     let mapped = stmt

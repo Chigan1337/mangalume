@@ -81,7 +81,7 @@ fun UpdatesScreen(vm: AppViewModel) {
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
-    val state = remember(rawState, adult) {
+    val state = remember(rawState, adult, srcState.sources) {
         if (adult) {
             rawState
         } else {

@@ -179,14 +179,17 @@ class SourceHealthStore(
     }
 
     /**
-     * A source is healthy when it is audit-verified (or has live successes), has fewer than 2 consecutive
-     * hard failures and is not in cooldown (hard or timeout cooldown). Unverified sources without live
+     * A source is healthy when it is audit-verified (or has live successes), is not currently in cooldown
+     * (hard or timeout) and is not permanently disqualified. Two consecutive hard failures arm a
+     * [COOLDOWN_MS] cooldown; once that cooldown expires the source becomes eligible again automatically
+     * (the next failure re-arms the cooldown, a success clears the streak). Unverified sources without live
      * successes are never healthy. Soft timeouts below [TIMEOUT_THRESHOLD] do not affect health.
      */
     fun isHealthy(sourceId: String, now: Long = clock()): Boolean {
         val info = _health.value[sourceId] ?: return false
-        if (info.failures >= FAILURE_THRESHOLD) return false
         if (info.cooldownUntil > now) return false
+        // failures >= 2 with no cooldown timestamp at all (corrupt/legacy record) stays blocked.
+        if (info.failures >= FAILURE_THRESHOLD && info.cooldownUntil <= 0L) return false
         return info.verified || info.successes > 0
     }
 

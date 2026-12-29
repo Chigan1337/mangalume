@@ -104,7 +104,7 @@ class TagFilteringTest {
         )
         val safe = filter.sanitized(adultEnabled = false)
         assertEquals(listOf("erotica", "ecchi"), safe.includeTags)
-        assertEquals(listOf("harem"), safe.excludeTags)
+        assertEquals(listOf("mature", "harem"), safe.excludeTags)
         assertEquals(listOf("MANGA"), safe.types)
         assertEquals(listOf("SUGGESTIVE"), safe.contentRatings)
         // Adult mode keeps everything.

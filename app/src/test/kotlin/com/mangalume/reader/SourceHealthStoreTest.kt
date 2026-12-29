@@ -97,7 +97,11 @@ class SourceHealthStoreTest {
         assertFalse(s.isSearchable("MANGABUFF"))
 
         now += SourceHealthStore.COOLDOWN_MS + 1
-        assertFalse("failures >= 2 stays unhealthy until reset or success", s.isHealthy("MANGABUFF"))
+        assertTrue("hard cooldown expires and the source is retried automatically", s.isHealthy("MANGABUFF"))
+        assertTrue(s.isSearchable("MANGABUFF"))
+        // A new hard failure after recovery re-arms the cooldown (the failure streak is not forgotten yet).
+        s.recordFailure("MANGABUFF", "HTTP 503", 100)
+        assertFalse(s.isHealthy("MANGABUFF"))
 
         // A successful retry (e.g. manual/pinned search) resets failures, error and cooldown.
         s.recordSuccess("MANGABUFF", 150)
