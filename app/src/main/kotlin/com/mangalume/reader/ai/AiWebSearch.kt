@@ -1,5 +1,6 @@
 package com.mangalume.reader.ai
 
+import com.mangalume.reader.sources.TitleDto
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -617,9 +618,11 @@ object AiWebMappings {
 class AiWebResearcher(
     private val client: OkHttpClient = AiHttpClients.web(),
 ) {
-    private data class WebTask(
+    internal data class WebTask(
         val provider: AiWebProvider,
         val request: Request,
+        /** Human-readable query/variant label (used by JVM tests and debugging; not sent as-is). */
+        val queryText: String = "",
         val accepts: (AiHttpResponse) -> Boolean = { it.code in 200..299 },
         val parse: (String) -> List<WebMention>,
     )
@@ -661,8 +664,11 @@ class AiWebResearcher(
         jobs.forEach { (_, job) ->
             if (job.isActive) runCatching { job.cancel() }
         }
+        val preferredNames = candidateMatchNames(plan.titleCandidates)
         // Snapshot under the lock (cancelled jobs can no longer publish after cancellation).
-        val (merged, okLabels) = synchronized(lock) { mergeWebMentions(mentions) to okProviders.toList() }
+        val (merged, okLabels) = synchronized(lock) {
+            mergeWebMentions(mentions, preferredNames = preferredNames) to okProviders.toList()
+        }
         val ok = tried.filter { it.label in okLabels }.map { it.label }
         WebSearchOutcome(
             mentions = merged,
@@ -671,7 +677,13 @@ class AiWebResearcher(
         )
     }
 
-    private fun buildTasks(
+    /**
+     * Builds the concurrent web-probe list. Concrete works recalled by the LLM ([AiSearchPlan.titleCandidates])
+     * are searched by title first (AniList x2, Shikimori x2, Jikan, Wikipedia, Bing); the thematic tag query is
+     * kept only as a low-priority extra (AniList, max 3 calls total) or as the fallback when nothing was recalled.
+     * Bing/DuckDuckGo always search the raw user description first.
+     */
+    internal fun buildTasks(
         rawQuery: String,
         plan: AiSearchPlan,
         adultAllowed: Boolean,
@@ -680,72 +692,106 @@ class AiWebResearcher(
         val tasks = ArrayList<WebTask>()
         val cleanQuery = AiJson.collapseWhitespace(rawQuery).take(AiIntentParser.MAX_RAW_QUERY_LENGTH)
         val lang = language.trim().lowercase(Locale.ROOT)
+        val candidates = plan.titleCandidates
+            .filter { it.title.isNotBlank() || it.altTitles.any { alt -> alt.isNotBlank() } }
+            .take(MAX_TITLE_CANDIDATES)
+        val topCandidates = candidates.take(2)
 
-        // --- AniList: thematic query + optional title-hint query (max 2 calls).
+        // --- AniList: exact title searches for recalled works first; thematic tag query only as an extra (max 3 calls).
         val aniFilter = AiWebMappings.aniListFilter(plan.includeTags, plan.excludeTags)
-        var aniHasThematic = false
+        var aniCalls = 0
+        val seenAni = HashSet<String>()
+        fun addAniListTask(filter: AniListFilter, search: String?, label: String) {
+            if (aniCalls >= MAX_ANILIST_TASKS) return
+            val key = if (search.isNullOrBlank()) label else normalizeWebTitle(search)
+            if (key.isNotEmpty() && !seenAni.add(key)) return
+            tasks.add(aniListTask(filter, search, adultAllowed).copy(queryText = label))
+            aniCalls++
+        }
+        for (candidate in topCandidates) {
+            val name = (candidateLatinName(candidate) ?: candidate.title.trim()).take(80)
+            if (name.isNotBlank()) addAniListTask(AniListFilter(), name, name)
+        }
+        if (candidates.isEmpty()) {
+            val hint = plan.titleHints.firstOrNull()?.takeIf { it.isNotBlank() }
+            val latinQuery = plan.queries.firstOrNull { containsLatin(it) }
+            val searchTerm = hint
+                ?: latinQuery
+                ?: if (aniFilter.isEmpty) (plan.queries.firstOrNull() ?: cleanQuery) else null
+            if (!searchTerm.isNullOrBlank()) addAniListTask(AniListFilter(), searchTerm.take(80), searchTerm.take(80))
+        }
         if (!aniFilter.isEmpty) {
-            aniHasThematic = true
-            tasks.add(aniListTask(aniFilter, search = null, adultAllowed = adultAllowed))
+            addAniListTask(aniFilter, null, "tags:${(aniFilter.tags + aniFilter.genres).joinToString(",")}")
         }
-        val hint = plan.titleHints.firstOrNull()
-        if (!hint.isNullOrBlank()) {
-            tasks.add(aniListTask(AniListFilter(), search = hint, adultAllowed = adultAllowed))
-        } else if (!aniHasThematic) {
-            val searchTerm = plan.queries.firstOrNull { containsLatin(it) } ?: plan.queries.firstOrNull() ?: cleanQuery
-            if (searchTerm.isNotBlank()) {
-                tasks.add(aniListTask(AniListFilter(), search = searchTerm.take(80), adultAllowed = adultAllowed))
-            }
+        if (aniCalls == 0) {
+            val fallback = (plan.queries.firstOrNull { containsLatin(it) } ?: plan.queries.firstOrNull() ?: cleanQuery).take(80)
+            if (fallback.isNotBlank()) addAniListTask(AniListFilter(), fallback, fallback)
         }
 
-        // --- Shikimori: genre-filtered thematic list + text search (max 2 calls).
-        val shikiIds = AiWebMappings.shikimoriGenreIds(plan.includeTags, plan.excludeTags)
-        if (shikiIds.isNotEmpty()) {
-            val qs = buildString {
-                shikiIds.forEach { append("genre%5B%5D=").append(it).append('&') }
-                append("order=popularity&limit=8")
-                if (!adultAllowed) append("&censored=true")
-            }
-            tasks.add(
-                WebTask(
-                    provider = AiWebProvider.SHIKIMORI,
-                    request = get("https://shikimori.one/api/mangas?$qs", BROWSER_UA, "application/json"),
-                    parse = { AiWebParsers.parseShikimori(it, adultAllowed) },
-                )
-            )
+        // --- Shikimori: Russian text search for each recalled work; genre list only when nothing was recalled.
+        val seenShiki = HashSet<String>()
+        fun addShikiSearch(raw: String) {
+            val name = raw.trim().take(80)
+            if (name.isBlank()) return
+            val key = normalizeWebTitle(name)
+            if (key.isNotEmpty() && !seenShiki.add(key)) return
+            tasks.add(shikimoriSearchTask(name, adultAllowed))
         }
-        val shikiSearch = plan.titleHints.firstOrNull()?.takeIf { containsCyrillic(it) }
-            ?: plan.queries.firstOrNull { containsCyrillic(it) }
-        if (!shikiSearch.isNullOrBlank()) {
-            val qs = "search=${enc(shikiSearch.take(80))}&limit=6" + if (!adultAllowed) "&censored=true" else ""
-            tasks.add(
-                WebTask(
-                    provider = AiWebProvider.SHIKIMORI,
-                    request = get("https://shikimori.one/api/mangas?$qs", BROWSER_UA, "application/json"),
-                    parse = { AiWebParsers.parseShikimori(it, adultAllowed) },
+        for (candidate in topCandidates) {
+            val name = candidateCyrillicName(candidate)
+                ?: candidate.title.trim().takeIf { it.isNotBlank() }
+                ?: candidateLatinName(candidate)
+                ?: ""
+            addShikiSearch(name)
+        }
+        if (candidates.isEmpty()) {
+            val shikiIds = AiWebMappings.shikimoriGenreIds(plan.includeTags, plan.excludeTags)
+            if (shikiIds.isNotEmpty()) {
+                val qs = buildString {
+                    shikiIds.forEach { append("genre%5B%5D=").append(it).append('&') }
+                    append("order=popularity&limit=8")
+                    if (!adultAllowed) append("&censored=true")
+                }
+                tasks.add(
+                    WebTask(
+                        provider = AiWebProvider.SHIKIMORI,
+                        request = get("https://shikimori.one/api/mangas?$qs", BROWSER_UA, "application/json"),
+                        queryText = "genres:${shikiIds.joinToString(",")}",
+                        parse = { AiWebParsers.parseShikimori(it, adultAllowed) },
+                    )
                 )
-            )
+            }
+            val shikiSearch = plan.titleHints.firstOrNull()?.takeIf { it.isNotBlank() }
+                ?: plan.queries.firstOrNull { containsCyrillic(it) }
+                ?: plan.queries.firstOrNull()
+            if (!shikiSearch.isNullOrBlank()) addShikiSearch(shikiSearch)
         }
 
-        // --- Jikan (MyAnimeList): public, rate-limited; failures are ignored.
-        val jikanQuery = plan.titleHints.firstOrNull()
+        // --- Jikan (MyAnimeList): public, rate-limited; first recalled work (Latin/romaji preferred), else fallback.
+        val jikanQuery = topCandidates.firstOrNull()?.let { candidateLatinName(it) ?: it.title.trim() }?.takeIf { it.isNotBlank() }
+            ?: plan.titleHints.firstOrNull()?.takeIf { it.isNotBlank() }
             ?: plan.queries.firstOrNull { containsLatin(it) }
             ?: plan.queries.firstOrNull()
             ?: cleanQuery
         if (jikanQuery.isNotBlank()) {
-            val qs = "q=${enc(jikanQuery.take(80))}&sfw=true&order_by=members&sort=desc&limit=8"
+            val query = jikanQuery.take(80)
+            val qs = "q=${enc(query)}&sfw=true&order_by=members&sort=desc&limit=8"
             tasks.add(
                 WebTask(
                     provider = AiWebProvider.JIKAN,
                     request = get("https://api.jikan.moe/v4/manga?$qs", BROWSER_UA, "application/json"),
+                    queryText = query,
                     parse = { AiWebParsers.parseJikan(it, adultAllowed) },
                 )
             )
         }
 
-        // --- Wikipedia: wiki context about the request (needs a descriptive User-Agent; browser UA gets 429).
+        // --- Wikipedia: context around the top recalled work, else the raw description (descriptive UA required).
         val wikiLang = if (lang == "en") "en" else "ru"
-        val wikiBase = plan.titleHints.firstOrNull() ?: plan.queries.firstOrNull() ?: cleanQuery
+        val wikiBase = topCandidates.firstOrNull()?.let { candidate ->
+            if (wikiLang == "ru") candidateCyrillicName(candidate) ?: candidate.title.trim()
+            else candidateLatinName(candidate) ?: candidate.title.trim()
+        }?.takeIf { it.isNotBlank() } ?: cleanQuery
         if (wikiBase.isNotBlank()) {
             val search = "${wikiBase.take(120)} ${if (wikiLang == "ru") "манга" else "manga"}"
             val url = "https://$wikiLang.wikipedia.org/w/api.php?action=query&list=search&srsearch=${enc(search)}&srlimit=4&format=json&utf8=1"
@@ -753,38 +799,65 @@ class AiWebResearcher(
                 WebTask(
                     provider = AiWebProvider.WIKIPEDIA,
                     request = get(url, WIKI_UA, "application/json"),
+                    queryText = search,
                     parse = { AiWebParsers.parseWikipedia(it) },
                 )
             )
         }
 
-        // --- Bing HTML: works from this host without keys (5 organic results).
+        // --- Bing/DDG HTML: PRIMARY query is the raw user description; one extra Bing call for the top recalled work.
         val htmlQuery = buildString {
             append(cleanQuery.ifBlank { plan.queries.firstOrNull().orEmpty() })
             if (isNotEmpty() && !contains("манг", ignoreCase = true) && !contains("manga", ignoreCase = true)) append(" манга")
         }.trim()
         if (htmlQuery.isNotBlank()) {
-            val url = "https://www.bing.com/search?q=${enc(htmlQuery.take(180))}&setlang=ru&cc=RU&count=8"
-            tasks.add(
-                WebTask(
-                    provider = AiWebProvider.BING,
-                    request = get(url, BROWSER_UA, "text/html,application/xhtml+xml", "ru-RU,ru;q=0.9,en;q=0.8"),
-                    accepts = { it.code in 200..299 && !(it.body.contains("captcha", ignoreCase = true) && !it.body.contains("b_algo")) },
-                    parse = { AiWebParsers.parseBing(it) },
-                )
-            )
+            tasks.add(bingTask(htmlQuery, count = 8))
+            topCandidates.firstOrNull()?.let { candidate ->
+                val name = candidateCyrillicName(candidate) ?: candidateLatinName(candidate) ?: candidate.title.trim()
+                if (name.isNotBlank()) {
+                    val titleQuery = buildString {
+                        append(name.take(120))
+                        if (!contains("манг", ignoreCase = true) && !contains("manga", ignoreCase = true)) append(" манга")
+                    }.trim()
+                    if (!titleQuery.equals(htmlQuery, ignoreCase = true)) tasks.add(bingTask(titleQuery, count = 6))
+                }
+            }
             // --- DuckDuckGo HTML/Lite: kept for networks where Bing is blocked; 202 anomaly pages fail gracefully.
             val ddgUrl = "https://html.duckduckgo.com/html/?q=${enc(htmlQuery.take(180))}&kl=ru-ru"
             tasks.add(
                 WebTask(
                     provider = AiWebProvider.DUCKDUCKGO,
                     request = get(ddgUrl, BROWSER_UA, "text/html,application/xhtml+xml", "ru-RU,ru;q=0.9,en;q=0.8"),
+                    queryText = htmlQuery.take(180),
                     accepts = { it.code == 200 && !AiWebParsers.isDuckDuckGoChallenge(it.body) },
                     parse = { AiWebParsers.parseDuckDuckGo(it) },
                 )
             )
         }
         return tasks
+    }
+
+    private fun bingTask(query: String, count: Int): WebTask {
+        val q = query.take(180)
+        val url = "https://www.bing.com/search?q=${enc(q)}&setlang=ru&cc=RU&count=$count"
+        return WebTask(
+            provider = AiWebProvider.BING,
+            request = get(url, BROWSER_UA, "text/html,application/xhtml+xml", "ru-RU,ru;q=0.9,en;q=0.8"),
+            queryText = q,
+            accepts = { it.code in 200..299 && !(it.body.contains("captcha", ignoreCase = true) && !it.body.contains("b_algo")) },
+            parse = { AiWebParsers.parseBing(it) },
+        )
+    }
+
+    private fun shikimoriSearchTask(query: String, adultAllowed: Boolean): WebTask {
+        val q = query.take(80)
+        val qs = "search=${enc(q)}&limit=6" + if (!adultAllowed) "&censored=true" else ""
+        return WebTask(
+            provider = AiWebProvider.SHIKIMORI,
+            request = get("https://shikimori.one/api/mangas?$qs", BROWSER_UA, "application/json"),
+            queryText = q,
+            parse = { AiWebParsers.parseShikimori(it, adultAllowed) },
+        )
     }
 
     private fun aniListTask(
@@ -830,6 +903,7 @@ class AiWebResearcher(
         return WebTask(
             provider = AiWebProvider.ANILIST,
             request = request,
+            queryText = search.orEmpty(),
             parse = { AiWebParsers.parseAniList(it, adultAllowed) },
         )
     }
@@ -848,9 +922,14 @@ class AiWebResearcher(
         .build()
 
     companion object {
-        const val PER_CALL_TIMEOUT_MS: Long = 5_500L
-        const val TOTAL_BUDGET_MS: Long = 8_000L
-        const val MAX_MERGED_MENTIONS: Int = 24
+        // Generous enough for slow mobile / emulator networks (Wikipedia and Bing can answer in ~6 s),
+        // while still hidden under the 7 s live search fan-out that runs in parallel.
+        const val PER_CALL_TIMEOUT_MS: Long = 6_800L
+        const val TOTAL_BUDGET_MS: Long = 9_500L
+        const val MAX_MERGED_MENTIONS: Int = 32
+
+        private const val MAX_TITLE_CANDIDATES: Int = 2
+        private const val MAX_ANILIST_TASKS: Int = 3
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private const val BROWSER_UA =
@@ -882,12 +961,249 @@ fun normalizeWebTitle(title: String): String {
     return sb.toString()
 }
 
+// ---------------------------------------------------------------------------
+// Fuzzy work-title matching for LLM title candidates (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+/** Words too generic to prove two titles are the same work on their own. */
+private val TITLE_MATCH_STOP_WORDS: Set<String> = setOf(
+    "the", "and", "for", "with", "without", "from", "into", "about", "that", "this",
+    "manga", "manhwa", "manhua", "comic", "comics", "novel",
+    "манга", "мангу", "манги", "манхва", "манхвы", "манхуа", "про", "для", "как", "что", "чтобы",
+    "или", "без", "над", "под", "при", "это", "его", "она", "они", "оно",
+)
+
+/** Lowercase, ё -> е, punctuation/extra spaces collapsed to single spaces (keeps Unicode letters/digits). */
+fun normalizeTitleSpaced(raw: String): String {
+    val lower = raw.lowercase(Locale.ROOT).replace('ё', 'е')
+    val sb = StringBuilder(lower.length)
+    var pendingSpace = false
+    for (ch in lower) {
+        if (ch.isLetterOrDigit()) {
+            if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+            sb.append(ch)
+            pendingSpace = false
+        } else {
+            pendingSpace = true
+        }
+    }
+    return sb.toString()
+}
+
+/** Significant title tokens (length >= 3, generic stop words removed). */
+fun titleMatchTokens(raw: String): Set<String> =
+    normalizeTitleSpaced(raw).split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
+
+/**
+ * Fuzzy comparison of two work titles:
+ *  - exact equality after normalization (case/punctuation/ё/spacing insensitive);
+ *  - containment when the shorter compact key is at least 6 characters (e.g. «Конец света» in «Конец света для гарема»);
+ *  - token overlap: >= 2 shared significant tokens AND containment >= 0.75, or Jaccard >= 0.75.
+ * Sharing one generic word («Гарем», «World», «The End») is never enough.
+ */
+fun titleStringsMatch(a: String, b: String): Boolean {
+    val compactA = normalizeWebTitle(a)
+    val compactB = normalizeWebTitle(b)
+    if (compactA.isEmpty() || compactB.isEmpty()) return false
+    if (compactA == compactB) return true
+    val shorter = minOf(compactA.length, compactB.length)
+    if (shorter >= 6 && (compactA.contains(compactB) || compactB.contains(compactA))) return true
+    val spacedA = normalizeTitleSpaced(a)
+    val spacedB = normalizeTitleSpaced(b)
+    if (spacedA.isNotEmpty() && spacedA == spacedB) return true
+    val tokensA = spacedA.split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
+    val tokensB = spacedB.split(' ').filter { it.length >= 3 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
+    if (tokensA.isEmpty() || tokensB.isEmpty()) return false
+    val common = tokensA.count { it in tokensB }
+    if (common == 0) return false
+    val minSize = minOf(tokensA.size, tokensB.size)
+    val union = tokensA.size + tokensB.size - common
+    val containment = common.toFloat() / minSize.toFloat()
+    val jaccard = common.toFloat() / union.toFloat()
+    return (common >= 2 && containment >= 0.75f) || jaccard >= 0.75f
+}
+
+/** True when the catalog/source title (or any of its alt titles) fuzzy-matches at least one of [names]. */
+fun titleMatchesAnyName(title: TitleDto, names: List<String>): Boolean {
+    val wanted = names.map { it.trim() }.filter { it.isNotEmpty() }
+    if (wanted.isEmpty()) return false
+    val own = ArrayList<String>(1 + title.altTitles.size)
+    if (title.title.isNotBlank()) own.add(title.title)
+    title.altTitles.forEach { if (it.isNotBlank()) own.add(it) }
+    if (own.isEmpty()) return false
+    for (a in own) for (b in wanted) if (titleStringsMatch(a, b)) return true
+    return false
+}
+
+/** True when a web mention (title or alt title) fuzzy-matches at least one of [names]. */
+fun mentionMatchesAnyName(mention: WebMention, names: List<String>): Boolean {
+    val wanted = names.map { it.trim() }.filter { it.isNotEmpty() }
+    if (wanted.isEmpty()) return false
+    for (own in mention.allTitles) {
+        if (own.isBlank()) continue
+        for (n in wanted) if (titleStringsMatch(own, n)) return true
+    }
+    return false
+}
+
+private fun trimTitleName(raw: String): String {
+    val clean = AiJson.collapseWhitespace(raw).trim('"', '\'', '«', '»', '`', '“', '”', '„')
+    return clean.take(AiIntentParser.MAX_TITLE_HINT_LENGTH).trim()
+}
+
+/** Best Latin/romaji name of a recalled work (for AniList/Jikan/English Wikipedia); falls back to any Latin variant. */
+fun candidateLatinName(candidate: AiTitleCandidate): String? {
+    val names = listOf(candidate.title) + candidate.altTitles
+    val clean = names.map(::trimTitleName).filter { it.isNotEmpty() }
+    return clean.firstOrNull { containsLatin(it) && !containsCyrillic(it) }
+        ?: clean.firstOrNull { containsLatin(it) }
+}
+
+/** Best Cyrillic (Russian) name of a recalled work (for Shikimori/RU Wikipedia/RU Bing); falls back to any Cyrillic variant. */
+fun candidateCyrillicName(candidate: AiTitleCandidate): String? {
+    val names = listOf(candidate.title) + candidate.altTitles
+    val clean = names.map(::trimTitleName).filter { it.isNotEmpty() }
+    return clean.firstOrNull { containsCyrillic(it) && !containsLatin(it) }
+        ?: clean.firstOrNull { containsCyrillic(it) }
+}
+
+/**
+ * Search names for the top [maxCandidates] LLM title candidates: primary title + up to 2 alternatives,
+ * preferring a cross-script alternative (Latin/romaji when primary is Cyrillic and vice versa).
+ * Normalized-dedupe, capped at [maxNames] queries.
+ */
+fun candidateSearchNames(
+    candidates: List<AiTitleCandidate>,
+    maxCandidates: Int = 6,
+    maxNames: Int = 12,
+): List<String> {
+    if (candidates.isEmpty() || maxCandidates <= 0 || maxNames <= 0) return emptyList()
+    val out = ArrayList<String>()
+    val seen = HashSet<String>()
+    fun add(raw: String) {
+        if (out.size >= maxNames) return
+        val clean = trimTitleName(raw)
+        if (clean.isEmpty()) return
+        val key = normalizeWebTitle(clean)
+        if (key.isNotEmpty() && seen.add(key)) out.add(clean)
+    }
+    for (candidate in candidates.take(maxCandidates)) {
+        if (out.size >= maxNames) break
+        val primary = trimTitleName(candidate.title)
+        val primaryKey = normalizeWebTitle(primary)
+        val alts = candidate.altTitles
+            .map(::trimTitleName)
+            .filter { it.isNotEmpty() }
+            .filter { primaryKey.isEmpty() || normalizeWebTitle(it) != primaryKey }
+            .distinctBy { normalizeWebTitle(it) }
+        if (primary.isEmpty()) {
+            alts.take(2).forEach(::add)
+            continue
+        }
+        add(primary)
+        val primaryCyr = containsCyrillic(primary)
+        val primaryLat = containsLatin(primary)
+        val orderedAlts = when {
+            primaryCyr && !primaryLat -> {
+                val cross = alts.filter { containsLatin(it) && !containsCyrillic(it) }
+                cross + alts.filter { it !in cross }
+            }
+            primaryLat && !primaryCyr -> {
+                val cross = alts.filter { containsCyrillic(it) && !containsLatin(it) }
+                cross + alts.filter { it !in cross }
+            }
+            else -> alts
+        }
+        orderedAlts.take(2).forEach(::add)
+    }
+    return out
+}
+
+/** All known names (primary + alt titles) of the top [maxCandidates] LLM title candidates, deduped, capped. */
+fun candidateMatchNames(
+    candidates: List<AiTitleCandidate>,
+    maxCandidates: Int = 6,
+    maxNames: Int = 24,
+): List<String> {
+    if (candidates.isEmpty() || maxCandidates <= 0 || maxNames <= 0) return emptyList()
+    val out = ArrayList<String>()
+    val seen = HashSet<String>()
+    for (candidate in candidates.take(maxCandidates)) {
+        if (out.size >= maxNames) break
+        for (raw in listOf(candidate.title) + candidate.altTitles) {
+            if (out.size >= maxNames) break
+            val clean = trimTitleName(raw)
+            if (clean.isEmpty()) continue
+            val key = normalizeWebTitle(clean)
+            if (key.isNotEmpty() && seen.add(key)) out.add(clean)
+        }
+    }
+    return out
+}
+
+/** Orders candidate search names so names in the search language's script come first (ru -> Cyrillic, en -> Latin). */
+fun orderNamesForLanguage(names: List<String>, language: String): List<String> {
+    val lang = language.trim().lowercase(Locale.ROOT)
+    val preferCyrillic = lang.startsWith("ru")
+    val preferLatin = lang.startsWith("en")
+    if (!preferCyrillic && !preferLatin) return names
+    val preferred = ArrayList<String>(names.size)
+    val rest = ArrayList<String>(names.size)
+    for (name in names) {
+        val matches = if (preferCyrillic) containsCyrillic(name) else containsLatin(name)
+        if (matches) preferred.add(name) else rest.add(name)
+    }
+    return preferred + rest
+}
+
+/**
+ * Query names for live source resolution: up to [maxNames] names, one language-appropriate name per top
+ * candidate first (ru -> Cyrillic, en -> Latin), then alternative names as budget allows.
+ */
+fun liveResolutionNames(candidates: List<AiTitleCandidate>, language: String, maxNames: Int = 3): List<String> {
+    if (candidates.isEmpty() || maxNames <= 0) return emptyList()
+    val top = candidates
+        .filter { it.title.isNotBlank() || it.altTitles.any { alt -> alt.isNotBlank() } }
+        .take(3)
+    if (top.isEmpty()) return emptyList()
+    val lang = language.trim().lowercase(Locale.ROOT)
+    val preferCyrillic = lang.startsWith("ru")
+    val preferLatin = lang.startsWith("en")
+    fun localizedName(candidate: AiTitleCandidate): String {
+        if (preferCyrillic) candidateCyrillicName(candidate)?.let { return it }
+        if (preferLatin) candidateLatinName(candidate)?.let { return it }
+        return trimTitleName(candidate.title)
+            .ifEmpty { candidateLatinName(candidate) ?: candidateCyrillicName(candidate) ?: "" }
+    }
+    val out = ArrayList<String>(maxNames)
+    val seen = HashSet<String>()
+    fun add(raw: String) {
+        if (out.size >= maxNames) return
+        val clean = trimTitleName(raw)
+        if (clean.isEmpty()) return
+        val key = normalizeWebTitle(clean)
+        if (key.isNotEmpty() && seen.add(key)) out.add(clean)
+    }
+    top.forEach { add(localizedName(it)) }
+    if (out.size < maxNames) {
+        val extraNames = orderNamesForLanguage(candidateSearchNames(candidates, 6, maxNames * 3), language)
+        extraNames.forEach(::add)
+    }
+    return out
+}
+
 /**
  * Dedupes web mentions by normalized title, prefers structured TITLE entries, merges provider labels,
- * keeps the richest description/tags/score and sorts structured titles first (provider priority).
+ * keeps the richest description/tags/score and sorts structured titles first, then entries matching
+ * [preferredNames] (LLM title candidates), then provider priority.
  */
-fun mergeWebMentions(mentions: List<WebMention>, limit: Int = AiWebResearcher.MAX_MERGED_MENTIONS): List<WebMention> {
+fun mergeWebMentions(
+    mentions: List<WebMention>,
+    limit: Int = AiWebResearcher.MAX_MERGED_MENTIONS,
+    preferredNames: List<String> = emptyList(),
+): List<WebMention> {
     if (mentions.isEmpty() || limit <= 0) return emptyList()
+    val preferred = preferredNames.map { it.trim() }.filter { it.isNotEmpty() }
     val merged = LinkedHashMap<String, WebMention>()
     for (mention in mentions) {
         if (mention.title.isBlank()) continue
@@ -929,6 +1245,7 @@ fun mergeWebMentions(mentions: List<WebMention>, limit: Int = AiWebResearcher.MA
     return merged.values.sortedWith(
         compareBy<WebMention>(
             { if (it.kind == WebMentionKind.TITLE) 0 else 1 },
+            { if (preferred.isNotEmpty() && mentionMatchesAnyName(it, preferred)) 0 else 1 },
             { WEB_PRIORITY[it.provider] ?: 9 },
             { -(it.popularity ?: 0) },
             { -(it.score ?: 0f) },

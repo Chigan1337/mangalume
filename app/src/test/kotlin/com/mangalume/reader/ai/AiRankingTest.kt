@@ -21,6 +21,7 @@ class AiRankingTest {
         alt: List<String> = emptyList(),
         rating: Float = 0f,
         tags: List<Pair<String, String>> = emptyList(),
+        description: String? = null,
     ) = TitleDto(
         key = "SRC:$id",
         sourceId = "SRC",
@@ -29,6 +30,7 @@ class AiRankingTest {
         altTitles = alt,
         rating = rating,
         tags = tags.map { RawTagDto(it.first, it.second) },
+        description = description,
     )
 
     private fun raw(key: String, label: String = key.replaceFirstChar { it.uppercase() }) = key to label
@@ -40,6 +42,8 @@ class AiRankingTest {
         hints: List<String> = emptyList(),
         tagMode: String = "all",
         sort: String = "relevance",
+        titleCandidates: List<AiTitleCandidate> = emptyList(),
+        plotKeywords: List<String> = emptyList(),
     ) = AiSearchPlan(
         queries = queries,
         includeTags = include,
@@ -48,6 +52,8 @@ class AiRankingTest {
         sort = sort,
         explanation = "Тест",
         titleHints = hints,
+        titleCandidates = titleCandidates,
+        plotKeywords = plotKeywords,
     )
 
     @Test
@@ -68,8 +74,9 @@ class AiRankingTest {
         val top = ranked.first()
         assertEquals(listOf("isekai", "action", "fantasy"), top.canonicalTags.toList())
         assertEquals(listOf("Исекай", "Экшен", "Фэнтези"), top.matchedTags)
+        assertTrue(top.hasSemanticMatch)
+        assertTrue(top.reason.contains("Совпадает с описанием"))
         assertTrue(top.reason.contains("Исекай"))
-        assertTrue(top.reason.contains("совпадение с запросом"))
         assertTrue(ranked[2].reason.contains("тематике"))
     }
 
@@ -331,5 +338,205 @@ class AiRankingTest {
         assertTrue(context.contains("[Википедия] Исекай: статья о жанре"))
         assertTrue(context.contains("[Bing] Подборка манги: топ тайтлов"))
         assertEquals("", AiRanking.buildWebContext(mentions, max = 0))
+    }
+
+    @Test
+    fun exactTitleCandidateWithNoTagsOutranksFiveTagPopularTitle() {
+        val worldEnd = title("1", "Конец света для гарема", alt = listOf("World's End Harem"))
+        val junk = title(
+            "2", "Исекайный гарем героя", rating = 9.8f,
+            tags = listOf(raw("isekai"), raw("action"), raw("fantasy"), raw("romance"), raw("ecchi")),
+        )
+        val p = plan(
+            queries = listOf("мужчины вымирают"),
+            include = listOf("isekai", "action", "fantasy", "romance", "ecchi"),
+            titleCandidates = listOf(
+                AiTitleCandidate(
+                    title = "Конец света для гарема",
+                    altTitles = listOf("World's End Harem", "Shuumatsu no Harem"),
+                    why = "Мир, где мужчины почти вымерли",
+                    confidence = 0.95f,
+                )
+            ),
+            plotKeywords = listOf("мир без мужчин", "вымирание мужчин"),
+        )
+        val rawQuery = "Манга про то, как в мире почти не осталось мужчин"
+        val input = listOf(LocalCandidate(junk, AiOrigin.CATALOG), LocalCandidate(worldEnd, AiOrigin.AI_TITLE))
+        val ranked = AiRanking.rankLocalTitles(input, p, rawQuery, tags)
+        assertEquals(listOf("SRC:1", "SRC:2"), ranked.map { it.title.key })
+        val best = ranked[0]
+        val tagJunk = ranked[1]
+        assertTrue(best.titleMatch)
+        assertTrue(best.hasSemanticMatch)
+        assertEquals("Конец света для гарема", best.semanticTitleMatch?.title)
+        assertFalse(tagJunk.titleMatch)
+        assertFalse(tagJunk.hasSemanticMatch)
+        assertNull(tagJunk.semanticTitleMatch)
+        assertTrue(best.score >= 90f)
+        assertTrue(best.score > tagJunk.score)
+        assertTrue(best.reason.startsWith("Совпадает с «Конец света для гарема» — "))
+        assertTrue(best.reason.contains("Мир, где мужчины почти вымерли"))
+        assertTrue(tagJunk.reason.startsWith("Жанры: "))
+        assertEquals(listOf("Исекай", "Экшен"), tagJunk.matchedTags.take(2))
+        assertEquals(listOf("isekai", "action", "fantasy", "romance", "ecchi"), tagJunk.canonicalTags.toList())
+        assertTrue(tagJunk.score <= 22f)
+
+        // Even with sort=rating the popular tag-only title cannot jump over the exact semantic match.
+        val rankedByRating = AiRanking.rankLocalTitles(input, p.copy(sort = "rating"), rawQuery, tags)
+        assertEquals(listOf("SRC:1", "SRC:2"), rankedByRating.map { it.title.key })
+        assertTrue(rankedByRating[0].score > rankedByRating[1].score)
+
+        // Deterministic repeated run: keys and canonical tag order stay identical.
+        val repeated = AiRanking.rankLocalTitles(input, p, rawQuery, tags)
+        assertEquals(ranked.map { it.title.key }, repeated.map { it.title.key })
+        assertEquals(ranked.map { it.canonicalTags.toList() }, repeated.map { it.canonicalTags.toList() })
+    }
+
+    @Test
+    fun titleCandidateMatchesByEnglishAltTitleAndContainmentRanksBelowExact() {
+        val exact = title("1", "Конец света для гарема", alt = listOf("World's End Harem"))
+        val containment = title("2", "World's End Harem: After Story")
+        val junk = title("3", "Обычный гарем", rating = 9f, tags = listOf(raw("harem"), raw("ecchi"), raw("romance")))
+        val p = plan(
+            queries = emptyList(),
+            include = listOf("harem", "ecchi", "romance"),
+            titleCandidates = listOf(
+                AiTitleCandidate(
+                    title = "World's End Harem",
+                    altTitles = listOf("Shuumatsu no Harem"),
+                    why = "Гарем после вымирания мужчин",
+                    confidence = 0.8f,
+                )
+            ),
+            plotKeywords = emptyList(),
+        )
+        val ranked = AiRanking.rankLocalTitles(
+            listOf(LocalCandidate(exact), LocalCandidate(containment), LocalCandidate(junk)),
+            p,
+            "манга про мужчин",
+            tags,
+        )
+        assertEquals(listOf("SRC:1", "SRC:2", "SRC:3"), ranked.map { it.title.key })
+        assertEquals("World's End Harem", ranked[0].semanticTitleMatch?.title)
+        assertEquals("World's End Harem", ranked[1].semanticTitleMatch?.title)
+        assertTrue(ranked[0].titleMatch && ranked[1].titleMatch)
+        assertTrue(ranked[0].score > ranked[1].score)
+        assertTrue(ranked[1].score >= 62f)
+        assertTrue(ranked[0].reason.contains("World's End Harem"))
+        assertTrue(ranked[0].reason.contains("Гарем после вымирания мужчин"))
+        assertFalse(ranked[2].hasSemanticMatch)
+        assertTrue(ranked[1].score > ranked[2].score)
+    }
+
+    @Test
+    fun titleCandidateTokenOverlapTierRespectsConfidence() {
+        val local = title("1", "Хроники героя меча огня света ночи")
+        val low = plan(
+            queries = emptyList(),
+            include = emptyList(),
+            titleCandidates = listOf(
+                AiTitleCandidate(title = "Хроники героя меча огня тьмы ночи", why = "Похожая история", confidence = 0.5f)
+            ),
+        )
+        val high = low.copy(titleCandidates = listOf(low.titleCandidates[0].copy(confidence = 1f)))
+        val lowRanked = AiRanking.rankLocalTitles(listOf(LocalCandidate(local)), low, "запрос", tags).single()
+        val highRanked = AiRanking.rankLocalTitles(listOf(LocalCandidate(local)), high, "запрос", tags).single()
+        assertTrue(lowRanked.titleMatch)
+        assertTrue(lowRanked.hasSemanticMatch)
+        assertEquals("Хроники героя меча огня тьмы ночи", lowRanked.semanticTitleMatch?.title)
+        assertTrue(lowRanked.score >= 42f)
+        assertTrue(highRanked.score > lowRanked.score)
+    }
+
+    @Test
+    fun plotPhraseInDescriptionOutranksTagOnlyCandidate() {
+        val semantic = title(
+            "1", "Тихий город",
+            rating = 5.0f,
+            description = "В мире случилось вымирание мужчин, и почти не осталось мужчин.",
+        )
+        val tagOnly = title(
+            "2", "Гаремный экшен", rating = 9.5f,
+            tags = listOf(raw("harem"), raw("ecchi"), raw("romance"), raw("drama"), raw("isekai")),
+        )
+        val unrelated = title("3", "Романтика на крыше", rating = 6.0f, tags = listOf(raw("school"), raw("sports")))
+        val p = plan(
+            queries = listOf("мужчины вымирают"),
+            include = listOf("harem", "ecchi", "romance", "drama", "isekai"),
+            titleCandidates = emptyList(),
+            plotKeywords = listOf("мир без мужчин", "вымирание мужчин"),
+        )
+        val ranked = AiRanking.rankLocalTitles(
+            listOf(LocalCandidate(tagOnly), LocalCandidate(unrelated), LocalCandidate(semantic)),
+            p,
+            "в мире почти не осталось мужчин",
+            tags,
+        )
+        assertEquals(listOf("SRC:1", "SRC:2", "SRC:3"), ranked.map { it.title.key })
+        val sem = ranked[0]
+        val tagsOnly = ranked[1]
+        assertTrue(sem.hasSemanticMatch)
+        assertFalse(sem.titleMatch)
+        assertNull(sem.semanticTitleMatch)
+        assertFalse(tagsOnly.hasSemanticMatch)
+        assertTrue(sem.score > tagsOnly.score)
+        assertTrue(sem.reason.startsWith("Совпадает с описанием: "))
+        assertTrue(sem.reason.contains("вымирание мужчин"))
+        assertTrue(tagsOnly.reason.startsWith("Жанры: "))
+        assertTrue(tagsOnly.reason.contains("Гарем"))
+        assertTrue(tagsOnly.matchedTags.isNotEmpty())
+        assertTrue(ranked[2].reason.contains("тематике"))
+    }
+
+    @Test
+    fun excludeTagsStillDropsExactTitleCandidateMatch() {
+        val exact = title(
+            "1", "Конец света для гарема", alt = listOf("World's End Harem"),
+            tags = listOf(raw("harem"), raw("ecchi"), raw("isekai")),
+        )
+        val other = title("2", "Другой мир", tags = listOf(raw("isekai")))
+        val p = plan(
+            queries = emptyList(),
+            include = listOf("isekai"),
+            exclude = listOf("harem"),
+            titleCandidates = listOf(
+                AiTitleCandidate(title = "Конец света для гарема", altTitles = listOf("World's End Harem"), why = "Гарем", confidence = 1f)
+            ),
+        )
+        val ranked = AiRanking.rankLocalTitles(listOf(LocalCandidate(exact), LocalCandidate(other)), p, "мужчины", tags)
+        assertEquals(listOf("SRC:2"), ranked.map { it.title.key })
+    }
+
+    @Test
+    fun llmCandidatesMapAiTitleOriginAndEncodeIt() {
+        val input = listOf(
+            LocalCandidate(title("1", "Конец света для гарема"), AiOrigin.AI_TITLE),
+            LocalCandidate(title("2", "Исекай A"), AiOrigin.CATALOG),
+            LocalCandidate(title("3", "Исекай B"), AiOrigin.LIVE),
+            LocalCandidate(title("4", "Исекай C"), AiOrigin.WEB_RESOLVED),
+        )
+        val p = plan(
+            queries = emptyList(),
+            include = emptyList(),
+            titleCandidates = listOf(AiTitleCandidate(title = "Конец света для гарема", why = "Вымирание мужчин")),
+        )
+        val ranked = AiRanking.rankLocalTitles(input, p, "мужчины", tags)
+        assertEquals("SRC:1", ranked.first().title.key)
+        assertEquals(AiOrigin.AI_TITLE, ranked.first().origin)
+        val candidates = AiRanking.buildLlmCandidates(ranked, emptyList(), emptyMap(), tags)
+        assertEquals("ai-title", candidates.first { it.id == "SRC:1" }.origin)
+        assertEquals("catalog", candidates.first { it.id == "SRC:2" }.origin)
+        assertEquals("live", candidates.first { it.id == "SRC:3" }.origin)
+        assertEquals("web-resolved", candidates.first { it.id == "SRC:4" }.origin)
+        val json = AiJson.parseJsonElement(AiRanking.encodeLlmCandidates(candidates)) as JsonArray
+        val origins = json.map { AiJson.stringField(it as JsonObject, "origin") }.toSet()
+        assertTrue("ai-title" in origins)
+        assertTrue("web-resolved" in origins)
+
+        val selection = AiRanking.assembleFinalResults(ranked, emptyList(), null)
+        val aiItem = selection.items.first { it.origin == AiOrigin.AI_TITLE }
+        assertFalse(aiItem.webInformed)
+        val webItem = selection.items.first { it.origin == AiOrigin.WEB_RESOLVED }
+        assertTrue(webItem.webInformed)
     }
 }

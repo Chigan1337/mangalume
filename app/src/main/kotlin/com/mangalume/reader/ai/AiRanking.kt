@@ -17,6 +17,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 enum class AiOrigin(val label: String) {
+    /** Resolved by an exact/near title recalled by the LLM for the user's plot description (primary signal). */
+    AI_TITLE("подбор ИИ"),
     CATALOG("каталог"),
     LIVE("онлайн-источник"),
     WEB_RESOLVED("найден в сети"),
@@ -63,6 +65,12 @@ data class RankedLocal(
     val score: Float,
     val matchedTags: List<String>,
     val reason: String,
+    /** Concrete work recalled by the LLM in `plan.titleCandidates` that this title matched (best one). */
+    val semanticTitleMatch: AiTitleCandidate? = null,
+    /** True when the title matched a plan title candidate or an explicit title hint («как Solo Leveling»). */
+    val titleMatch: Boolean = false,
+    /** True when the candidate has a semantic signal (title candidate, hint, plot phrase or plot-token text match). */
+    val hasSemanticMatch: Boolean = false,
 )
 
 data class RankedWeb(
@@ -106,15 +114,14 @@ object AiRanking {
         val labelMap = buildTagLabelMap(dict)
         val include = plan.includeTags.distinct()
         val exclude = plan.excludeTags.map { it.lowercase(Locale.ROOT) }.toSet()
-        val tagWeights = include.mapIndexed { index, id -> id to (3.2f - 0.25f * index).coerceAtLeast(1.8f) }.toMap()
-        val queryPhrases = plan.queries.map { normalizeText(it) }.filter { it.isNotEmpty() }
-        val queryTokens = (plan.queries + rawQuery).flatMap { AiIntentParser.extractKeywords(it) }.distinct().take(14)
-        val hintNorms = plan.titleHints.map { normalizeText(it) }.filter { it.isNotEmpty() }
-        val ratingWeight = when (AiIntentParser.normalizeSort(plan.sort)) {
-            "rating" -> 0.8f
-            "popularity" -> 0.5f
-            else -> 0.35f
+        val tagMode = AiIntentParser.normalizeTagMode(plan.tagMode)
+        val sort = AiIntentParser.normalizeSort(plan.sort)
+        val hintNorms = plan.titleHints.mapNotNull { raw ->
+            val norm = normalizeText(raw)
+            if (norm.isNotEmpty()) norm to raw.trim() else null
         }
+        val plotPhrases = buildPlotPhrases(plan, rawQuery)
+        val plotTokens = buildPlotTokens(plan, rawQuery)
         val seen = HashSet<String>()
         val out = ArrayList<RankedLocal>(candidates.size)
         for (candidate in candidates) {
@@ -125,72 +132,82 @@ object AiRanking {
             val matchedIds = include.filter { it in canonical }
             val matchedLabels = matchedIds.map { labelMap[it] ?: it }
 
+            // 1) Concrete title candidate recalled by the LLM for the described plot (dominant signal).
             val titleNorms = (listOf(title.title) + title.altTitles).map { normalizeText(it) }.filter { it.isNotEmpty() }
+            val titleCompacts = (listOf(title.title) + title.altTitles).map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }
+            val titleTokenSets = titleNorms.map { meaningfulTitleTokens(it) }.filter { it.isNotEmpty() }
+            val titleCandidateMatch = matchTitleCandidates(titleNorms, titleCompacts, titleTokenSets, plan.titleCandidates)
+
+            // 2) Explicit title hints («как Solo Leveling»).
+            val hintMatch = matchHints(titleNorms, titleTokenSets, hintNorms)
+
+            // 3) Supporting tag overlap (capped, never dominates semantics).
+            val tagScore = scoreTagOverlap(include, canonical, tagMode)
+
+            // 4) Plot / semantic text match against title, alt titles, description and canonical tag labels.
             val descNorm = normalizeText(title.description.orEmpty())
             val titleTokens = titleNorms.flatMap { it.split(' ') }.filter { it.isNotEmpty() }.toSet()
             val descTokens = descNorm.split(' ').filter { it.isNotEmpty() }.toSet()
-            val tagLabelNorms = canonical.map { normalizeText(labelMap[it] ?: it) }.filter { it.isNotEmpty() }
+            val tagLabelTokens = canonical
+                .flatMap { id -> normalizeText(labelMap[id] ?: id).split(' ') }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val plotMatch = scorePlotMatch(
+                titleNorms = titleNorms,
+                titleTokens = titleTokens,
+                descNorm = descNorm,
+                descTokens = descTokens,
+                tagLabelTokens = tagLabelTokens,
+                plotPhrases = plotPhrases,
+                plotTokens = plotTokens,
+            )
 
-            // 1) Tag overlap with canonical include tags.
-            var tagScore = 0f
-            for (id in matchedIds) tagScore += tagWeights[id] ?: 2f
-            if (include.isNotEmpty()) {
-                val coverage = matchedIds.size.toFloat() / include.size.toFloat()
-                tagScore += coverage * (if (AiIntentParser.normalizeTagMode(plan.tagMode) == "any") 1.2f else 2.2f)
-                if (matchedIds.isEmpty()) tagScore -= 1.0f
+            // 5) Origin, rating tiebreaker and semantic presence floor.
+            val originScore = when (candidate.origin) {
+                AiOrigin.AI_TITLE -> 8f
+                AiOrigin.WEB_RESOLVED -> 4f
+                AiOrigin.LIVE -> 1f
+                AiOrigin.CATALOG -> 0f
             }
-
-            // 2) Query phrases + tokens against title / alt titles / description / canonical tag labels.
-            var queryScore = 0f
-            var titleMatched = false
-            for (phrase in queryPhrases) {
-                when {
-                    titleNorms.any { it == phrase } -> {
-                        queryScore += 5.5f
-                        titleMatched = true
-                    }
-                    titleNorms.any { it.contains(phrase) } -> {
-                        queryScore += 4.0f
-                        titleMatched = true
-                    }
-                    descNorm.contains(phrase) -> queryScore += 1.5f
-                }
-            }
-            for (token in queryTokens) {
-                when {
-                    token in titleTokens -> {
-                        queryScore += 2.0f
-                        titleMatched = true
-                    }
-                    tagLabelNorms.any { it.contains(token) } -> queryScore += 0.7f
-                    token in descTokens -> queryScore += 0.45f
-                }
-            }
-            queryScore = queryScore.coerceAtMost(9.0f)
-
-            // 3) Explicit title hints («как Solo Leveling»).
-            var hintScore = 0f
-            for (hint in hintNorms) {
-                if (titleNorms.any { it == hint || it.contains(hint) || (hint.length >= 7 && it.length >= 5 && hint.contains(it)) }) {
-                    hintScore = max(hintScore, 6.5f)
-                    titleMatched = true
-                } else {
-                    val hintTokens = AiIntentParser.extractKeywords(hint).distinct()
-                    if (hintTokens.isNotEmpty()) {
-                        val overlap = hintTokens.count { it in titleTokens }.toFloat() / hintTokens.size.toFloat()
-                        if (overlap >= 0.75f) {
-                            hintScore = max(hintScore, 4.5f * overlap)
-                            titleMatched = true
-                        }
-                    }
-                }
-            }
-
-            // 4) Rating (0..10; accepts 0..1 too) scaled by requested sort.
             val rating = ratingValue(title.rating) ?: 0f
-            val score = (tagScore + queryScore + hintScore + rating * ratingWeight).coerceAtLeast(0f)
-            val reason = localReason(matchedLabels, titleMatched, rating)
-            out.add(RankedLocal(title, canonical, candidate.origin, score, matchedLabels, reason))
+            val ratingScore = rating * 0.2f + when (sort) {
+                "rating" -> rating * 0.4f
+                "popularity" -> rating * 0.3f
+                else -> 0f
+            }
+            val semanticTitleMatch = titleCandidateMatch?.candidate
+            val titleMatch = semanticTitleMatch != null || hintMatch != null
+            val hasSemanticMatch = titleMatch || plotMatch.hasTextMatch
+            val semanticBonus = if (hasSemanticMatch) SEMANTIC_PRESENCE_BONUS else 0f
+
+            val rawScore = (titleCandidateMatch?.score ?: 0f) +
+                (hintMatch?.score ?: 0f) +
+                tagScore +
+                plotMatch.score +
+                originScore +
+                ratingScore +
+                semanticBonus
+            val score = if (rawScore.isFinite()) rawScore.coerceAtLeast(0f) else 0f
+            val reason = buildLocalReason(
+                semanticTitleMatch = semanticTitleMatch,
+                matchedHint = hintMatch?.hint,
+                plotMatch = plotMatch,
+                matchedLabels = matchedLabels,
+                rating = ratingValue(title.rating),
+            )
+            out.add(
+                RankedLocal(
+                    title = title,
+                    canonicalTags = canonical,
+                    origin = candidate.origin,
+                    score = score,
+                    matchedTags = matchedLabels,
+                    reason = reason,
+                    semanticTitleMatch = semanticTitleMatch,
+                    titleMatch = titleMatch,
+                    hasSemanticMatch = hasSemanticMatch,
+                )
+            )
         }
         return out.sortedWith(
             compareByDescending<RankedLocal> { it.score }
@@ -203,11 +220,374 @@ object AiRanking {
     fun localReason(matchedLabels: List<String>, titleMatched: Boolean, rating: Float?): String = when {
         matchedLabels.isNotEmpty() && titleMatched ->
             "Совпадает с жанрами: ${matchedLabels.take(2).joinToString(", ")} · есть совпадение с запросом"
-        matchedLabels.isNotEmpty() ->
-            "Совпадает с жанрами: ${matchedLabels.take(2).joinToString(", ")}"
+        matchedLabels.isNotEmpty() -> "Жанры: ${matchedLabels.take(2).joinToString(", ")}"
         titleMatched -> "Совпадает с запросом по названию или описанию"
         rating != null && rating >= 7.5f -> "Популярный тайтл с высоким рейтингом"
         else -> "Подходит по тематике запроса"
+    }
+
+    // ------------------------------------------------------------------ local ranking helpers
+
+    private const val SEMANTIC_PRESENCE_BONUS = 28f
+    private const val REASON_MAX = 150
+    private const val TAG_SCORE_MAX = 8f
+    private const val PLOT_TOKEN_SCORE_MAX = 22f
+    private const val TAG_LABEL_TOKEN_SCORE_MAX = 3f
+    private const val MAX_PLOT_TOKENS = 14
+    private const val JACCARD_MIN = 0.7f
+    private const val CYRILLIC_ENDINGS_1 = "аяоеуыиьюй"
+
+    /** Light Russian suffix list applied longest-first (only when the remaining stem is >= 3 chars). */
+    private val RU_ENDINGS: List<String> = listOf(
+        "ться", "ются", "ется", "ится", "атся", "ятся",
+        "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими",
+        "ать", "ять", "ить", "еть", "уть",
+        "ая", "яя", "ое", "ее", "ые", "ие", "ой", "ей", "ый", "ий", "ую", "юю",
+        "ах", "ях", "ов", "ев", "ам", "ям", "ом",
+        "ся", "сь", "ют", "ут", "ат", "ят", "ет", "ит",
+        "а", "я", "о", "е", "у", "ю", "ы", "и", "ь", "й",
+    )
+
+    /** Function words / generic filler that never count as plot evidence. */
+    private val PLOT_STOP_WORDS: Set<String> = """
+        манга мангу манги манхой манхва манхву манхвы манхве маньхуа комикс комиксы комикса
+        про для как что чтобы чтоб хочу хочется почитать поиск найти ищу нужна нужен нужно какая какие какой какое каким каких
+        где или если есть без кроме не ни но на по из от до со во об обо при над под это эта этот эти этого этой этом этому этих этим этими
+        мне меня мной мой моя моё мое мои моего моей моих всем все всё всех ещё еще уже только очень более самый самые лучшие лучших
+        похожее похожий похожая похожие похожих похоже наподобие аналог типа вроде история истории историю историй читал читала читать
+        посоветуйте подбери подобрать подберите дай дайте пожалуйста нибудь них него нее неё ней ним ними нему
+        его её ее они она оно он бы же ли мы вы ты я себя себе собой
+        который которая которое которые которых которого которой которым которыми которую
+        когда тогда потом после перед через между среди около вокруг вместо также тоже даже именно просто вдруг снова опять теперь сейчас здесь там тут туда сюда откуда куда почему зачем потому поэтому хотя будто словно точно
+        был была было были быть будет будут стал стала стало стали становится становятся начинает начинают начинается начинаются
+        главный главная главное главные главного главной герой героиня герои героя героиню героем персонаж персонажи персонажей сюжет сюжета сюжете
+        тайтл тайтла тайтлы произведение произведения произведений почти можно нельзя надо обязательно вообще обычно однажды некоторый некоторая некоторые
+        один одна одно одни одного одной двух три четыре пять
+        the and for with without about manga manhwa manhua comic comics read reading want wanna looking search find some any from into that this these those
+        like similar best good great where what when who whom whose which why how not but are is was were be been being has have had do does did will would could should can may might must
+        his her hers its our your you they them their there here then than also just really very more most much many only even still almost story stories plot main character characters guy girl boy people someone something anyone anything everyone everything please recommend recommendation suggestions suggest title titles series one two first second
+    """.trimIndent().split(Regex("\\s+")).filter { it.isNotEmpty() }.toSet()
+
+    private val TITLE_STOP_WORDS: Set<String> = setOf(
+        "the", "a", "an", "of", "and", "or", "to", "in", "on", "at", "by", "for", "with", "from", "no", "wa", "ga",
+        "de", "la", "le", "les", "des", "du", "un", "une", "s",
+        "в", "во", "на", "с", "со", "и", "а", "но", "о", "об", "обо", "про", "для", "по", "из", "от", "до", "у", "к",
+        "ко", "при", "над", "под", "без", "не", "ни", "же", "ли", "бы", "или",
+    )
+
+    private data class TitleCandidateMatch(val candidate: AiTitleCandidate, val score: Float)
+
+    private data class HintMatch(val hint: String, val score: Float)
+
+    private data class PlotMatch(
+        val score: Float,
+        val hasTextMatch: Boolean,
+        val phrases: List<String>,
+        val textTokens: List<String>,
+    )
+
+    /**
+     * Title-candidate match tiers (best matching candidate only, never summed):
+     * exact = 90..100, containment/token containment = 62..78, Jaccard >= 0.7 = 42..54.
+     */
+    private fun matchTitleCandidates(
+        titleNorms: List<String>,
+        titleCompacts: List<String>,
+        titleTokenSets: List<Set<String>>,
+        candidates: List<AiTitleCandidate>,
+    ): TitleCandidateMatch? {
+        if (candidates.isEmpty() || titleNorms.isEmpty()) return null
+        var best: TitleCandidateMatch? = null
+        for (candidate in candidates) {
+            val rawTitles = buildList {
+                add(candidate.title)
+                addAll(candidate.altTitles)
+            }
+            val candNorms = rawTitles.map { normalizeText(it) }.filter { it.isNotEmpty() }.distinct()
+            if (candNorms.isEmpty()) continue
+            val candCompacts = rawTitles.map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }.distinct()
+            val candTokenSets = candNorms.map { meaningfulTitleTokens(it) }.filter { it.isNotEmpty() }
+            val confidence = if (candidate.confidence.isFinite()) candidate.confidence.coerceIn(0f, 1f) else 0f
+
+            var score = 0f
+            val exact = titleCompacts.any { tc -> candCompacts.any { it == tc } } ||
+                titleNorms.any { tn -> candNorms.any { it == tn } }
+            if (exact) {
+                score = 90f + 10f * confidence
+            } else {
+                val stringContainment = titleNorms.any { tn ->
+                    candNorms.any { cn -> minOf(tn.length, cn.length) >= 6 && (tn.contains(cn) || cn.contains(tn)) }
+                } || titleCompacts.any { tc ->
+                    candCompacts.any { cc -> minOf(tc.length, cc.length) >= 6 && (tc.contains(cc) || cc.contains(tc)) }
+                }
+                val tokenContainment = titleTokenSets.any { a ->
+                    candTokenSets.any { b -> isTokenContained(a, b) }
+                }
+                if (stringContainment || tokenContainment) {
+                    score = 62f + 16f * confidence
+                } else {
+                    var bestJaccard = 0f
+                    for (a in titleTokenSets) {
+                        for (b in candTokenSets) {
+                            if (a.isEmpty() || b.isEmpty()) continue
+                            val inter = a.count { it in b }
+                            val union = a.size + b.size - inter
+                            if (union >= 2 && inter >= 2) {
+                                val jaccard = inter.toFloat() / union.toFloat()
+                                if (jaccard >= JACCARD_MIN && jaccard > bestJaccard) bestJaccard = jaccard
+                            }
+                        }
+                    }
+                    if (bestJaccard >= JACCARD_MIN) score = 42f + 12f * confidence
+                }
+            }
+            if (score > 0f && (best == null || score > best.score)) {
+                best = TitleCandidateMatch(candidate, score)
+            }
+        }
+        return best
+    }
+
+    private fun isTokenContained(a: Set<String>, b: Set<String>): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
+        val small = if (a.size <= b.size) a else b
+        val large = if (a.size <= b.size) b else a
+        if (small.size >= 2) return small.all { it in large }
+        val only = small.first()
+        return only.length >= 6 && only in large
+    }
+
+    private fun matchHints(
+        titleNorms: List<String>,
+        titleTokenSets: List<Set<String>>,
+        hints: List<Pair<String, String>>,
+    ): HintMatch? {
+        if (hints.isEmpty() || titleNorms.isEmpty()) return null
+        var best: HintMatch? = null
+        for ((hintNorm, hintRaw) in hints) {
+            var score = 0f
+            for (tn in titleNorms) {
+                when {
+                    tn == hintNorm -> score = max(score, 40f)
+                    minOf(tn.length, hintNorm.length) >= 6 && (tn.contains(hintNorm) || hintNorm.contains(tn)) ->
+                        score = max(score, 30f)
+                }
+            }
+            val hintTokens = meaningfulTitleTokens(hintNorm)
+            if (hintTokens.isNotEmpty()) {
+                for (tokens in titleTokenSets) {
+                    if (tokens.isEmpty()) continue
+                    val common = hintTokens.count { ht -> tokens.any { tt -> stemsMatch(ht, tt) } }
+                    val overlap = common.toFloat() / hintTokens.size.toFloat()
+                    if (overlap >= 0.75f) score = max(score, 24f * overlap)
+                }
+            }
+            if (score > 0f && (best == null || score > best.score)) {
+                best = HintMatch(hintRaw, score.coerceAtMost(40f))
+            }
+        }
+        return best
+    }
+
+    private fun scoreTagOverlap(include: List<String>, canonical: Set<String>, tagMode: String): Float {
+        if (include.isEmpty()) return 0f
+        var score = 0f
+        var matched = 0
+        for ((index, id) in include.withIndex()) {
+            if (id in canonical) {
+                score += (2.0f - 0.3f * index).coerceAtLeast(0.7f)
+                matched++
+            }
+        }
+        if (matched == 0) return 0f
+        val coverage = matched.toFloat() / include.size.toFloat()
+        score += coverage * (if (tagMode == "any") 0.6f else 1.0f)
+        return score.coerceAtMost(TAG_SCORE_MAX)
+    }
+
+    private fun scorePlotMatch(
+        titleNorms: List<String>,
+        titleTokens: Set<String>,
+        descNorm: String,
+        descTokens: Set<String>,
+        tagLabelTokens: Set<String>,
+        plotPhrases: List<String>,
+        plotTokens: List<String>,
+    ): PlotMatch {
+        var bestPhraseScore = 0f
+        val hitPhrases = ArrayList<Pair<String, Float>>()
+        for (phrase in plotPhrases) {
+            var s = 0f
+            for (tn in titleNorms) {
+                when {
+                    tn == phrase -> s = max(s, 44f)
+                    containsPhrase(tn, phrase) -> s = max(s, 38f)
+                }
+            }
+            if (descNorm.isNotEmpty() && containsPhrase(descNorm, phrase)) s = max(s, 24f)
+            if (s > 0f) {
+                hitPhrases.add(phrase to s)
+                if (s > bestPhraseScore) bestPhraseScore = s
+            }
+        }
+        val phraseScore = if (bestPhraseScore <= 0f) {
+            0f
+        } else {
+            (bestPhraseScore + 3f * minOf(2, hitPhrases.size - 1)).coerceAtMost(48f)
+        }
+
+        var textWeight = 0f
+        var tagOnlyHits = 0
+        val matchedTextTokens = ArrayList<String>()
+        if (plotTokens.isNotEmpty()) {
+            for (token in plotTokens) {
+                if (titleTokens.any { stemsMatch(token, it) }) {
+                    textWeight += 1.0f
+                    matchedTextTokens.add(token)
+                    continue
+                }
+                if (descTokens.any { stemsMatch(token, it) }) {
+                    textWeight += 0.75f
+                    matchedTextTokens.add(token)
+                    continue
+                }
+                if (tagLabelTokens.any { stemsMatch(token, it) }) tagOnlyHits++
+            }
+        }
+        val n = plotTokens.size
+        val textTokenScore = if (n > 0) PLOT_TOKEN_SCORE_MAX * textWeight / n else 0f
+        val tagTokenScore = if (n > 0 && tagOnlyHits > 0) {
+            minOf(TAG_LABEL_TOKEN_SCORE_MAX, PLOT_TOKEN_SCORE_MAX * 0.25f * tagOnlyHits / n)
+        } else {
+            0f
+        }
+        val orderedPhrases = hitPhrases.sortedByDescending { it.second }.map { it.first }.distinct()
+        return PlotMatch(
+            score = phraseScore + textTokenScore + tagTokenScore,
+            hasTextMatch = phraseScore > 0f || matchedTextTokens.isNotEmpty(),
+            phrases = orderedPhrases,
+            textTokens = matchedTextTokens.distinct(),
+        )
+    }
+
+    private fun buildPlotPhrases(plan: AiSearchPlan, rawQuery: String): List<String> {
+        val out = ArrayList<String>()
+        fun add(raw: String) {
+            val norm = normalizeText(raw)
+            if (norm.length >= 3 && norm !in out) out.add(norm)
+        }
+        plan.plotKeywords.forEach(::add)
+        plan.queries.forEach(::add)
+        rawQuery.split(Regex("[.!?;\\n]+")).forEach { clause ->
+            val norm = normalizeText(clause)
+            if (norm.length in 3..160 && norm !in out) out.add(norm)
+        }
+        return out.take(10)
+    }
+
+    private fun buildPlotTokens(plan: AiSearchPlan, rawQuery: String): List<String> {
+        val out = ArrayList<String>(MAX_PLOT_TOKENS)
+        fun addFrom(text: String) {
+            for (token in tokenizePlotText(text)) {
+                if (out.size >= MAX_PLOT_TOKENS) return
+                if (out.none { stemsMatch(token, it) }) out.add(token)
+            }
+        }
+        plan.plotKeywords.forEach(::addFrom)
+        plan.queries.forEach(::addFrom)
+        addFrom(rawQuery)
+        return out
+    }
+
+    private fun tokenizePlotText(text: String): List<String> =
+        text.lowercase(Locale.ROOT)
+            .replace('ё', 'е')
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 && it.any { ch -> ch.isLetter() } && it !in PLOT_STOP_WORDS }
+
+    private fun meaningfulTitleTokens(normalized: String): Set<String> =
+        normalized.split(' ')
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.length >= 2 && it.any { ch -> ch.isLetter() } && it !in TITLE_STOP_WORDS }
+            .map { stemToken(it) }
+            .filter { it.length >= 2 && it !in TITLE_STOP_WORDS }
+            .toSet()
+
+    private fun containsPhrase(haystackNormalized: String, phraseNormalized: String): Boolean =
+        haystackNormalized == phraseNormalized ||
+            " $haystackNormalized ".contains(" $phraseNormalized ")
+
+    private fun stemsMatch(a: String, b: String): Boolean {
+        if (a == b) return true
+        val sa = stemToken(a)
+        val sb = stemToken(b)
+        if (sa == sb) return true
+        val minLen = minOf(sa.length, sb.length)
+        return minLen >= 4 && (sa.startsWith(sb) || sb.startsWith(sa))
+    }
+
+    /** Light Russian suffix stripper so «мужчин/мужчины», «система/системой», «мир/мире» compare equal. */
+    private fun stemToken(token: String): String {
+        if (token.length <= 3) return token
+        if (token.length == 4) {
+            return if (token.last() in CYRILLIC_ENDINGS_1) token.dropLast(1) else token
+        }
+        for (ending in RU_ENDINGS) {
+            if (token.endsWith(ending)) {
+                val remaining = token.length - ending.length
+                if (remaining >= 4 || (token.length <= 5 && remaining >= 3)) {
+                    return token.dropLast(ending.length)
+                }
+            }
+        }
+        return token
+    }
+
+    private fun buildLocalReason(
+        semanticTitleMatch: AiTitleCandidate?,
+        matchedHint: String?,
+        plotMatch: PlotMatch,
+        matchedLabels: List<String>,
+        rating: Float?,
+    ): String {
+        if (semanticTitleMatch != null) {
+            val work = semanticTitleMatch.title.trim().ifEmpty {
+                semanticTitleMatch.altTitles.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            }
+            val why = AiJson.collapseWhitespace(semanticTitleMatch.why)
+                .trim('"', '\'', '«', '»', '`', '“', '”')
+            val text = when {
+                work.isNotEmpty() && why.isNotEmpty() -> "Совпадает с «$work» — $why"
+                work.isNotEmpty() -> "Совпадает с «$work» из описания"
+                why.isNotEmpty() -> "Совпадает с описанием: $why"
+                else -> "Совпадает с произведением из описания"
+            }
+            return AiJson.truncate(text, REASON_MAX)
+        }
+        if (matchedHint != null) {
+            val cleanHint = AiJson.collapseWhitespace(matchedHint).trim('"', '\'', '«', '»', '`', '“', '”')
+            val tagsPart = if (matchedLabels.isNotEmpty()) " · Жанры: ${matchedLabels.take(2).joinToString(", ")}" else ""
+            val base = if (cleanHint.isNotEmpty()) {
+                "Совпадает с названием из запроса: «$cleanHint»"
+            } else {
+                "Совпадает с названием из запроса"
+            }
+            return AiJson.truncate(base + tagsPart, REASON_MAX)
+        }
+        if (plotMatch.hasTextMatch) {
+            val detail = when {
+                plotMatch.phrases.isNotEmpty() -> plotMatch.phrases.take(2).joinToString(", ") { "«$it»" }
+                plotMatch.textTokens.isNotEmpty() -> plotMatch.textTokens.take(3).joinToString(", ")
+                else -> ""
+            }
+            val tagsPart = if (matchedLabels.isNotEmpty()) " · Жанры: ${matchedLabels.take(2).joinToString(", ")}" else ""
+            val base = if (detail.isNotEmpty()) "Совпадает с описанием: $detail" else "Совпадает с описанием"
+            return AiJson.truncate(base + tagsPart, REASON_MAX)
+        }
+        if (matchedLabels.isNotEmpty()) return AiJson.truncate("Жанры: ${matchedLabels.take(2).joinToString(", ")}", REASON_MAX)
+        return AiJson.truncate(localReason(matchedLabels, titleMatched = false, rating = rating), REASON_MAX)
     }
 
     // ------------------------------------------------------------------ web ranking
@@ -353,10 +733,11 @@ object AiRanking {
             extraWeb.forEach { mention -> canonical.addAll(AiWebMappings.canonicalIdsForWebLabels(mention.tags, dict)) }
             val tagList = if (canonical.isNotEmpty()) canonical.toList() else title.tags.map { it.title }.filter { it.isNotBlank() }.take(4)
             val webLabels = extraWeb.map { it.siteLabel }.distinct()
-            val baseOrigin = when {
-                candidate.origin == AiOrigin.WEB_RESOLVED -> "web-resolved"
-                candidate.origin == AiOrigin.LIVE -> "live"
-                else -> "catalog"
+            val baseOrigin = when (candidate.origin) {
+                AiOrigin.AI_TITLE -> "ai-title"
+                AiOrigin.WEB_RESOLVED -> "web-resolved"
+                AiOrigin.LIVE -> "live"
+                AiOrigin.CATALOG -> "catalog"
             }
             val origin = baseOrigin + if (webLabels.isNotEmpty()) "+web" else ""
             for (t in listOf(title.title) + title.altTitles) {

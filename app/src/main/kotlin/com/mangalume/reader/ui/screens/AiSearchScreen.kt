@@ -86,6 +86,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,6 +103,7 @@ import com.mangalume.reader.ai.AiResultItem
 import com.mangalume.reader.ai.AiSearchPlan
 import com.mangalume.reader.ai.AiSearchState
 import com.mangalume.reader.ai.AiTagCatalog
+import com.mangalume.reader.ai.AiTitleCandidate
 import com.mangalume.reader.ai.AiWebTitle
 import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.TagInfo
@@ -119,9 +122,11 @@ import kotlinx.coroutines.delay
 
 private const val AI_INPUT_MAX = 700
 
-private data class AiExamplePrompt(val label: String, val prompt: String)
+internal data class AiExamplePrompt(val label: String, val prompt: String)
 
-private val AI_EXAMPLE_PROMPTS = listOf(
+/** Example chips: [label] is the short chip caption, [prompt] is the full description inserted into the field. */
+internal val AI_EXAMPLE_PROMPTS = listOf(
+    AiExamplePrompt("Мир без мужчин", "манга про то, как в мире почти не осталось мужчин"),
     AiExamplePrompt("Исекай с оружием", "манга про исекай с оружием, без гарема, атмосферная"),
     AiExamplePrompt("Ромком в школе", "лучшие романтические комедии в школе"),
     AiExamplePrompt("Психологическое выживание", "мрачная психологическая манга про выживание, не хоррор"),
@@ -129,11 +134,97 @@ private val AI_EXAMPLE_PROMPTS = listOf(
     AiExamplePrompt("Как Solo Leveling", "манга где гг попаданец и у него система, как Solo Leveling"),
 )
 
-private val AI_FALLBACK_SUGGESTIONS = listOf(
+internal val AI_FALLBACK_SUGGESTIONS = listOf(
+    "манга про то, как в мире почти не осталось мужчин",
     "манга про исекай с оружием",
     "лучшие романтические комедии в школе",
     "мрачная психологическая манга про выживание",
 )
+
+private const val AI_CANDIDATE_MAX = 4
+private const val AI_CANDIDATE_WHY_LINES = 2
+private const val AI_KEYWORD_MAX = 3
+private val AI_WS = Regex("\\s+")
+
+/** Pure display model for one recalled title candidate chip in the AI plan card. */
+internal data class AiTitleCandidateDisplay(
+    val primary: String,
+    val alt: String?,
+    val label: String,
+    val why: String?,
+)
+
+/**
+ * Formats recalled concrete works for the «ИИ понял запрос» card: trims/collapses whitespace, drops
+ * blank titles, dedupes by primary title (case-insensitive) and appends the first distinct alt title
+ * in parentheses. Keeps at most [max] candidates, preserving the model's relevance order.
+ */
+internal fun aiTitleCandidateDisplays(
+    candidates: List<AiTitleCandidate>,
+    max: Int = AI_CANDIDATE_MAX,
+): List<AiTitleCandidateDisplay> {
+    if (max <= 0) return emptyList()
+    val seen = HashSet<String>()
+    val out = ArrayList<AiTitleCandidateDisplay>()
+    for (raw in candidates) {
+        val primary = raw.title.trim().replace(AI_WS, " ")
+        if (primary.isEmpty()) continue
+        val key = primary.lowercase()
+        if (!seen.add(key)) continue
+        val alt = raw.altTitles.asSequence()
+            .map { it.trim().replace(AI_WS, " ") }
+            .firstOrNull { it.isNotEmpty() && it.lowercase() != key }
+        val why = raw.why.trim().replace(AI_WS, " ").takeIf { it.isNotEmpty() }
+        out.add(
+            AiTitleCandidateDisplay(
+                primary = primary,
+                alt = alt,
+                label = if (alt != null) "$primary ($alt)" else primary,
+                why = why,
+            )
+        )
+        if (out.size >= max) break
+    }
+    return out
+}
+
+private fun cleanAiChipText(raw: String): String =
+    raw.trim().replace(AI_WS, " ").trim('«', '»', '"', '\'', '“', '”').trim()
+
+/** Plot/premise phrase chips: cleaned, deduped against each other and [queries], capped at [max]. */
+internal fun plotKeywordChips(
+    plotKeywords: List<String>,
+    queries: List<String> = emptyList(),
+    max: Int = AI_KEYWORD_MAX,
+): List<String> {
+    if (max <= 0) return emptyList()
+    val seen = HashSet<String>()
+    queries.forEach { q -> cleanAiChipText(q).lowercase().takeIf { it.isNotEmpty() }?.let { seen.add(it) } }
+    val out = ArrayList<String>()
+    for (raw in plotKeywords) {
+        val text = cleanAiChipText(raw)
+        if (text.isEmpty()) continue
+        if (!seen.add(text.lowercase())) continue
+        out.add(text)
+        if (out.size >= max) break
+    }
+    return out
+}
+
+/** Header label above a result's ranking reason; keeps the web-resolved wording and tags AI-recalled works. */
+internal fun aiReasonLabel(origin: AiOrigin): String = when (origin) {
+    AiOrigin.AI_TITLE -> "Почему подходит · подбор ИИ"
+    AiOrigin.WEB_RESOLVED -> "Почему подходит · найден в сети"
+    else -> "Почему подходит"
+}
+
+/** One-line semantic hint shown under the progress stages while the AI is working. */
+internal fun aiProgressHint(phase: AiPhase): String? = when (phase) {
+    AiPhase.PLANNING -> "Вспоминаю конкретные произведения и ключевые фразы из описания…"
+    AiPhase.SEARCHING -> "Проверяю найденные произведения в каталоге, онлайн-источниках и в сети…"
+    AiPhase.RANKING -> "Оцениваю, насколько сюжет совпадает с описанием, а не только жанры…"
+    else -> null
+}
 
 /**
  * Prominent entry card shown in the regular Search tab (under the search bar).
@@ -192,7 +283,7 @@ fun AiSearchEntryCard(
                     )
                 }
                 Text(
-                    text = "Опишите сюжет словами — нейросеть подберёт тайтлы",
+                    text = "Опишите сюжет — ИИ найдёт конкретные произведения",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -274,7 +365,7 @@ fun AiSearchScreen(vm: AppViewModel) {
     Column(Modifier.fillMaxSize()) {
         MlTopHeader(
             title = "ИИ-поиск",
-            subtitle = "Умный подбор по описанию · агент с веб-поиском",
+            subtitle = "Поиск по описанию сюжета · агент с веб-поиском",
             onBack = vm::back,
             actions = {
                 CircleIconButton(
@@ -504,7 +595,7 @@ private fun AiHeroCard(
                         )
                     }
                     Text(
-                        text = "Опишите, что хотите почитать — ИИ подберёт тайтлы из каталога и источников",
+                        text = "Опишите сюжет словами — ИИ вспомнит похожие произведения и найдёт их в каталоге, источниках и в сети",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),
@@ -533,7 +624,7 @@ private fun AiHeroCard(
                         ) {
                             if (query.isEmpty()) {
                                 Text(
-                                    text = "Например: манга про исекай с оружием, без гарема, атмосферная",
+                                    text = "Например: манга про то, как в мире почти не осталось мужчин",
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                 )
@@ -571,13 +662,17 @@ private fun AiHeroCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 ChipFlow {
-                    AI_EXAMPLE_PROMPTS.forEach { example ->
+                    AI_EXAMPLE_PROMPTS.forEachIndexed { index, example ->
+                        val featured = index == 0
                         Pill(
                             text = example.label,
-                            leadingIcon = Icons.Rounded.TipsAndUpdates,
-                            containerColor = Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier.semantics {
+                                contentDescription = "Пример запроса: ${example.label} — ${example.prompt}"
+                            },
+                            leadingIcon = if (featured) Icons.Rounded.AutoAwesome else Icons.Rounded.TipsAndUpdates,
+                            containerColor = if (featured) Ml.Lavender.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.08f),
                             contentColor = MaterialTheme.colorScheme.onSurface,
-                            borderColor = Ml.Lavender.copy(alpha = 0.25f),
+                            borderColor = if (featured) Ml.Lavender.copy(alpha = 0.55f) else Ml.Lavender.copy(alpha = 0.25f),
                             onClick = { onQueryChange(example.prompt) },
                             textStyle = MaterialTheme.typography.labelMedium,
                         )
@@ -734,24 +829,24 @@ private fun AiHowItWorksCard(webEnabled: Boolean, adultEnabled: Boolean) {
             AiHowRow(
                 icon = Icons.Rounded.Psychology,
                 tint = Ml.Lavender,
-                title = "1. Понимает запрос",
-                text = "Выделяет жанры, настроение, сеттинг и ключевые слова, учитывает пожелания вроде «без гарема».",
+                title = "1. Понимает сюжет",
+                text = "Вспоминает конкретные произведения и ключевые фразы из описания, учитывает жанры, настроение и пожелания вроде «без гарема».",
             )
             AiHowRow(
                 icon = Icons.Rounded.TravelExplore,
                 tint = Ml.Mint,
-                title = "2. Ищет везде",
+                title = "2. Проверяет везде",
                 text = if (webEnabled) {
-                    "Мгновенно смотрит каталог, опрашивает онлайн-источники и параллельно ищет в сети: AniList, Shikimori, Википедия, поисковики."
+                    "Ищет эти произведения и фразы в каталоге, онлайн-источниках и в сети: AniList, Shikimori, Википедия, поисковики."
                 } else {
-                    "Мгновенно смотрит каталог и опрашивает онлайн-источники. Веб-поиск можно включить в настройках ИИ."
+                    "Ищет эти произведения и фразы в каталоге и онлайн-источниках. Веб-поиск можно включить в настройках ИИ."
                 },
             )
             AiHowRow(
                 icon = Icons.Rounded.AutoAwesome,
                 tint = Ml.Amber,
                 title = "3. Подбирает и объясняет",
-                text = "Ранжирует совпадения и коротко объясняет, почему каждый тайтл подходит. " +
+                text = "Оценивает сюжет, а не только жанры, и коротко объясняет, почему каждый тайтл подходит. " +
                     if (adultEnabled) "Режим 18+ сейчас включён." else "Контент 18+ и лишние языки исключены.",
             )
         }
@@ -874,6 +969,14 @@ private fun AiThinkingCard(
                 AiStageChip(2, "Подбираю лучшее", state.stageIndex)
             }
 
+            aiProgressHint(state.phase)?.let { hint ->
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             state.plan?.let { plan ->
                 AiPlanChips(plan = plan, tagLabels = tagLabels, showQueries = true)
             }
@@ -950,43 +1053,123 @@ private fun AiPlanChips(
     tagLabels: Map<String, String>,
     showQueries: Boolean,
 ) {
-    ChipFlow {
-        plan.includeTags.forEach { id ->
-            Pill(
-                text = tagLabels[id] ?: id,
-                leadingIcon = Icons.Rounded.Check,
-                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                textStyle = MaterialTheme.typography.labelSmall,
+    val candidates = remember(plan.titleCandidates) { aiTitleCandidateDisplays(plan.titleCandidates) }
+    val keywords = remember(plan.plotKeywords, plan.queries) { plotKeywordChips(plan.plotKeywords, plan.queries) }
+    val hasTags = plan.includeTags.isNotEmpty() || plan.excludeTags.isNotEmpty()
+    val hasPhrases = showQueries && (plan.queries.isNotEmpty() || keywords.isNotEmpty())
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (candidates.isNotEmpty()) {
+            AiTitleCandidatesBlock(candidates)
+        }
+        if (hasTags) {
+            ChipFlow {
+                plan.includeTags.forEach { id ->
+                    Pill(
+                        text = tagLabels[id] ?: id,
+                        leadingIcon = Icons.Rounded.Check,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        textStyle = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                if (plan.includeTags.size >= 2 && plan.tagMode == "any") {
+                    Pill(
+                        text = "любой из жанров",
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        textStyle = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                plan.excludeTags.forEach { id ->
+                    Pill(
+                        text = "Без: ${tagLabels[id] ?: id}",
+                        leadingIcon = Icons.Rounded.RemoveCircleOutline,
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        textStyle = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+        if (hasPhrases) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    text = "Поисковые фразы",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ChipFlow {
+                    plan.queries.forEach { q ->
+                        Pill(
+                            text = "«$q»",
+                            leadingIcon = Icons.Rounded.Search,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    keywords.forEach { keyword ->
+                        Pill(
+                            text = keyword,
+                            leadingIcon = Icons.Rounded.TipsAndUpdates,
+                            containerColor = Ml.Mint.copy(alpha = 0.10f),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            borderColor = Ml.Mint.copy(alpha = 0.28f),
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact «ИИ вспомнил похожие произведения» block: primary title + first alt title in parentheses.
+ * [why] is rendered as a tiny secondary line for the top candidates and as a content description for the rest.
+ */
+@Composable
+private fun AiTitleCandidatesBlock(candidates: List<AiTitleCandidateDisplay>) {
+    val inlineWhy = remember(candidates) { candidates.filter { it.why != null }.take(AI_CANDIDATE_WHY_LINES) }
+    val inlineKeys = remember(inlineWhy) { inlineWhy.map { it.primary }.toSet() }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Ml.Mint, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = "ИИ вспомнил похожие произведения",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold,
             )
         }
-        if (plan.includeTags.size >= 2 && plan.tagMode == "any") {
-            Pill(
-                text = "любой из жанров",
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                textStyle = MaterialTheme.typography.labelSmall,
-            )
-        }
-        plan.excludeTags.forEach { id ->
-            Pill(
-                text = "Без: ${tagLabels[id] ?: id}",
-                leadingIcon = Icons.Rounded.RemoveCircleOutline,
-                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                textStyle = MaterialTheme.typography.labelSmall,
-            )
-        }
-        if (showQueries) {
-            plan.queries.forEach { q ->
+        ChipFlow {
+            candidates.forEachIndexed { index, candidate ->
+                val chipModifier = if (candidate.why != null && candidate.primary !in inlineKeys) {
+                    Modifier.semantics { contentDescription = "${candidate.label}. ${candidate.why}" }
+                } else {
+                    Modifier
+                }
                 Pill(
-                    text = "«$q»",
-                    leadingIcon = Icons.Rounded.Search,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    text = candidate.label,
+                    modifier = chipModifier,
+                    leadingIcon = if (index == 0) Icons.Rounded.AutoAwesome else null,
+                    containerColor = Ml.Mint.copy(alpha = if (index == 0) 0.16f else 0.08f),
                     contentColor = MaterialTheme.colorScheme.onSurface,
+                    borderColor = Ml.Mint.copy(alpha = if (index == 0) 0.38f else 0.22f),
                     textStyle = MaterialTheme.typography.labelSmall,
                 )
             }
+        }
+        inlineWhy.forEach { candidate ->
+            val why = candidate.why ?: return@forEach
+            Text(
+                text = "${candidate.primary} — $why",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1047,7 +1230,7 @@ private fun AiSummaryCard(
                     }
                     Text(
                         text = plan?.explanation?.takeIf { it.isNotBlank() }
-                            ?: "Подбираю тайтлы по вашему описанию.",
+                            ?: "Подбираю произведения, подходящие по сюжету.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),
@@ -1225,9 +1408,20 @@ private fun AiResultCard(
                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Ml.Lavender, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    text = if (item.origin == AiOrigin.WEB_RESOLVED) "Почему подходит · найден в сети" else "Почему подходит",
+                    text = aiReasonLabel(item.origin),
                     style = MaterialTheme.typography.labelSmall,
                     color = Ml.Lavender,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (item.origin == AiOrigin.AI_TITLE) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "Точное совпадение с описанием",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Ml.Mint,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1382,8 +1576,14 @@ private fun AiEmptyState(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "ИИ не нашёл подходящих тайтлов. Попробуйте описать запрос иначе, добавить детали или убрать лишние ограничения.",
+                text = "ИИ не нашёл подходящих тайтлов. Опишите сюжет подробнее — героев, завязку, мир — или уберите ограничения вроде «без …».",
                 style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Например: «манга про мир, где почти не осталось мужчин».",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
@@ -1442,6 +1642,7 @@ private fun AiEmptyState(
 
 private fun aiResultSubtitle(state: AiSearchState): String {
     val parts = ArrayList<String>()
+    if (!state.plan?.titleCandidates.isNullOrEmpty()) parts.add("подбор по сюжету")
     if (state.liveFound > 0) parts.add("онлайн-источники: ${state.liveFound}")
     if (state.web.used) parts.add("сеть: ${state.web.providers.joinToString(", ")}")
     else if (state.web.unavailable) parts.add("сеть недоступна")
@@ -1518,6 +1719,12 @@ private fun AiErrorCard(
                     Text(
                         text = state.error ?: "Неизвестная ошибка. Попробуйте ещё раз.",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    Text(
+                        text = "Совет: опишите героев и завязку сюжета подробнее или уберите ограничения вроде «без …».",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp),
                     )

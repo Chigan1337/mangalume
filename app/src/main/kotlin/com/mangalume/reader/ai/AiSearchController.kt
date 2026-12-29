@@ -325,6 +325,10 @@ class AiSearchController(
             if (!isCurrent(id)) return
 
             val adultSourceIds = if (adultAllowed) emptySet() else loadAdultSourceIds()
+            // Concrete works recalled by the LLM: up to 12 search names for the top 6 candidates, plus all
+            // known names of the same candidates used to fuzzy-match resolved catalog/source/web titles.
+            val titleQueries = candidateSearchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_NAMES)
+            val titleMatchNames = candidateMatchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_MATCH_NAMES)
 
             // Instant plan publish: UI shows parsed criteria while catalog/live/web run concurrently.
             _state.update { s ->
@@ -355,6 +359,8 @@ class AiSearchController(
                 }
             }
             fun poolSnapshot(): List<LocalCandidate> = synchronized(poolLock) { pool.values.toList() }
+            fun originFor(title: TitleDto, fallback: AiOrigin): AiOrigin =
+                if (titleMatchNames.isNotEmpty() && titleMatchesAnyName(title, titleMatchNames)) AiOrigin.AI_TITLE else fallback
 
             val publishLock = Mutex()
             val liveTotal = AtomicInteger(0)
@@ -384,14 +390,41 @@ class AiSearchController(
 
             val webEnabled = config.webSearchEnabled
             coroutineScope {
-                val webDeferred = async {
-                    if (!webEnabled) return@async null
+                // PRIMARY stage: resolve the concrete works recalled by the LLM (titleCandidates).
+                // Live resolution starts first so its searches get the parser pool ahead of the broad fan-out.
+                val titleLiveDeferred = async {
+                    if (titleQueries.isEmpty()) return@async emptyList()
                     try {
-                        webResearcher.research(rawQuery, plan, adultAllowed, language)
+                        resolveTitleCandidatesLive(
+                            id = id,
+                            names = liveResolutionNames(plan.titleCandidates, language, AI_TITLE_LIVE_NAMES),
+                            matchNames = titleMatchNames,
+                            adultAllowed = adultAllowed,
+                            language = language,
+                            adultSourceIds = adultSourceIds,
+                        )
                     } catch (c: CancellationException) {
                         throw c
                     } catch (_: Throwable) {
-                        WebSearchOutcome()
+                        emptyList()
+                    }
+                }
+                val titleCatalogDeferred = async {
+                    if (titleQueries.isEmpty()) return@async emptyList()
+                    try {
+                        resolveTitleCandidatesCatalog(
+                            id = id,
+                            plan = plan,
+                            names = titleQueries,
+                            matchNames = titleMatchNames,
+                            adultAllowed = adultAllowed,
+                            language = language,
+                            adultSourceIds = adultSourceIds,
+                        )
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        emptyList()
                     }
                 }
                 val liveDeferred = async {
@@ -405,16 +438,38 @@ class AiSearchController(
                         liveTotal = liveTotal,
                         liveFound = liveFound,
                         onSourceFound = { found ->
-                            addToPool(found.map { it to AiOrigin.LIVE })
+                            addToPool(found.map { it to originFor(it, AiOrigin.LIVE) })
                             publishProvisional()
                         },
                     )
                 }
+                val webDeferred = async {
+                    if (!webEnabled) return@async null
+                    try {
+                        webResearcher.research(rawQuery, plan, adultAllowed, language)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        WebSearchOutcome()
+                    }
+                }
 
                 // Local catalog is instant: run it on this coroutine, then publish immediately.
-                val catalog = runCatalogStage(id, rawQuery, plan, adultAllowed, language, tags, adultSourceIds)
-                addToPool(catalog.map { it to AiOrigin.CATALOG })
+                val catalog = runCatalogStage(id, rawQuery, plan, adultAllowed, language, adultSourceIds)
+                addToPool(catalog.map { it to originFor(it, AiOrigin.CATALOG) })
                 publishProvisional()
+
+                // Publish exact-work resolutions as soon as they arrive (catalog: ~ms, live: <= 5 s budget).
+                val resolvedCatalog = titleCatalogDeferred.await()
+                if (resolvedCatalog.isNotEmpty() && isCurrent(id)) {
+                    addToPool(resolvedCatalog)
+                    publishProvisional()
+                }
+                val resolvedLive = titleLiveDeferred.await()
+                if (resolvedLive.isNotEmpty() && isCurrent(id)) {
+                    addToPool(resolvedLive)
+                    publishProvisional()
+                }
 
                 // The live fan-out is bounded (one wave, 8 sources, 4.5 s per source, 7 s budget).
                 liveDeferred.await()
@@ -445,6 +500,9 @@ class AiSearchController(
                     val poolNow = poolSnapshot()
                     val unresolved = rankedWebAll.filter { ranked ->
                         ranked.mention.kind == WebMentionKind.TITLE && matchMentionToPool(ranked.mention, poolNow) == null
+                    }.sortedByDescending { ranked ->
+                        // Exact works recalled by the LLM are resolved against sources first (stable sort).
+                        titleMatchNames.isNotEmpty() && mentionMatchesAnyName(ranked.mention, titleMatchNames)
                     }
                     if (unresolved.isNotEmpty()) {
                         val resolved = resolveWebMentions(
@@ -455,7 +513,16 @@ class AiSearchController(
                             adultSourceIds = adultSourceIds,
                         )
                         if (resolved.isNotEmpty() && isCurrent(id)) {
-                            addToPool(resolved.map { (title, _) -> title to AiOrigin.WEB_RESOLVED })
+                            addToPool(
+                                resolved.map { (title, mention) ->
+                                    val origin = if (titleMatchNames.isNotEmpty() && mentionMatchesAnyName(mention, titleMatchNames)) {
+                                        AiOrigin.AI_TITLE
+                                    } else {
+                                        originFor(title, AiOrigin.WEB_RESOLVED)
+                                    }
+                                    title to origin
+                                }
+                            )
                             publishProvisional()
                         }
                     }
@@ -463,6 +530,9 @@ class AiSearchController(
 
                 // Final local ranking over catalog + live + web-resolved titles.
                 val rankedLocal = AiRanking.rankLocalTitles(poolSnapshot(), plan, rawQuery, tags)
+                // Guarantee that every AI_TITLE match (up to 12) reaches synthesis and the fallback list,
+                // then fill the rest with top-ranked local candidates.
+                val rankedForSynthesis = prioritizeAiTitleMatches(rankedLocal, AI_TITLE_LLM_ENSURE)
                 val matchedWebByLocalKey = HashMap<String, MutableList<WebMention>>()
                 val matchedLocalByMentionId = HashMap<String, String>()
                 for (mention in mentions) {
@@ -472,11 +542,15 @@ class AiSearchController(
                         matchedWebByLocalKey.getOrPut(local.title.key) { ArrayList() }.add(mention)
                     }
                 }
-                val unmatchedStructured = rankedWebAll.filter { ranked ->
+                val unmatchedStructuredRaw = rankedWebAll.filter { ranked ->
                     ranked.mention.kind == WebMentionKind.TITLE && ranked.mention.id !in matchedLocalByMentionId
                 }
+                // Web mentions that are exact recalled works come first (stable), so they always reach the
+                // synthesis candidate list and the «Из сети» fallback.
+                val unmatchedStructured = if (titleMatchNames.isEmpty()) unmatchedStructuredRaw
+                else unmatchedStructuredRaw.sortedByDescending { mentionMatchesAnyName(it.mention, titleMatchNames) }
                 val llmCandidates = AiRanking.buildLlmCandidates(
-                    local = rankedLocal,
+                    local = rankedForSynthesis,
                     webStructured = unmatchedStructured,
                     matchedWebByLocalKey = matchedWebByLocalKey,
                     tags = tags,
@@ -485,7 +559,7 @@ class AiSearchController(
                 val validIds = llmCandidates.map { it.id }.toSet()
 
                 // Publish refined provisional list (includes web-resolved titles) and switch to "Подбираю лучшее…".
-                val provisional = rankToResultItems(rankedLocal.take(AiRanking.MAX_LOCAL_RESULTS))
+                val provisional = rankToResultItems(rankedForSynthesis.take(AiRanking.MAX_LOCAL_RESULTS))
                 _state.update { s ->
                     if (!isCurrent(id)) s
                     else s.copy(
@@ -534,7 +608,7 @@ class AiSearchController(
                         }
                     }
                     val ratingsDeferred = async {
-                        loadRatings(rankedLocal.take(40).map { it.title })
+                        loadRatings(rankedForSynthesis.take(40).map { it.title })
                     }
                     ranking = rankDeferred.await()
                     ratings = ratingsDeferred.await()
@@ -542,7 +616,7 @@ class AiSearchController(
                 if (!isCurrent(id)) return@coroutineScope
 
                 val selection = AiRanking.assembleFinalResults(
-                    rankedLocal = rankedLocal,
+                    rankedLocal = rankedForSynthesis,
                     rankedWeb = unmatchedStructured,
                     ranking = ranking,
                     maxLocal = AiRanking.MAX_LOCAL_RESULTS,
@@ -600,28 +674,211 @@ class AiSearchController(
 
     // ------------------------------------------------------------------ stage B helpers
 
+    /**
+     * Resolves the LLM's recalled concrete works against the local catalog: one include-tag-free FTS query
+     * per candidate name (up to 12, NO includeTags). Hits fuzzy-matching a candidate become [AiOrigin.AI_TITLE];
+     * other hits are kept as ordinary [AiOrigin.CATALOG] candidates. Never throws for core errors.
+     */
+    private suspend fun resolveTitleCandidatesCatalog(
+        id: Long,
+        plan: AiSearchPlan,
+        names: List<String>,
+        matchNames: List<String>,
+        adultAllowed: Boolean,
+        language: String,
+        adultSourceIds: Set<String>,
+    ): List<Pair<TitleDto, AiOrigin>> {
+        if (names.isEmpty() || !isCurrent(id)) return emptyList()
+        val filter = FilterDto(excludeTags = plan.excludeTags.distinct(), sort = "relevance")
+        val collected = LinkedHashMap<String, Pair<TitleDto, AiOrigin>>()
+        for (name in names) {
+            if (!isCurrent(id)) break
+            val response = try {
+                withContext(Dispatchers.IO) {
+                    core.catalogSearch(
+                        query = name,
+                        filter = filter,
+                        limit = CATALOG_TITLE_LIMIT,
+                        offset = 0,
+                        includeAdult = adultAllowed,
+                    )
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                null
+            }
+            response?.items?.forEach { title ->
+                if (title.key.isBlank() || !isTitleVisible(title, adultAllowed, adultSourceIds)) return@forEach
+                val origin = if (matchNames.isNotEmpty() && titleMatchesAnyName(title, matchNames)) {
+                    AiOrigin.AI_TITLE
+                } else {
+                    AiOrigin.CATALOG
+                }
+                val prev = collected[title.key]
+                if (prev == null || originPriority(origin) > originPriority(prev.second)) {
+                    collected[title.key] = title to origin
+                }
+            }
+        }
+        if (collected.isEmpty()) return emptyList()
+        // Respect content-language separation, exactly like regular catalog search.
+        val srcState = sources.state.value
+        if (!srcState.loaded) return collected.values.toList()
+        val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
+        val strict = LanguagePreferences.searchSettings(prefs).strict
+        val languageKeys = titlesMatchingLanguage(collected.values.map { it.first }, localeOf, language, strict)
+            .map { it.key }
+            .toSet()
+        return collected.values.filter { it.first.key in languageKeys }
+    }
+
+    /**
+     * Resolves the top 2-3 candidate names against up to 6 enabled visible healthy sources (pinned first),
+     * using plain text search without tag filters. Only titles fuzzy-matching a candidate work are returned,
+     * always marked [AiOrigin.AI_TITLE]. Failures/timeouts are skipped silently (no health penalties).
+     */
+    private suspend fun resolveTitleCandidatesLive(
+        id: Long,
+        names: List<String>,
+        matchNames: List<String>,
+        adultAllowed: Boolean,
+        language: String,
+        adultSourceIds: Set<String>,
+    ): List<Pair<TitleDto, AiOrigin>> = coroutineScope {
+        val queries = names.take(AI_TITLE_LIVE_NAMES).map { it.trim().take(80) }.filter { it.isNotBlank() }
+        if (queries.isEmpty() || !isCurrent(id)) return@coroutineScope emptyList()
+        if (!sources.state.value.loaded) {
+            withTimeoutOrNull(SOURCES_WAIT_MS) { sources.state.first { it.loaded || it.error != null } }
+        }
+        if (!isCurrent(id)) return@coroutineScope emptyList()
+        val srcState = sources.state.value
+        if (!srcState.loaded || srcState.error != null) return@coroutineScope emptyList()
+        val strict = LanguagePreferences.searchSettings(prefs).strict
+        val selected = selectSourcesForSearch(
+            candidates = srcState.enabledVisible(adultAllowed).filter { sourceMatchesLanguage(it.locale, language, strict) },
+            pinnedIds = srcState.pinnedIds,
+            scope = SearchScope.ALL,
+            isSearchable = { healthStore.isSearchable(it) },
+        ).attempted
+            .filter { it.id in srcState.enabledIds && !it.isBroken && healthStore.isSearchable(it.id) }
+            .sortedBy { if (it.id in srcState.pinnedIds) 0 else 1 }
+            .take(AI_TITLE_LIVE_SOURCES)
+        if (selected.isEmpty()) return@coroutineScope emptyList()
+        val found = ConcurrentHashMap<String, TitleDto>()
+        val permits = Semaphore(AI_TITLE_LIVE_CONCURRENCY)
+        val jobs = ArrayList<Job>()
+        // Name-major order: the primary candidate name hits every selected source in the first wave.
+        for (name in queries) {
+            for (src in selected) {
+                jobs.add(
+                    launch {
+                        if (!isCurrent(id)) return@launch
+                        permits.withPermit {
+                            if (!isCurrent(id)) return@withPermit
+                            val page = try {
+                                withTimeoutOrNull(AI_TITLE_LIVE_PER_CALL_MS) {
+                                    withContext(Dispatchers.IO) {
+                                        facade.search(src.id, name, null, 0)
+                                    }
+                                }
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (_: Throwable) {
+                                null
+                            } ?: return@withPermit
+                            page.titles.forEach { title ->
+                                if (title.key.isNotBlank() &&
+                                    isTitleVisible(title, adultAllowed, adultSourceIds) &&
+                                    titleMatchesAnyName(title, matchNames)
+                                ) {
+                                    found.putIfAbsent(title.key, title)
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }
+        withTimeoutOrNull(AI_TITLE_LIVE_BUDGET_MS) { jobs.joinAll() }
+        jobs.forEach { if (it.isActive) runCatching { it.cancel() } }
+        found.values.map { it to AiOrigin.AI_TITLE }
+    }
+
+    /** Deduped, sanitized search terms (normalized key ignores case/punctuation/ё), capped at [max] terms. */
+    private fun dedupeSearchTerms(raw: List<String>, max: Int, maxLen: Int = 120): List<String> {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (item in raw) {
+            val clean = AiIntentParser.sanitizeSearchQuery(item, maxLen)
+            if (clean.isEmpty()) continue
+            val key = normalizeWebTitle(clean)
+            if (key.isNotEmpty() && seen.add(key)) out.add(clean)
+            if (out.size >= max) break
+        }
+        return out
+    }
+
+    /**
+     * Semantic live queries, most specific first: primary title of the top recalled work, then plot
+     * keywords, then plan queries (raw query only as a last resort). Capped at 2.
+     */
+    private fun semanticLiveQueries(plan: AiSearchPlan, rawQuery: String): List<String> {
+        val raw = ArrayList<String>()
+        plan.titleCandidates.firstOrNull { it.title.isNotBlank() }?.title?.let { raw.add(it) }
+        raw.addAll(plan.plotKeywords)
+        raw.addAll(plan.queries)
+        val out = dedupeSearchTerms(raw, max = 2, maxLen = 80).toMutableList()
+        if (out.isEmpty()) {
+            val fallback = AiIntentParser.sanitizeSearchQuery(rawQuery, 80)
+            if (fallback.isNotBlank()) out.add(fallback)
+        }
+        return out
+    }
+
+    /**
+     * Reorders ranked local candidates so up to [maxAiTitles] [AiOrigin.AI_TITLE] matches come first,
+     * followed by the remaining candidates in their ranked order (stable, no duplicates).
+     */
+    private fun prioritizeAiTitleMatches(ranked: List<RankedLocal>, maxAiTitles: Int): List<RankedLocal> {
+        if (ranked.size <= 1 || maxAiTitles <= 0) return ranked
+        val aiTitles = ranked.asSequence()
+            .filter { it.origin == AiOrigin.AI_TITLE }
+            .take(maxAiTitles)
+            .toList()
+        if (aiTitles.isEmpty() || aiTitles.size == ranked.size) return ranked
+        val aiKeys = aiTitles.map { it.title.key }.toHashSet()
+        return aiTitles + ranked.filter { it.title.key !in aiKeys }
+    }
+
+    /**
+     * Secondary semantic catalog retrieval:
+     *  Pass 1 (unconditional): FTS over title-candidate names (so recalled works are never crowded out);
+     *  Pass 2: FTS over plot keywords + plan queries/title hints/keywords, with excludeTags only (includeTags
+     *          must not block semantic matches; ranking scores tags separately);
+     *  Pass 3: popular tag browse fallback only when semantic/title recall is tiny (< 6).
+     */
     private suspend fun runCatalogStage(
         id: Long,
         rawQuery: String,
         plan: AiSearchPlan,
         adultAllowed: Boolean,
         language: String,
-        tags: List<TagInfo>,
         adultSourceIds: Set<String>,
     ): List<TitleDto> {
-        val terms = AiIntentParser.catalogSearchTerms(plan, rawQuery)
-        val filter = AiIntentParser.filterForPlan(plan, adultAllowed)
         val collected = LinkedHashMap<String, TitleDto>()
+        // FTS passes apply only excludeTags + relevance; includeTags are applied by ranking, not by filtering.
+        val ftsFilter = FilterDto(excludeTags = plan.excludeTags.distinct(), sort = "relevance")
 
-        suspend fun runTerms(termFilter: FilterDto, maxTerms: Int) {
-            for (term in terms.take(maxTerms)) {
+        suspend fun runFts(terms: List<String>, limit: Int) {
+            for (term in terms) {
                 if (!isCurrent(id)) return
                 val response = try {
                     withContext(Dispatchers.IO) {
                         core.catalogSearch(
                             query = term,
-                            filter = termFilter,
-                            limit = CATALOG_PAGE_LIMIT,
+                            filter = ftsFilter,
+                            limit = limit,
                             offset = 0,
                             includeAdult = adultAllowed,
                         )
@@ -639,21 +896,24 @@ class AiSearchController(
             }
         }
 
-        // Pass 1: strict plan filter (include tags + exclude tags) for all terms.
-        runTerms(filter, terms.size)
-        // Pass 2: FTS query matches without requiring every include tag (ranking applies the tags).
-        if (collected.size < 24) {
-            runTerms(
-                filter.copy(includeTags = emptyList(), tagMode = "all", sort = "relevance"),
-                terms.size,
-            )
-        }
-        // Pass 3: browse popular titles matching the top include tags if FTS recall is still tiny.
-        if (collected.size < 12 && plan.includeTags.isNotEmpty() && isCurrent(id)) {
-            val browseFilter = filter.copy(
+        // Pass 1: title candidates recalled by the LLM — always runs first, regardless of pool size.
+        val titleTerms = candidateSearchNames(plan.titleCandidates, AI_TITLE_MAX_CANDIDATES, AI_TITLE_MAX_NAMES)
+        runFts(titleTerms, CATALOG_TITLE_LIMIT)
+
+        // Pass 2: plot keywords + plan queries / title hints / extracted keywords (semantic FTS).
+        val semanticTerms = dedupeSearchTerms(
+            plan.plotKeywords + AiIntentParser.catalogSearchTerms(plan, rawQuery),
+            max = AI_SEMANTIC_TERMS_MAX,
+        )
+        runFts(semanticTerms, CATALOG_PAGE_LIMIT)
+
+        // Pass 3: tag-based browse fallback, only when title + semantic FTS recall is still tiny.
+        if (collected.size < AI_TAG_FALLBACK_THRESHOLD && plan.includeTags.isNotEmpty() && isCurrent(id)) {
+            val browseFilter = FilterDto(
                 includeTags = plan.includeTags.take(3),
+                excludeTags = plan.excludeTags.distinct(),
                 tagMode = "any",
-                sort = if (plan.sort == "relevance") "rating" else plan.sort,
+                sort = if (plan.sort == "relevance") "rating" else AiIntentParser.normalizeSort(plan.sort),
             )
             val response = try {
                 withContext(Dispatchers.IO) {
@@ -708,7 +968,8 @@ class AiSearchController(
         )
         val attempted = selection.attempted.take(AI_LIVE_SOURCES)
         liveTotal.set(attempted.size)
-        val query = (plan.queries.firstOrNull() ?: rawQuery).trim().take(80)
+        // One semantic query per source: top recalled work's title, else plot keywords, else plan queries.
+        val query = semanticLiveQueries(plan, rawQuery).firstOrNull().orEmpty().trim().take(80)
         if (attempted.isEmpty() || query.isBlank()) return 0
         val nativeFilter = NativeFilterRequest(query = query, sort = "relevance")
         val nextIndex = AtomicInteger(0)
@@ -812,7 +1073,8 @@ class AiSearchController(
                             } ?: return@withPermit
                             val match = page.titles.firstOrNull { title ->
                                 title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds) &&
-                                    AiRanking.titlesLikelySame(listOf(title.title) + title.altTitles, mention.allTitles)
+                                    (AiRanking.titlesLikelySame(listOf(title.title) + title.altTitles, mention.allTitles) ||
+                                        titleMatchesAnyName(title, mention.allTitles))
                             }
                             if (match != null) found.putIfAbsent(mention.id, match)
                         }
@@ -916,6 +1178,7 @@ class AiSearchController(
         adultAllowed || (!title.isAdultContent() && title.sourceId !in adultSourceIds && !sources.isAdultSource(title.sourceId))
 
     private fun originPriority(origin: AiOrigin): Int = when (origin) {
+        AiOrigin.AI_TITLE -> 4
         AiOrigin.CATALOG -> 3
         AiOrigin.LIVE -> 2
         AiOrigin.WEB_RESOLVED -> 1
@@ -944,13 +1207,31 @@ class AiSearchController(
     }
 
     companion object {
-        const val PLAN_TIMEOUT_MS: Long = 25_000L
+        // The gateway counts reasoning tokens inside max_tokens: high-effort plans need ~4.2k completion
+        // tokens (3.9k reasoning + JSON), so 8000 avoids finish_reason="length" with empty content.
+        const val PLAN_TIMEOUT_MS: Long = 30_000L
         const val RANKING_TIMEOUT_MS: Long = 20_000L
-        const val PLAN_MAX_TOKENS: Int = 3000
-        const val RANKING_MAX_TOKENS: Int = 3600
+        const val PLAN_MAX_TOKENS: Int = 8000
+        const val RANKING_MAX_TOKENS: Int = 6500
 
         const val CATALOG_PAGE_LIMIT: Int = 60
         const val CATALOG_BROWSE_LIMIT: Int = 60
+
+        /** LLM title-candidate resolution: up to 6 candidates, 12 search names, 30 catalog hits per name. */
+        const val CATALOG_TITLE_LIMIT: Int = 30
+        const val AI_TITLE_MAX_CANDIDATES: Int = 6
+        const val AI_TITLE_MAX_NAMES: Int = 12
+        const val AI_TITLE_MAX_MATCH_NAMES: Int = 24
+        const val AI_SEMANTIC_TERMS_MAX: Int = 12
+        const val AI_TAG_FALLBACK_THRESHOLD: Int = 6
+        const val AI_TITLE_LLM_ENSURE: Int = 12
+
+        /** Live resolution of LLM title candidates: 3 names x up to 6 sources, 6 concurrent, 3.5 s/call, 5 s budget. */
+        const val AI_TITLE_LIVE_SOURCES: Int = 6
+        const val AI_TITLE_LIVE_NAMES: Int = 3
+        const val AI_TITLE_LIVE_CONCURRENCY: Int = 6
+        const val AI_TITLE_LIVE_PER_CALL_MS: Long = 3_500L
+        const val AI_TITLE_LIVE_BUDGET_MS: Long = 5_000L
 
         /** Live fan-out: one wave of 8 sources, 4.5 s per source, 7 s overall budget. */
         const val AI_LIVE_SOURCES: Int = 8

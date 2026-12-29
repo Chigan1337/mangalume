@@ -151,6 +151,8 @@ fun SearchScreen(vm: AppViewModel) {
     var saveDialogOpen by rememberSaveable { mutableStateOf(false) }
     var hubOpen by rememberSaveable { mutableStateOf(false) }
     var sourcesExpanded by rememberSaveable { mutableStateOf(false) }
+    // Scope chips + active filter chips can be collapsed into a one-line summary to give results more room.
+    var controlsCollapsed by rememberSaveable { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val gridState = rememberLazyGridState()
 
@@ -197,7 +199,11 @@ fun SearchScreen(vm: AppViewModel) {
     LaunchedEffect(Unit) { vm.onSearchTabEnter() }
     LaunchedEffect(state.requestId) {
         if (state.requestId != 0L) {
+            // Every new search compacts the controls area automatically; the summary bar expands it back.
+            controlsCollapsed = true
             runCatching { gridState.scrollToItem(0) }
+        } else {
+            controlsCollapsed = false
         }
     }
     // v0.3.0: one batched ratings.aggregate call per results update (failures are silent).
@@ -276,20 +282,66 @@ fun SearchScreen(vm: AppViewModel) {
             }
         }
 
-        // -------------------------------------------------- Prominent AI search entry
-        AiSearchEntryCard(
-            onClick = vm::openAiSearch,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(top = 10.dp),
-        )
+        // ------------------------------------------- Collapsible controls summary bar
+        // The AI search entry lives in the header sparkle button only (no big card here anymore).
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable { controlsCollapsed = !controlsCollapsed },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = buildString {
+                            append(if (scope == SearchScope.PINNED) "Закреплённые ($pinnedCount)" else "Все проверенные ($enabledCount)")
+                            val activeFilters = filter.activeCount()
+                            if (activeFilters > 0) append(" · фильтров: $activeFilters")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (controlsCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                        contentDescription = if (controlsCollapsed) "Показать область и фильтры" else "Свернуть область и фильтры",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
 
+        AnimatedVisibility(
+            visible = !controlsCollapsed,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Column {
         // ------------------------------------------------------------- Scope row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp)
+                .padding(top = 6.dp)
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -326,7 +378,7 @@ fun SearchScreen(vm: AppViewModel) {
         // ------------------------------------------------------ Active filters
         if (filter.activeCount() > 0) {
             LazyRow(
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -438,15 +490,17 @@ fun SearchScreen(vm: AppViewModel) {
                 }
             }
         }
+            }
+        }
 
         // ---------------------------------------------------------------- Results
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 148.dp),
             state = gridState,
-            modifier = Modifier.fillMaxSize().padding(top = 4.dp),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
+            modifier = Modifier.fillMaxSize().padding(top = 2.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val idle = state.requestId == 0L && !state.active && !state.finished
             if (idle) {
@@ -552,14 +606,18 @@ fun SearchScreen(vm: AppViewModel) {
                     }
                 }
                 // --------------------------------------------------- Catalog panel
-                item(key = "catalog_panel", span = { GridItemSpan(maxLineSpan) }) {
-                    CatalogPanelCard(
-                        catalog = catalog,
-                        indexSize = state.indexSize,
-                        onRebuildRu = { vm.refreshCatalogIndex("ru") },
-                        onRebuildAll = { vm.refreshCatalogIndex(null, forceFull = true) },
-                        onCancel = { vm.cancelCatalogIndex() },
-                    )
+                // The big catalog card is only shown in the discover (no query/filters) view or while an
+                // indexing run is active; during a real search it would push results half a screen down.
+                if (discover || catalog.active) {
+                    item(key = "catalog_panel", span = { GridItemSpan(maxLineSpan) }) {
+                        CatalogPanelCard(
+                            catalog = catalog,
+                            indexSize = state.indexSize,
+                            onRebuildRu = { vm.refreshCatalogIndex("ru") },
+                            onRebuildAll = { vm.refreshCatalogIndex(null, forceFull = true) },
+                            onCancel = { vm.cancelCatalogIndex() },
+                        )
+                    }
                 }
                 // -------------------------------------------------- Coverage card
                 item(key = "coverage", span = { GridItemSpan(maxLineSpan) }) {
@@ -569,6 +627,7 @@ fun SearchScreen(vm: AppViewModel) {
                         onToggleExpanded = { sourcesExpanded = !sourcesExpanded },
                         onRefresh = { vm.refreshSearch() },
                         onCancel = vm::cancelSearch,
+                        compact = !discover,
                     )
                 }
                 if (state.fromCache && state.active && state.cachedCount > 0) {
@@ -1125,13 +1184,21 @@ private fun CoverageCard(
     onToggleExpanded: () -> Unit,
     onRefresh: () -> Unit,
     onCancel: () -> Unit = {},
+    compact: Boolean = false,
 ) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 10.dp)) {
+        Column(
+            Modifier.padding(
+                start = 16.dp,
+                end = 8.dp,
+                top = if (compact) 6.dp else 12.dp,
+                bottom = if (compact) 6.dp else 10.dp,
+            )
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 when {
                     state.active -> CircularProgressIndicator(
@@ -1146,19 +1213,30 @@ private fun CoverageCard(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = coverageLine(state),
-                        style = MaterialTheme.typography.titleSmall,
+                        text = if (compact) coverageCompactLine(state) else coverageLine(state),
+                        style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
+                        maxLines = if (compact) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = coverageSubline(state),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (!compact || expanded) {
+                        Text(
+                            text = coverageSubline(state),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (compact && state.active) {
+                    TextButton(
+                        onClick = onCancel,
+                        modifier = Modifier.heightIn(min = 36.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("Стоп", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
                 CircleIconButton(
                     icon = Icons.Rounded.Refresh,
@@ -1169,12 +1247,23 @@ private fun CoverageCard(
                     size = 36.dp,
                     iconSize = 18.dp,
                 )
+                if (compact && state.perSource.isNotEmpty()) {
+                    CircleIconButton(
+                        icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Скрыть подробности по источникам" else "Подробнее по источникам",
+                        onClick = onToggleExpanded,
+                        containerColor = Color.Transparent,
+                        tint = MaterialTheme.colorScheme.primary,
+                        size = 32.dp,
+                        iconSize = 18.dp,
+                    )
+                }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
             val fraction = if (state.totalSelected == 0) 0f else (state.sourcesDone.toFloat() / state.totalSelected.toFloat()).coerceIn(0f, 1f)
             LinearProgressIndicator(
                 progress = { fraction },
-                modifier = Modifier.fillMaxWidth().padding(end = 8.dp).height(5.dp).clip(CircleShape),
+                modifier = Modifier.fillMaxWidth().padding(end = 8.dp).height(if (compact) 4.dp else 5.dp).clip(CircleShape),
                 color = when {
                     state.active -> MaterialTheme.colorScheme.primary
                     state.errorCount > 0 -> Ml.Amber
@@ -1182,7 +1271,7 @@ private fun CoverageCard(
                 },
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             )
-            if (state.active) {
+            if (state.active && !compact) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 2.dp, end = 8.dp),
                     horizontalArrangement = Arrangement.End,
@@ -1199,7 +1288,7 @@ private fun CoverageCard(
                     }
                 }
             }
-            if (state.skippedUnhealthy > 0) {
+            if ((!compact || expanded) && state.skippedUnhealthy > 0) {
                 Text(
                     text = "Пропущено проблемных источников: ${state.skippedUnhealthy} — они отключены до восстановления",
                     style = MaterialTheme.typography.labelSmall,
@@ -1207,7 +1296,7 @@ private fun CoverageCard(
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 8.dp),
                 )
             }
-            if (state.budgetExceeded) {
+            if ((!compact || expanded) && state.budgetExceeded) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 8.dp),
                     verticalAlignment = Alignment.Top,
@@ -1227,28 +1316,30 @@ private fun CoverageCard(
                 }
             }
             if (state.perSource.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, end = 8.dp)
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onToggleExpanded)
-                        .padding(horizontal = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (expanded) "Скрыть подробности" else "Подробнее по источникам (${state.perSource.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
+                if (!compact) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, end = 8.dp)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onToggleExpanded)
+                            .padding(horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (expanded) "Скрыть подробности" else "Подробнее по источникам (${state.perSource.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
                 AnimatedVisibility(
                     visible = expanded,
@@ -1282,6 +1373,18 @@ private fun coverageLine(state: SearchState): String {
     val found = "совпадений ${state.items.size}"
     val errors = if (state.errorCount > 0) " · ошибок ${state.errorCount}" else ""
     return "Опрошено ${state.sourcesDone} из ${state.totalSelected} · $found$errors"
+}
+
+/** Short one-line variant of [coverageLine] for the collapsed search results header. */
+private fun coverageCompactLine(state: SearchState): String {
+    if (state.totalSelected == 0) return coverageLine(state)
+    val errors = if (state.errorCount > 0) " · ошибок ${state.errorCount}" else ""
+    return if (state.active) {
+        val found = if (state.items.isNotEmpty()) " · найдено ${state.items.size}" else ""
+        "Ищу… ${state.sourcesDone}/${state.totalSelected}$found$errors"
+    } else {
+        "Найдено ${state.items.size}$errors"
+    }
 }
 
 private fun coverageSubline(state: SearchState): String {

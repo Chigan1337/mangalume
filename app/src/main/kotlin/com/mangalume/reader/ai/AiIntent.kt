@@ -12,7 +12,25 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+
+/**
+ * A concrete existing manga/anime title the LLM recalled as matching the user's plot description
+ * (v0.6.0 semantic AI search). [title] is the primary (preferably Russian official) name, [altTitles]
+ * holds English / romaji / other known names used to resolve the work in sources and web catalogs.
+ */
+@Serializable
+data class AiTitleCandidate(
+    val title: String = "",
+    val altTitles: List<String> = emptyList(),
+    val why: String = "",
+    val confidence: Float = 0f,
+)
 
 /** Structured search intent produced by the LLM (or by the deterministic fallback). */
 @Serializable
@@ -24,6 +42,10 @@ data class AiSearchPlan(
     val sort: String = "relevance",
     val explanation: String = "",
     val titleHints: List<String> = emptyList(),
+    /** Concrete works recalled by the LLM for the described plot, most relevant first (semantic primary signal). */
+    val titleCandidates: List<AiTitleCandidate> = emptyList(),
+    /** Short plot/premise phrases extracted from the user's description (for FTS/web semantic queries). */
+    val plotKeywords: List<String> = emptyList(),
 )
 
 /** Pure parsing, validation and canonicalization of the LLM search plan. */
@@ -36,12 +58,27 @@ object AiIntentParser {
     const val MAX_TITLE_HINT_LENGTH = 90
     const val MAX_EXPLANATION = 200
     const val MAX_RAW_QUERY_LENGTH = 600
+    const val MAX_TITLE_CANDIDATES = 8
+    const val MAX_TITLE_ALT = 4
+    const val MAX_TITLE_CANDIDATE_CHARS = 120
+    const val MAX_ALT_CHARS = 120
+    const val MAX_WHY_CHARS = 160
+    const val MAX_PLOT_KEYWORDS = 5
+    const val MAX_PLOT_KEYWORD_CHARS = 80
+    const val DEFAULT_TITLE_CONFIDENCE = 0.5f
+    private const val MAX_FALLBACK_PLOT_KEYWORDS = 4
 
     val SORTS: Set<String> = setOf("relevance", "rating", "popularity")
 
     private val PLAN_KEYS = setOf(
         "queries", "query", "includeTags", "excludeTags", "tagMode", "sort", "explanation", "titleHints",
+        "titleCandidates", "plotKeywords",
     )
+
+    private val TITLE_ALT_KEYS = listOf("altTitles", "alt", "alternativeTitles")
+
+    private val PLOT_EXCLUSION_SPLIT =
+        Regex("\\s+(?:без|безо|кроме|исключая|without|excluding)\\s+", RegexOption.IGNORE_CASE)
 
     private val STOP_WORDS: Set<String> = setOf(
         // Russian
@@ -94,7 +131,15 @@ object AiIntentParser {
         val queries = sanitizeQueries(rawQueries, rawQuery)
         val include = canonicalizeIncludeTags(rawInclude, dict, adultAllowed)
         val exclude = canonicalizeExcludeTags(rawExclude, dict, include, adultAllowed)
-        val hints = sanitizeTitleHints(rawHints)
+        val titleCandidates = parseTitleCandidates(obj["titleCandidates"])
+        var hints = sanitizeTitleHints(rawHints)
+        if (hints.isEmpty() && titleCandidates.isNotEmpty()) {
+            // Legacy field: mirror the top recalled works' primary titles for old web/catalog consumers.
+            hints = sanitizeTitleHints(titleCandidates.map { it.title })
+        }
+        val rawPlot = flexibleStringList(obj["plotKeywords"]).ifEmpty { flexibleStringList(obj["keywords"]) }
+        var plotKeywords = sanitizePlotKeywords(rawPlot)
+        if (plotKeywords.isEmpty()) plotKeywords = derivePlotKeywords(rawQuery, MAX_FALLBACK_PLOT_KEYWORDS)
         val mode = if (include.isEmpty()) "all" else normalizeTagMode(AiJson.stringField(obj, "tagMode"))
         val sort = normalizeSort(AiJson.stringField(obj, "sort"))
         val explanation = sanitizeExplanation(rawExplanation, include, exclude, dict, rawQuery)
@@ -106,6 +151,8 @@ object AiIntentParser {
             sort = sort,
             explanation = explanation,
             titleHints = hints,
+            titleCandidates = titleCandidates,
+            plotKeywords = plotKeywords,
         )
     }
 
@@ -128,6 +175,8 @@ object AiIntentParser {
             sort = "relevance",
             explanation = AiJson.truncate(explanation, MAX_EXPLANATION),
             titleHints = emptyList(),
+            titleCandidates = emptyList(),
+            plotKeywords = derivePlotKeywords(clean, MAX_FALLBACK_PLOT_KEYWORDS),
         )
     }
 
@@ -226,6 +275,62 @@ object AiIntentParser {
         return out
     }
 
+    /**
+     * Tolerant parser for `titleCandidates`: accepts objects `{title, altTitles|alt|alternativeTitles,
+     * why|reason, confidence}` and plain strings. Sanitizes, dedupes by normalized title/alt names,
+     * keeps the LLM's relevance order and caps at [MAX_TITLE_CANDIDATES].
+     */
+    fun parseTitleCandidates(element: JsonElement?): List<AiTitleCandidate> {
+        val array = element as? JsonArray ?: return emptyList()
+        val out = ArrayList<AiTitleCandidate>(MAX_TITLE_CANDIDATES)
+        val seen = HashSet<String>()
+        for (item in array) {
+            if (out.size >= MAX_TITLE_CANDIDATES) break
+            val candidate = when (item) {
+                is JsonObject -> candidateFromObject(item)
+                is JsonPrimitive -> candidateFromPlainTitle(item.contentOrNull)
+                else -> null
+            } ?: continue
+            val key = normalizeTag(candidate.title)
+            if (key.isEmpty() || !seen.add(key)) continue
+            // A work already listed under another candidate's alternative name is a duplicate.
+            if (candidate.altTitles.any { normalizeTag(it) in seen }) continue
+            candidate.altTitles.forEach { alt ->
+                val altKey = normalizeTag(alt)
+                if (altKey.isNotEmpty()) seen.add(altKey)
+            }
+            out.add(candidate)
+        }
+        return out
+    }
+
+    /** Sanitizes free-form plot keywords/phrases: collapses whitespace, trims, dedupes, caps. */
+    fun sanitizePlotKeywords(raw: List<String>): List<String> {
+        val out = ArrayList<String>(MAX_PLOT_KEYWORDS)
+        val seen = HashSet<String>()
+        for (item in raw) {
+            if (out.size >= MAX_PLOT_KEYWORDS) break
+            val clean = sanitizeSearchQuery(item, 140)
+            if (clean.isEmpty()) continue
+            val short = AiJson.truncate(clean, MAX_PLOT_KEYWORD_CHARS)
+            val key = normalizeTag(short)
+            if (key.isNotEmpty() && seen.add(key)) out.add(short)
+        }
+        return out
+    }
+
+    /**
+     * Conservative fallback for plot keywords when the LLM did not return any: significant words of
+     * the positive part of the request (the clause after «без/кроме/without …» is dropped), up to 4.
+     */
+    fun derivePlotKeywords(rawQuery: String, limit: Int = MAX_FALLBACK_PLOT_KEYWORDS): List<String> {
+        if (limit <= 0) return emptyList()
+        val clean = sanitizeSearchQuery(rawQuery, 240)
+        if (clean.isEmpty()) return emptyList()
+        val positive = clean.split(PLOT_EXCLUSION_SPLIT).firstOrNull().orEmpty().trim().ifEmpty { clean }
+        return extractKeywords(positive).distinct().take(limit.coerceAtMost(MAX_PLOT_KEYWORDS))
+    }
+
     fun sanitizeTitleHints(raw: List<String>): List<String> {
         val out = ArrayList<String>(MAX_TITLE_HINTS)
         val seen = HashSet<String>()
@@ -275,7 +380,7 @@ object AiIntentParser {
     fun planCacheKey(query: String, adultAllowed: Boolean, language: String): String {
         val q = AiJson.collapseWhitespace(query).lowercase(Locale.ROOT).replace('ё', 'е').take(MAX_RAW_QUERY_LENGTH)
         val lang = language.trim().lowercase(Locale.ROOT).ifEmpty { "ru" }
-        return "v1|$q|a=${if (adultAllowed) 1 else 0}|l=$lang"
+        return "v2|$q|a=${if (adultAllowed) 1 else 0}|l=$lang"
     }
 
     /**
@@ -308,6 +413,55 @@ object AiIntentParser {
         .filter { it.length >= 3 && it !in STOP_WORDS }
 
     // ------------------------------------------------------------------ internals
+
+    private fun candidateFromObject(obj: JsonObject): AiTitleCandidate? {
+        val rawTitle = AiJson.stringField(obj, "title") ?: AiJson.stringField(obj, "name") ?: return null
+        val title = sanitizeSearchQuery(rawTitle, MAX_TITLE_CANDIDATE_CHARS)
+        if (title.isEmpty()) return null
+        val titleKey = normalizeTag(title)
+        val rawAlts = ArrayList<String>()
+        for (key in TITLE_ALT_KEYS) rawAlts.addAll(flexibleStringList(obj[key]))
+        val alts = ArrayList<String>(MAX_TITLE_ALT)
+        val seenAlts = HashSet<String>()
+        for (raw in rawAlts) {
+            if (alts.size >= MAX_TITLE_ALT) break
+            val alt = sanitizeSearchQuery(raw, MAX_ALT_CHARS)
+            if (alt.isEmpty()) continue
+            val altKey = normalizeTag(alt)
+            if (altKey.isEmpty() || altKey == titleKey || !seenAlts.add(altKey)) continue
+            alts.add(alt)
+        }
+        val rawWhy = AiJson.stringField(obj, "why") ?: AiJson.stringField(obj, "reason")
+        val why = AiJson.truncate(
+            AiJson.collapseWhitespace(rawWhy).trim('"', '\'', '«', '»', '`', '“', '”'),
+            MAX_WHY_CHARS,
+        )
+        return AiTitleCandidate(
+            title = title,
+            altTitles = alts,
+            why = why,
+            confidence = parseConfidence(obj["confidence"]),
+        )
+    }
+
+    private fun candidateFromPlainTitle(raw: String?): AiTitleCandidate? {
+        val title = sanitizeSearchQuery(raw.orEmpty(), MAX_TITLE_CANDIDATE_CHARS)
+        if (title.isEmpty()) return null
+        return AiTitleCandidate(title = title, confidence = DEFAULT_TITLE_CONFIDENCE)
+    }
+
+    private fun parseConfidence(element: JsonElement?): Float {
+        val value = (element as? JsonPrimitive)?.doubleOrNull ?: return DEFAULT_TITLE_CONFIDENCE
+        if (value.isNaN()) return DEFAULT_TITLE_CONFIDENCE
+        return value.coerceIn(0.0, 1.0).toFloat()
+    }
+
+    /** Accepts a JSON array of primitives or a single string/number primitive. */
+    private fun flexibleStringList(element: JsonElement?): List<String> = when (element) {
+        is JsonArray -> element.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        is JsonPrimitive -> listOfNotNull(element.contentOrNull)
+        else -> emptyList()
+    }
 
     private fun expandRawTags(raw: List<String>): List<String> {
         val out = ArrayList<String>()

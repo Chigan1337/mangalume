@@ -1,6 +1,7 @@
 package com.mangalume.reader.ai
 
 import com.mangalume.reader.data.TagInfo
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
@@ -141,7 +142,149 @@ class AiIntentTest {
         assertEquals(a, b)
         assertFalse(a == AiIntentParser.planCacheKey("манга про исекай", true, "ru"))
         assertFalse(a == AiIntentParser.planCacheKey("манга про исекай", false, "en"))
+        assertTrue(a.startsWith("v2|"))
         assertTrue(a.endsWith("|a=0|l=ru"))
+    }
+
+    @Test
+    fun parseTitleCandidatesAcceptsObjectsAndStringsNormalizesAndCaps() {
+        val longWhy = "Очень длинное объяснение ".repeat(12)
+        val raw = """
+            {
+              "titleCandidates": [
+                {"title":"  Конец   света для гарема ","altTitles":["World's End Harem","worlds end harem","","Конец света для гарема","Shuumatsu no Harem","Canary","Fifth Alt"],"why":"  Мир,   где почти не осталось мужчин. ","confidence":1.5},
+                {"title":"Рай наоборот","alt":"Parallel Paradise","reason":"$longWhy","confidence":"0.8"},
+                "  Solo   Leveling ",
+                {"title":"конец света для гарема","confidence":0.9},
+                {"title":"World's End Harem","confidence":0.9},
+                {"title":"   ","confidence":0.9},
+                {"name":"Nana","alternativeTitles":["ナナ","Nana"],"confidence":"abc"},
+                {"title":"Work 3","confidence":-2},
+                {"title":"Work 4"},
+                {"title":"Work 5"},
+                {"title":"Work 6"},
+                {"title":"Work 7"}
+              ]
+            }
+        """.trimIndent()
+        val plan = AiIntentParser.parsePlan(raw, "манга про мир без мужчин", tags, adultAllowed = false)
+
+        // 12 entries -> deduped to 9 unique works, capped at 8; original LLM order preserved.
+        assertEquals(
+            listOf(
+                "Конец света для гарема", "Рай наоборот", "Solo Leveling", "Nana",
+                "Work 3", "Work 4", "Work 5", "Work 6",
+            ),
+            plan.titleCandidates.map { it.title },
+        )
+        val first = plan.titleCandidates[0]
+        assertEquals("Мир, где почти не осталось мужчин.", first.why)
+        assertEquals(1f, first.confidence, 0.0001f)
+        // Alt titles: deduped, blank/title-echo dropped, capped at MAX_TITLE_ALT.
+        assertEquals(
+            listOf("World's End Harem", "Shuumatsu no Harem", "Canary", "Fifth Alt"),
+            first.altTitles,
+        )
+        val second = plan.titleCandidates[1]
+        assertEquals(listOf("Parallel Paradise"), second.altTitles)
+        assertTrue(second.why.endsWith("…"))
+        assertTrue(second.why.length <= AiIntentParser.MAX_WHY_CHARS)
+        assertEquals(0.8f, second.confidence, 0.0001f)
+        // Plain string candidate: default confidence, no alt titles.
+        val third = plan.titleCandidates[2]
+        assertEquals(AiIntentParser.DEFAULT_TITLE_CONFIDENCE, third.confidence, 0.0001f)
+        assertTrue(third.altTitles.isEmpty())
+        // "name" + "alternativeTitles" aliases; non-numeric confidence -> default; self-alt dropped.
+        val nana = plan.titleCandidates[3]
+        assertEquals("Nana", nana.title)
+        assertEquals(listOf("ナナ"), nana.altTitles)
+        assertEquals(AiIntentParser.DEFAULT_TITLE_CONFIDENCE, nana.confidence, 0.0001f)
+        assertEquals(0f, plan.titleCandidates[4].confidence, 0.0001f) // -2 clamped to 0
+    }
+
+    @Test
+    fun parseTitleCandidatesLengthCapsTruncateLongFields() {
+        val raw = """{"titleCandidates":[{"title":"${"Т".repeat(200)}","altTitles":["${"A".repeat(200)}"],"why":"${"ы".repeat(300)}","confidence":0.7}]}"""
+        val plan = AiIntentParser.parsePlan(raw, "запрос", tags, adultAllowed = false)
+        val c = plan.titleCandidates.single()
+        assertEquals(AiIntentParser.MAX_TITLE_CANDIDATE_CHARS, c.title.length)
+        assertEquals(AiIntentParser.MAX_ALT_CHARS, c.altTitles.single().length)
+        assertEquals(AiIntentParser.MAX_WHY_CHARS, c.why.length)
+        assertTrue(c.title.endsWith("…"))
+    }
+
+    @Test
+    fun parsePlanAcceptsTitleCandidatesOnlyAndMirrorsTitleHints() {
+        val raw = """{"titleCandidates":[{"title":"Конец света для гарема","altTitles":["World's End Harem"],"confidence":0.95},"Рай наоборот"]}"""
+        val plan = AiIntentParser.parsePlan(raw, "манга про то как в мире почти не осталось мужчин", tags, adultAllowed = false)
+        assertEquals(listOf("Конец света для гарема", "Рай наоборот"), plan.titleCandidates.map { it.title })
+        // Legacy titleHints mirror primary titles when the model returned none.
+        assertEquals(listOf("Конец света для гарема", "Рай наоборот"), plan.titleHints)
+        // Queries and plotKeywords are filled conservatively from the raw query.
+        assertTrue(plan.queries.isNotEmpty())
+        assertEquals(listOf("мире", "почти", "осталось", "мужчин"), plan.plotKeywords)
+        assertTrue(plan.includeTags.isEmpty())
+    }
+
+    @Test
+    fun parsePlanSanitizesPlotKeywordsAndCapsAtFive() {
+        val raw = """{"queries":["мир без мужчин"],"plotKeywords":[" мир без мужчин ","Мир  без мужчин","  ","вымирание мужчин","гарем","постапокалипсис","лишнее","ещё одно"],"titleHints":["Свой заголовок"],"titleCandidates":["World's End Harem"]}"""
+        val plan = AiIntentParser.parsePlan(raw, "запрос", tags, adultAllowed = false)
+        assertEquals(
+            listOf("мир без мужчин", "вымирание мужчин", "гарем", "постапокалипсис", "лишнее"),
+            plan.plotKeywords,
+        )
+        // Explicit titleHints are kept as returned.
+        assertEquals(listOf("Свой заголовок"), plan.titleHints)
+
+        val single = AiIntentParser.parsePlan("""{"queries":["q"],"plotKeywords":"мир без мужчин"}""", "запрос", tags, false)
+        assertEquals(listOf("мир без мужчин"), single.plotKeywords)
+
+        val alias = AiIntentParser.parsePlan("""{"queries":["q"],"keywords":["вымирание мужчин"]}""", "запрос", tags, false)
+        assertEquals(listOf("вымирание мужчин"), alias.plotKeywords)
+
+        val long = AiIntentParser.parsePlan("""{"queries":["q"],"plotKeywords":["${"п".repeat(150)}"]}""", "запрос", tags, false)
+        assertEquals(AiIntentParser.MAX_PLOT_KEYWORD_CHARS, long.plotKeywords.single().length)
+    }
+
+    @Test
+    fun legacyJsonWithoutNewFieldsParsesWithDefaults() {
+        val plan = AiIntentParser.parsePlan(
+            """{"queries":["isekai"],"includeTags":["isekai"],"explanation":"ok"}""",
+            "манга про исекай с оружием",
+            tags,
+            adultAllowed = false,
+        )
+        assertTrue(plan.titleCandidates.isEmpty())
+        assertEquals(listOf("исекай", "оружием"), plan.plotKeywords)
+        assertEquals("ok", plan.explanation)
+
+        // Old cached JSON (no titleCandidates/plotKeywords keys) still deserializes via defaults.
+        val decoded = Json { ignoreUnknownKeys = true }.decodeFromString(
+            AiSearchPlan.serializer(),
+            """{"queries":["исекай"],"includeTags":["isekai"],"tagMode":"all","sort":"relevance"}""",
+        )
+        assertTrue(decoded.titleCandidates.isEmpty())
+        assertTrue(decoded.plotKeywords.isEmpty())
+        assertEquals(listOf("исекай"), decoded.queries)
+    }
+
+    @Test
+    fun fallbackPlanDerivesPlotKeywordsAndLeavesTitleCandidatesEmpty() {
+        val plan = AiIntentParser.fallbackPlan("манга про исекай с оружием без гарема", tags, adultAllowed = false)
+        assertTrue(plan.titleCandidates.isEmpty())
+        assertEquals(listOf("исекай", "оружием"), plan.plotKeywords)
+
+        val plot = AiIntentParser.fallbackPlan("манга про то как в мире почти не осталось мужчин", tags, adultAllowed = false)
+        assertTrue(plot.titleCandidates.isEmpty())
+        assertTrue("мужчин" in plot.plotKeywords)
+        assertTrue(plot.plotKeywords.size <= 4)
+        // «не» in the middle of a plot sentence is not treated as an exclusion clause.
+        assertTrue("осталось" in plot.plotKeywords)
+
+        val empty = AiIntentParser.fallbackPlan("   ", tags, adultAllowed = false)
+        assertTrue(empty.plotKeywords.isEmpty())
+        assertTrue(empty.titleCandidates.isEmpty())
     }
 
     @Test
