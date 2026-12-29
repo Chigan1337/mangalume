@@ -103,6 +103,11 @@ data class SourcePageResult(
     val errors: List<String> = emptyList(),
     val hasMore: Boolean = false,
     val nativeFiltersApplied: Boolean = false,
+    /**
+     * v0.3.0: item offset the next page should start at (`offsetUsed + returnedItemCount`), or null when the
+     * implementation does not know. Additive field with default; existing callers are unaffected.
+     */
+    val nextOffset: Int? = null,
 )
 
 interface SourcesFacade {
@@ -123,6 +128,25 @@ interface SourcesFacade {
         nativeFilter: NativeFilterRequest? = null,
         page: Int = 0,
     ): SourcePageResult
+
+    /**
+     * v0.3.0: one page at an explicit **item offset** (no paging session). Real page sizes differ per source
+     * (20/24/30/50/60...), so deep callers can step `offset = result.nextOffset` (or `offset + titles.size`).
+     * Default implementation falls back to page-number paging for simple facades: `search(page = offset / 20)`.
+     */
+    suspend fun searchAtOffset(
+        sourceId: String,
+        query: String,
+        nativeFilter: NativeFilterRequest? = null,
+        offset: Int = 0,
+    ): SourcePageResult = if (offset <= 0) {
+        search(sourceId, query, nativeFilter, 0)
+    } else {
+        search(sourceId, query, nativeFilter, offset / 20)
+    }
+
+    /** v0.3.0: native tags available for filtering on [sourceId] (defaults to [filterOptions]). */
+    suspend fun nativeTags(sourceId: String): List<RawTagDto> = filterOptions(sourceId).tags
 
     /** Fetches full details for [title]. Throws on failure. */
     suspend fun details(sourceId: String, title: TitleDto): TitleDto

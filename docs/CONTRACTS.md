@@ -93,6 +93,8 @@ Semantics:
 - Must include at least: isekai, fantasy, romance, adventure, action, comedy, drama, slice-of-life, harem, ecchi, adult, hentai, yaoi, yuri, shounen, shoujo, seinen, josei, supernatural, mystery, horror, sci-fi, mecha, school, magic, demons, monsters, reincarnation, system, martial-arts, historical, psychological, thriller, sports, music, cooking, villainess, time-travel, military, post-apocalyptic, vampire, supernatural, detective, tragedy, gender-bender, webtoon, manhwa, manhua, oneshot, mature.
 - Normalization: lowercase, `ё` -> `е`, keep only Unicode alphanumeric characters (drop spaces, `_`, `-`, punctuation). `canonicalizeTag(rawTitle, rawKey)` checks both normalized title and key against aliases.
 - `tags.aliases` returns the full curated list so Kotlin can render the filter sheet and compile native filter requests.
+- Dictionary update (89 tags): added `erotica` («Эротика», aliases `Эротика`, `Erotica`, `Эротикa`, `Эротический`, `Эротическое`, `Smut`, `Смут`; separate from `ecchi` «Этти»), plus `parody`, `noir`, `crime`, `doujinshi`, `yonkoma`, `murim`, `magical-girls`, `superhero`, `super-power`, `dementia`, `steampunk`, `dystopia`, `kodomo`, `colored`, `mafia`, `revenge`, `gyaru` and aliases for native RU spellings (`Постапокалиптика`, `Героическое фэнтези`, `Дзёсей`, `Сейнен`, `Обратный гарем`, `Сёдзё-ай`, `Сёнэн-ай`, `18 плюс`, `Веб`, `ЛитРПГ`, ...).
+- On `open_db` / `init`, `meta.tag_dictionary_fingerprint` is compared with the current dictionary; when it differs, `series_tags` is rebuilt from stored raw tags in one transaction (so new tags/aliases work on an existing catalog without a full re-index). `MIGRATION_4` creates `meta(key, value)`.
 
 ### Methods
 
@@ -194,3 +196,174 @@ Migration #2 appends tables `chapter_read(title_key, chapter_key, read_at)`, `ti
 | `stats.overview` | `{}` | `{"libraryCount":0,"historyCount":0,"chaptersRead":0,"finishedChapters":0,"savedSearches":0,"topTags":[{"id":"...","count":0}],"topSources":[{"sourceId":"...","count":0}]}`; `chaptersRead` counts all `chapter_read` rows, `finishedChapters` = history finished, topTags/topSources = top 8 of library titles |
 
 Kotlin models live in `data/CoreFeatureModels.kt`; `CoreRepository.libraryMigrate` omits page/totalPages/finished when they are the typed defaults (`0`/`0`/`false`) so existing progress is preserved unless non-default overrides are passed.
+
+## 5. v0.3.0 additions: deep catalog, pagination, index persistence
+
+### 5.1 Rust core (additive; existing methods unchanged)
+
+Migration #3 (append-only) creates:
+
+```sql
+CREATE TABLE IF NOT EXISTS source_index_state (
+    source_id TEXT PRIMARY KEY NOT NULL,
+    last_full_at INTEGER NOT NULL DEFAULT 0,
+    last_refresh_at INTEGER NOT NULL DEFAULT 0,
+    indexed_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+```
+
+| method | params | data |
+|---|---|---|
+| `catalog.search` | `{"query":"","filter":FilterDto,"limit":100,"offset":0,"includeAdult":true}` | `{"items":[TitleDto...],"total":N,"indexSize":M}`; `limit` clamped `0..=2000` (was 10 000), `offset` default `0` (negative behaves like 0); `total` is the match count before limit/offset; works for empty query, FTS and LIKE fallback; optional `includeAdult=false` excludes `contentRating=ADULT` and adult content types (`HENTAI`, `DOUJINSHI`, `GAME_CG`, `ARTIST_CG`) in SQL before `total`/LIMIT/OFFSET (omitted/`true` = old behaviour) |
+| `catalog.stats` | `{}` | `{"total":N,"bySource":[{"sourceId":"...","sourceName":"...","count":N}]}` sorted `count` desc, ties `sourceId` asc; `sourceId`/`sourceName` come from stored TitleDto JSON (missing sourceId falls back to the `SOURCE:` prefix of `series.key`) |
+| `index.status` | `{}` | `{"items":[{"sourceId":"...","lastFullAt":0,"lastRefreshAt":0,"indexedCount":0,"lastError":null}]}` sorted `sourceId` asc |
+| `index.mark` | `{"sourceId":"...","mode":"full"\|"refresh","success":true,"indexedCount"?:int,"at"?:i64,"error"?:string\|null}` | `{"ok":true}` |
+
+`index.mark` semantics:
+- `success && mode=="full"`: `last_full_at = last_refresh_at = at`, `indexed_count = indexedCount ?? existing` (0 on insert), `last_error = NULL`.
+- `success && mode=="refresh"`: `last_refresh_at = at`, `indexed_count = indexedCount ?? existing`, `last_error = NULL`; `last_full_at` unchanged.
+- `success==false`: `last_error = error` (trimmed, empty/missing → `"error"`); timestamps and `indexedCount` are **not** changed; row is inserted with zeroed timestamps/count if absent.
+- `at` missing or `<= 0` → current epoch ms. Unknown `mode` or empty `sourceId` → error envelope (`ok=false`).
+
+`catalog.search` SQL: empty-query listing and LIKE fallback read `series` (+ `EXISTS` on `series_tags` PK / `idx_series_tags_tag`), non-empty queries use `series_fts MATCH` joined to `series`; `ORDER BY … LIMIT ? OFFSET ?` keeps deep pagination correct for thousands of series (tested with 2050 rows, offset pages 0/2000). `tags.aliases` gained the spelling alias `"Исэкай"` (used as tag title by Grouple sources) for `isekai`.
+
+Rust tests: `rust/tests/v03_catalog_tests.rs` (`catalog.search` offset/FTS/LIKE/clamp, `catalog.stats`, `index.status`/`index.mark`, persistence across reopen). Tag dictionary sync / `includeAdult` / erotica tests live in `rust/src/store.rs` and `rust/tests/catalog_tests.rs` / `filter_tests.rs`.
+
+Kotlin models (`data/CoreFeatureModels.kt`, package `com.mangalume.reader.data`, all `@Serializable`):
+`CatalogSourceStat(sourceId, sourceName, count)`, `CatalogStats(total, bySource)`,
+`IndexSourceStateDto(sourceId, lastFullAt=0, lastRefreshAt=0, indexedCount=0, lastError=null)`,
+`IndexStatusResponse(items=emptyList())`.
+
+`CoreRepository` additions (existing methods unchanged):
+- `suspend fun catalogSearch(query: String, filter: FilterDto, limit: Int = 100, offset: Int = 0): CatalogSearchResponse` (default `offset` keeps old call sites compiling; uses new internal `CatalogSearchPageParams`).
+- `suspend fun catalogStats(): CatalogStats`
+- `suspend fun indexStatus(): List<IndexSourceStateDto>`
+- `suspend fun indexMark(sourceId: String, mode: String, success: Boolean = true, indexedCount: Int? = null, at: Long? = null, error: String? = null)` (`mode` = `"full"` or `"refresh"`).
+
+### 5.2 Parser bridge (`SourcesContract.kt`, `KotatsuSourcesFacade.kt`, `SearchPaging.kt`)
+
+- `SourcePageResult` adds `nextOffset: Int? = null` at the end (`offsetUsed + returnedItemCount`).
+- `SourcesFacade` adds two methods **with default implementations** (other implementations such as `UnavailableFacade` keep compiling):
+  - `suspend fun searchAtOffset(sourceId: String, query: String, nativeFilter: NativeFilterRequest? = null, offset: Int = 0): SourcePageResult` — one page at an explicit item offset, no session bookkeeping. Default falls back to `search(page = offset / 20)`.
+  - `suspend fun nativeTags(sourceId: String): List<RawTagDto> = filterOptions(sourceId).tags` — `KotatsuSourcesFacade` overrides it with `filterOptions(sourceId).tags`.
+- `search(page)` / `popular(page)` / `latest(page)` keep their signatures. Internally:
+  - **Adaptive paging** (`SearchPaging`, pure Kotlin, internal): page 0 starts at offset 0; page `n+1` uses `previousOffset + returnedItemCount`; re-requesting the last page returns the same offset; unknown session for page > 0 falls back to `page * 20`. Sessions are keyed by `sourceName` + request signature (query, final sort, selected native tags, states, types, ratings, year) so interleaved searches don't clobber each other.
+  - A page that returns only keys already seen in the session is treated as end-of-list: `SourcePageResult(titles=emptyList(), hasMore=false, ...)`.
+  - **Per-signature parser pool**: list parsers are pooled per `(sourceName, signature)` (LRU 8 per source, ≤256 sources) so `PagedMangaParser`'s internal `Paginator` offset→page cache is never polluted by another query/filter/sort with a different page size. Details/chapters/pages/filterOptions use a separate parser per source.
+  - **Native tag enrichment**: when native include tags were actually sent (`selectedInclude` non-empty; for `!isMultipleTagsSupported` or `MULTI_TAG_UNSAFE_SOURCES` only the first mapped tag is sent), they are merged into returned `TitleDto.tags` (dedup by normalized key/title). Many sources only print 2–3 genres on list cards, so strict local verification would otherwise reject genuinely filtered titles.
+  - `MULTI_TAG_UNSAFE_SOURCES = {"ZENMANGA"}`: parser reports `isMultipleTagsSupported=true`, but `api.inkstory.net` keeps only the **last** repeated `labelsInclude` (verified live, see `docs/CATALOG_DEEP_AUDIT.md`); treated as single-tag.
+  - `pickSortOrder("newest")`: `NEWEST → ADDED → UPDATED → fallback`.
+  - `close()` clears filter-options cache, parser pools, paging sessions and evicts HTTP connections.
+- Deep-paging test harness: `parsers-bridge/src/test/.../CatalogDeepAuditTest.kt` (live; writes `catalog-deep-audit.json`; `SearchPaging` verified against real parsers via `probeBridgePaging`).
+
+### 5.3 `CatalogIndexer` (`app/.../catalog/CatalogIndexer.kt`, package `com.mangalume.reader.catalog`)
+
+```kotlin
+data class CatalogIndexProgress(
+    val active: Boolean = false,
+    val language: String? = "ru",
+    val doneSources: Int = 0,
+    val totalSources: Int = 0,
+    val indexedTitles: Int = 0,      // unique titles sent to core.catalogIndex during current/last run
+    val currentSource: String? = null,
+    val phase: String = "",
+    val lastIndexedAt: Long = 0L,
+    val message: String? = null,
+)
+class CatalogIndexer(
+    private val scope: CoroutineScope,
+    private val facade: SourcesFacade,
+    private val core: CoreRepository,
+) {
+    val state: StateFlow<CatalogIndexProgress>
+    fun start(sources: List<SourceDto>, deep: Boolean = true, tagIds: List<String> = emptyList()): Boolean
+    fun cancel()
+    suspend fun indexNow(sources: List<SourceDto>, deep: Boolean = true, tagIds: List<String> = emptyList()): Int
+}
+```
+
+- `start`: no-op returning `false` when a run is already active; otherwise resets run counters (keeps `lastIndexedAt`), launches on `Dispatchers.IO` in `scope`, returns `true`.
+- `cancel`: cancels the job, sets `active=false`, `phase="Отменено"`, `message="Отменено"`, keeps `lastIndexedAt`; a cancelled source is not marked success.
+- `indexNow`: suspend implementation returning unique keys indexed; updates `state` the same way; empty `sources` → no-op returning `0`. `lastIndexedAt` is set on completion (start or indexNow) and preserved afterwards.
+- `deep=true` (`full`): per source sequentially walks `popularity` pages, `newest` pages (skipped if source has no NEWEST/ADDED/UPDATED), then native tag passes for `tagIds + DEFAULT_TAG_IDS` (`isekai, fantasy, romance, ecchi, erotica, harem, adventure, action, comedy, drama, reincarnation, system, magic, school, supernatural, martial-arts, slice-of-life, shoujo, shounen, seinen, yuri, yaoi`) using `facade.search(sourceId, "", NativeFilterRequest(includeTagAliases=[aliases], sort="popularity"), page)`. Aliases come from `core.tagsAliases()`; native tag matching mirrors the bridge. Tag pass is skipped when no native tag matches, `nativeFiltersApplied == false`, or its first page equals the popular first page (source ignores tag filter → remaining tag passes for that source skipped). Tag results are enriched with the matched native `RawTagDto` (merged with existing tags on repeat). Per-source page caps are tuned in `SOURCE_PROFILES` (see `docs/CATALOG_DEEP_AUDIT.md`). Batches of ≤100 via `core.catalogIndex`. On completion: `core.indexMark(sourceId, "full", true, indexedCount = uniqueTitlesForThatSource, at = now, error = null)`; if 0 pages succeeded and an error occurred: `core.indexMark(sourceId, "full", false, error = shortError)`. Partial errors with ≥1 page: marked success.
+- `deep=false` (`refresh`): incremental mode for sources with read/opened manga — only `newest` pages 0..1 (≤2 pages, stops earlier on empty/repeat/error/no-new-keys), no tag passes, no popular; `core.indexMark(sourceId, "refresh", true, indexedCount = uniqueForSourceThisRun, at = now, error = null)`; page-0 failure → `indexMark(sourceId, "refresh", false, error=...)`.
+- Phases: `Подготовка`, `Популярное`, `Новинки`, `Теги`, `Обновление`, `Готово`, `Отменено`, `Ошибка`. `message` is concise (`Источник X: ошибка`, `Отменено`). Concurrency across sources = 2; pages per source sequential; `ensureActive()` before every page/batch; source/catalog errors never crash the run.
+- Persistence/refresh policy: catalog rows persist in SQLite; `index.status` tells which sources already have `lastFullAt > 0`. On launch, do **not** re-index everything: run `start(refreshSources, deep=false)` only for sources containing history/library titles; run a full `start(..., deep=true)` on first use or on explicit user request.
+
+## 6. v0.3.0: каталог, автообновление, языки
+
+Дополняет §5 (`searchAtOffset`/`nativeTags`, `index.status`/`index.mark`, `CatalogIndexer` deep/refresh уже описаны там); ниже — то, чего в §5 нет.
+
+### 6.1 Запуск и автообновление (`AppViewModel`, prefs `mangalume_prefs`)
+- Разовая полная сборка: pref `auto_catalog_v1`; пропускается, если `core.indexStatus()` уже содержит источник с `lastFullAt > 0`.
+- `autoRefreshReadSources()`: `delay(2_500)` после старта, не чаще раза в 15 мин (`auto_refresh_read_sources_at`), фоном и без snackbar. Берёт `core.historyList(50)` → различные `sourceId` (до 8 самых свежих), только загруженные, включённые, здоровые (`SourceHealthStore.isHealthy`), не-broken и с учётом 18+. Запускает `catalogIndexer.start(selected, deep=false)`: только `newest` страницы 0..1, `indexMark(mode="refresh")`. Занятый индексатор или пустой набор — тихий пропуск, throttle не обновляется.
+
+### 6.2 Поиск (`SearchCoordinator`) и здоровье (`SourceHealthStore`)
+- Воркеры `PINNED_CONCURRENCY=5` / `ALL_CONCURRENCY=8`; таймауты `PINNED_TIMEOUT_MS=12_000` / `ALL_TIMEOUT_MS=10_000`; `SEARCH_BUDGET_MS=35_000`; `MAX_ALL_SOURCES_PER_SEARCH=80`; `CATALOG_LIMIT=1000`, `MAX_LIVE_ITEMS=1000`, `MAX_RESULT_ITEMS=2000` (итоговый список каталог+live, чтобы полная страница каталога не вытесняла live-находки других источников); OR-режим (`tagMode=any`, 2..6 тегов) шлёт по одному нативному запросу на тег (иначе — один запрос без include-тегов) и объединяет кандидатов перед проверкой `filter.evaluate`; RU-источники первыми, отмена поддерживается. Нехватка времени честно отражается в `budgetExceeded`, пропущенные из-за здоровья/кулдауна/лимита — в `skippedUnhealthy: Int`.
+- `SourceHealthStore`: JSON в SharedPreferences под ключом `source_health_v1`; `failures >= 2` → кулдаун `COOLDOWN_MS = 10 мин`; успех сбрасывает failures/кулдаун и пишет latency. Непроверенные источники без живых успехов не считаются здоровыми; сброс статистики не снимает `verified`.
+- `SourceRepository`: `DEFAULTS_VERSION = 3`; `enableAll()` — только здоровые, `enableAllIncludingUnverified()`, `enableLanguage(code, includeUnverified=false)`. `VerifiedSources.kt`: `OK_COUNT=400` (308 non-adult + 92 adult, 16 RU).
+
+### 6.3 Языки (`LanguagePreferences`, prefs `mangalume_prefs`)
+- Ключи: `search_language` (`ru` по умолчанию | `en` | `all`), `strict_language_search` (`true` по умолчанию), `library_language_filter` (`all` по умолчанию). Правила матчинга — `docs/LANGUAGE_SEPARATION.md`.
+- `SearchCoordinator`: источники фильтруются `sourceMatchesLanguage`, кэш и live — `titlesMatchingLanguage`; если для языка не осталось источников — сообщение, без расширения на все языки.
+- UI: «Настройки → Язык контента», онбординг (`onLanguageChange` → `AppViewModel.applyOnboardingLanguage`), чипы языка в библиотеке; смена языка синхронизирует `source_language_filter`.
+
+## 7. v0.3.0: агрегированный рейтинг (среднее по источникам)
+
+Метод ядра `ratings.aggregate` (аддитивный, существующие методы не менялись) собирает оценки одного и того же тайтла с разных источников из локального каталога (`series`) и возвращает среднее. Реализация: `rust/src/ratings.rs` + ветка в `rust/src/api.rs`.
+
+### 7.1 Контракт
+
+| method | params | data |
+|---|---|---|
+| `ratings.aggregate` | `{"titles":[RatingQuery...]}` (до 500 тайтлов за вызов) | `{"items":[RatingAggregate...]}` — по одному элементу на вход, в том же порядке |
+
+`RatingQuery` (все поля необязательны, camelCase):
+
+```json
+{ "key": "ZENMANGA:1", "title": "Магическая битва", "altTitles": ["Jujutsu Kaisen"],
+  "authors": ["Акутами Гэгэ"], "sourceId": "ZENMANGA", "sourceName": "InkStory", "rating": 0.862 }
+```
+
+`RatingAggregate`:
+
+```json
+{ "key": "ZENMANGA:1", "average": 9.07, "count": 5, "min": 8.62, "max": 10.0,
+  "sources": [
+    { "key": "TOMILOLIB:9", "sourceId": "TOMILOLIB", "sourceName": "TomiloLib", "rating": 10.0 },
+    { "key": "READMANGA_RU:1", "sourceId": "READMANGA_RU", "sourceName": "ReadManga", "rating": 9.1 }
+  ] }
+```
+
+- `key` — эхо входного `key` (сопоставление ответа с карточками). `average`/`min`/`max` — по шкале 0..10, округление до 2 знаков; при `count == 0` — `null`, `sources: []`.
+- `sources` — по одной записи на источник, сортировка: `rating` desc, затем `sourceId` asc, затем `key` asc.
+- `RatingQuery.rating` — «сырая» оценка тайтла (0..1 или 0..10), нормализуется ядром. Если она валидна, то всегда заменяет/добавляет запись своего источника (`sourceId`, иначе префикс `key` до `:`); при пустом `sourceName` сохраняется имя источника из каталога.
+- Больше 500 тайтлов за вызов → `{"ok":false,"error":"Слишком много тайтлов за один запрос: N (максимум 500)"}`. Пустой/отсутствующий `titles` → `{"items":[]}`.
+
+### 7.2 Правила матчинга (реализованы в `rust/src/ratings.rs`, зеркало — `ratings/RatingAggregator.kt`)
+
+1. **Нормализация имени** (`normalize_name`): нижний регистр (Unicode), `ё → е`, остаются только буквы и цифры (пунктуация и пробелы выбрасываются). Хвостовые метки томов/частей (`том 2`, `#2`, `Vol. 2`) **не** срезаются: «Берсерк 2» и «Берсерк» — разные имена (консервативно).
+2. **Имена для сопоставления**: основное название (нормализованная длина ≥ 2 символов) и `altTitles` (≥ 3 символов). Серия каталога и запрос матчатся, если множества их нормализованных имён пересекаются: основное↔основное, основное↔альт, альт↔альт. Альт-списки RU-источников содержат и русские, и оригинальные/английские названия, поэтому `Jujutsu Kaisen` (XCOMIC) находит `Магическая битва` (ZENMANGA/READMANGA/DESUME/TOMILOLIB). Транзитивного замыкания нет: каждая серия каталога проверяется напрямую против имён запроса.
+3. **Авторы** (`author_keys`): токены — буквенно-цифровые серии ≥ 3 символов, нижний регистр, `ё → е`, порядок слов не важен; каждый токен дополнительно сравнивается в латинской транслитерации (`latin_approx`: а→a, ж→zh, х→h, ц→ts, ч→ch, ш→sh, щ→shch, ю→yu, я→ya, й→i, …), поэтому «Акутами Гэгэ» ≈ «Gege Akutami», «Сукэно Ёсиаки» ≈ «Yoshiaki Sukeno». Если у обеих сторон есть авторы и общих токенов нет — серия исключается. Пустой список авторов совместим с любым (у ZENMANGA/DESUME/REMANGA авторов в каталоге нет).
+4. **Шкала** (`normalize_rating`): `0 < r ≤ 1` → `r * 10` (все 16 RU-источников в каталоге отдают 0..1, как и `TitleDto.rating` парсеров), `1 < r ≤ 10` → `r` без изменений, всё остальное (`≤ 0`, `NaN`, `∞`, `> 10`) — не оценка. Доли источника не перевзвешиваются (не корректируем «щедрость» TOMILOLIB с его 10.0).
+5. **Одна оценка на источник**: если у источника несколько подходящих серий, побеждает серия с `key` запроса; иначе — с максимальной оценкой (при равенстве — меньший `key`). Пример: два «Ветролома» в ZENMANGA (0.97 и 0.95) дают одну оценку 9.7.
+6. **Своя оценка запроса** (см. 7.1) добавляется/заменяет запись своего источника — так live-тайтл, ещё не попавший в каталог, тоже участвует.
+7. **Кэш**: индекс `alias → оценённые серии` (`series WHERE rating > 0`) строится лениво при первом `ratings.aggregate` и живёт в `AppState`; `catalog.index` (при `indexed > 0`) его сбрасывает. На снимке каталога: сборка ~0.5 с (release), батч из 18 593 запросов ~0.19 с.
+
+### 7.3 Данные снимка каталога (16 RU-источников, 24 452 серии)
+
+- Оценки: 18 593 серии с `rating > 0`, 5 390 с `rating = -1.0` (MANGACHAN, WAMANGA, MANGABALL_RU, COMX, SENKURO, MANGABUFF, MANGAPLUSPARSER_RU, TWOKINDS_RU — без оценок), 469 с `rating = 0`. Все валидные значения в базе лежат в 0..1 (0.1..1.0); у XCOMIC дробная точность (0.960425 = 9.6/10), у остальных шаг 0.1. Значений > 1 нет — шкала 0..1 → ×10 подтверждена данными.
+- Покрытие (Rust-индекс на снимке): у 7 782 из 18 593 оценённых серий (41.9 %) среднее считается по ≥ 2 источникам; распределение по числу источников: 1 — 10 811, 2 — 4 261, 3 — 2 384, 4 — 965, 5 — 162, 6 — 10. По источникам (строк / из них ≥ 2 источника): DESUME 2093/1457, READMANGA_RU 5114/2011, ZENMANGA 1797/1453, TOMILOLIB 496/425, XCOMIC_RU 1789/1162, SEIMANGA 3532/845, REMANGA 1101/384, SELFMANGA 2671/45.
+- Примеры: «Магическая битва» — 9.07 по 5 (TOMILOLIB 10.0, READMANGA 9.1, XCOMIC 8.86, DESUME 8.75, ZENMANGA 8.62; одинакова для ZENMANGA/READMANGA/XCOMIC-запросов); «Ван Пис» — 9.47 по 6; «Поднятие уровня в одиночку» — 9.58 по 6; «Всеведущий читатель» — 9.68 по 5; «Фогленд» — 9.72 по 5; «Абсолютная регрессия» — 9.62 по 4; «Берсерк» (ZENMANGA) — 9.48 по 3; «Twin Star Exorcists» (XCOMIC) — 8.67 по 3 (READMANGA 9.3, DESUME 8.83, XCOMIC 7.88).
+- Ограничения: разные тайтлы с одинаковым названием и без авторов могут склеиться (например, «Ветролом» — манга и вебтун); транслитерация авторов приближённая (Х/kh, С/shi); «щедрые» источники не понижаются в весе.
+
+### 7.4 Kotlin и UI
+
+- DTO (`data/RatingModels.kt`, все поля с дефолтами): `RatingSourceDto(key, sourceId, sourceName, rating)`, `RatingAggregateDto(key, average?, count, min?, max?, sources)`, `RatingsAggregateResponse(items)`, `RatingQueryDto(key, title, altTitles, authors, sourceId, sourceName, rating?)`, internal `RatingsAggregateParams(titles)`.
+- `CoreRepository.ratingsAggregate(titles: List<RatingQueryDto>): List<RatingAggregateDto>` — один JNI-вызов на батч; пустой список → `emptyList()` без вызова.
+- Чистые хелперы (`ratings/RatingAggregator.kt`): `TitleDto.toRatingQuery()`, `RATINGS_AGGREGATE_MAX_BATCH = 500`, `MIN_SOURCES_FOR_AVERAGE = 2`, `hasAverageAcrossSources()` (только `count ≥ 2` и конечное `average`), `formatAverageRating()` (0..10 → `"9.1"`, один знак, Locale.US), `formatSourceRating()` (значение ядра уже 0..10 и **не** масштабируется повторно: `1.0` → `"1.0"`), `sourcesCountLabel()` (`4 источника`), `averageSourcesPhrase()` (`среднее по 4 источникам`), `averageHeadline()` (`9.1 · 5 источников`), `compactAverageText()` (`9.1 ср.` / `9.1 · среднее по 5`), `averageContentDescription()` (`Средний рейтинг по 5 источникам: 9.1`), `sourceFor()`, `sourceRatingLabel()`, `toRatingBatches()`.
+- `TitleScreen`: при `count ≥ 2` в шапке рядом с оценкой источника показывается компактный бейдж `★ 9.1 · среднее по 5`, а после кнопок — блок «Средний рейтинг по источникам» (`RatingSummaryCard`): крупное среднее, «среднее по N источникам», диапазон «оценки от … до …», разбивка по источникам (текущий источник подсвечен «этот источник»). При `count ≤ 1` блок и бейдж не показываются. Данные — `TitleUiState.ratingAggregate/ratingLoading`, загружаются в `loadTitle` (сначала по исходному тайтлу, затем повторно, если `details` принесли другие `rating/authors/altTitles/title`); ошибки глушатся.
+- `TitleCard` (`Common.kt`): новый опциональный параметр `aggregate: RatingAggregateDto? = null` и бейдж `AverageRatingBadge` под оценкой источника (`★ 9.1 ср.`, `contentDescription` = «Средний рейтинг по N источникам: 9.1»); без `aggregate` карточка выглядит как раньше.
+- Поиск: `SearchScreen` в `LaunchedEffect(state.items)` вызывает `AppViewModel.refreshSearchRatings(items)` → один батч `ratings.aggregate` на chunk ≤ 500 (через `Dispatchers.IO`, отмена предыдущего job, ошибки → пустая карта), результат в `AppViewModel.searchRatings: StateFlow<Map<String, RatingAggregateDto>>` (только `count ≥ 2`), карточки получают `aggregate = searchRatings[title.key]`. Библиотека/обновления пока без среднего.
+- Тесты: `rust/tests/ratings_tests.rs` (13) + unit-тесты `ratings.rs` (5); `app/src/test/.../ratings/RatingAggregatorTest.kt` (9).

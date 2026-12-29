@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{named_params, params, params_from_iter, Connection, Transaction};
+use rusqlite::{named_params, params, params_from_iter, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::filter::{
@@ -150,9 +150,32 @@ CREATE TABLE IF NOT EXISTS update_inbox (
 CREATE INDEX IF NOT EXISTS idx_update_inbox_title ON update_inbox(title_key);
 "#;
 
+/// v0.3.0: persistent per-source catalog index metadata. Lets the app skip a
+/// full re-index on launch and refresh only sources the user has opened before.
+/// Append-only: never edit MIGRATION_1/MIGRATION_2 or reorder entries.
+const MIGRATION_3: &str = r#"
+CREATE TABLE IF NOT EXISTS source_index_state (
+    source_id TEXT PRIMARY KEY NOT NULL,
+    last_full_at INTEGER NOT NULL DEFAULT 0,
+    last_refresh_at INTEGER NOT NULL DEFAULT 0,
+    indexed_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+"#;
+
+/// Key/value metadata table. Used to remember the curated tag dictionary
+/// fingerprint so `series_tags` is rebuilt automatically when the dictionary
+/// (ids, labels, aliases) changes, without forcing a full catalog re-index.
+const MIGRATION_4: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+"#;
+
 /// Append-only migration list: entry `i` upgrades `user_version` from `i` to
 /// `i + 1`. Never edit or reorder existing entries; only append new ones.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
 
 /// Open (creating parent directories when needed), configure and migrate the
 /// SQLite database.
@@ -194,8 +217,85 @@ pub fn open_db(db_path: &str) -> ApiResult<Connection> {
     }
 
     run_migrations(&mut conn)?;
+    sync_tag_dictionary(&mut conn)?;
     Ok(conn)
 }
+
+const TAG_DICT_META_KEY: &str = "tag_dictionary_fingerprint";
+
+/// Re-derive every canonical `series_tags` link from the stored raw tags when
+/// the curated tag dictionary changed (new canonical tags or new aliases).
+///
+/// Without this, a newly added tag such as `erotica` (label «Эротика») would
+/// return nothing from an already-indexed catalog until the next full
+/// re-index, because `series_tags` is written at index time. Runs in a single
+/// transaction and pages through `series` in small batches to keep memory low.
+pub fn sync_tag_dictionary(conn: &mut Connection) -> ApiResult<()> {
+    let fingerprint = crate::tags::dictionary_fingerprint();
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![TAG_DICT_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Не удалось прочитать версию словаря тегов: {e}"))?;
+    if stored.as_deref() == Some(fingerprint.as_str()) {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Не удалось начать пересборку тегов каталога: {e}"))?;
+    tx.execute("DELETE FROM series_tags", [])
+        .map_err(|e| format!("Не удалось очистить связи тегов каталога: {e}"))?;
+    let mut last_id: i64 = 0;
+    loop {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, title_json FROM series WHERE id > ?1 ORDER BY id ASC LIMIT ?2")
+                .map_err(|e| format!("Не удалось подготовить чтение каталога: {e}"))?;
+            let mapped = stmt
+                .query_map(params![last_id, TAG_SYNC_BATCH], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Не удалось прочитать каталог для пересборки тегов: {e}"))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| format!("Не удалось прочитать строку каталога: {e}"))?);
+            }
+            out
+        };
+        if rows.is_empty() {
+            break;
+        }
+        {
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO series_tags (series_id, tag_id) VALUES (?1, ?2)")
+                .map_err(|e| format!("Не удалось подготовить вставку тегов: {e}"))?;
+            for (series_id, json) in &rows {
+                if let Ok(title) = serde_json::from_str::<TitleDto>(json) {
+                    for tag_id in item_canonical_tags(&title) {
+                        insert
+                            .execute(params![series_id, tag_id])
+                            .map_err(|e| format!("Не удалось сохранить тег «{tag_id}»: {e}"))?;
+                    }
+                }
+            }
+        }
+        last_id = rows.last().map(|(id, _)| *id).unwrap_or(last_id);
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TAG_DICT_META_KEY, fingerprint],
+    )
+    .map_err(|e| format!("Не удалось сохранить версию словаря тегов: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать пересборку тегов каталога: {e}"))?;
+    Ok(())
+}
+
+const TAG_SYNC_BATCH: i64 = 500;
 
 /// Apply pending migrations one by one, each in its own transaction, updating
 /// `PRAGMA user_version` to the migration index. Safe to call repeatedly.
@@ -699,7 +799,19 @@ fn where_clause(clauses: &[String]) -> String {
 ///   all tags; exclude = NOT EXISTS over excluded tags;
 /// - states/types/contentRatings compare against pre-normalized columns;
 /// - year range requires a non-NULL year inside the inclusive range.
-fn push_filter_sql(filter: &ResolvedFilter, clauses: &mut Vec<String>, params: &mut Vec<Value>) {
+fn push_filter_sql(
+    filter: &ResolvedFilter,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<Value>,
+    exclude_adult: bool,
+) {
+    if exclude_adult {
+        // Mirrors TitleDto.isAdultContent() in the app: ADULT rating or an adult-only content type.
+        clauses.push("s.content_rating_norm != 'ADULT'".to_string());
+        clauses.push(
+            "s.content_type_norm NOT IN ('HENTAI','DOUJINSHI','GAME_CG','ARTIST_CG')".to_string(),
+        );
+    }
     if !filter.include.is_empty() || !filter.exclude.is_empty() {
         clauses.push("s.raw_tag_count > 0".to_string());
     }
@@ -841,16 +953,19 @@ fn fetch_titles(conn: &Connection, sql: &str, params: &[Value]) -> ApiResult<Vec
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fts(
     conn: &Connection,
     fts_query: &str,
     filter: &ResolvedFilter,
     limit: i64,
+    offset: i64,
     index_size: i64,
+    exclude_adult: bool,
 ) -> ApiResult<SearchOutcome> {
     let mut clauses = vec!["series_fts MATCH ?".to_string()];
     let mut params = vec![Value::Text(fts_query.to_string())];
-    push_filter_sql(filter, &mut clauses, &mut params);
+    push_filter_sql(filter, &mut clauses, &mut params, exclude_adult);
     let where_sql = where_clause(&clauses);
 
     let total = count_rows(
@@ -874,9 +989,10 @@ fn run_fts(
         base_order(filter.sort)
     };
     let sql = format!(
-        "SELECT s.title_json FROM series_fts JOIN series s ON s.id = series_fts.rowid {where_sql} ORDER BY {order} LIMIT ?"
+        "SELECT s.title_json FROM series_fts JOIN series s ON s.id = series_fts.rowid {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
     );
     params.push(Value::Integer(limit));
+    params.push(Value::Integer(offset));
     let items = fetch_titles(conn, &sql, &params)?;
     Ok(SearchOutcome {
         items,
@@ -887,12 +1003,15 @@ fn run_fts(
 
 /// LIKE prefix fallback on lower-cased title and alt titles (case-insensitive
 /// for Cyrillic too, because both sides are lower-cased in Rust).
+#[allow(clippy::too_many_arguments)]
 fn run_like(
     conn: &Connection,
     query: &str,
     filter: &ResolvedFilter,
     limit: i64,
+    offset: i64,
     index_size: i64,
+    exclude_adult: bool,
 ) -> ApiResult<SearchOutcome> {
     let prefix = query.trim().to_lowercase();
     let escaped = like_escape(&prefix);
@@ -910,7 +1029,7 @@ fn run_like(
         Value::Text(pat_title.clone()),
         Value::Text(pat_alt_line),
     ];
-    push_filter_sql(filter, &mut clauses, &mut params);
+    push_filter_sql(filter, &mut clauses, &mut params, exclude_adult);
     let where_sql = where_clause(&clauses);
 
     let total = count_rows(
@@ -934,9 +1053,10 @@ fn run_like(
     } else {
         (base_order(filter.sort), Vec::new())
     };
-    let sql = format!("SELECT s.title_json FROM series s {where_sql} ORDER BY {order} LIMIT ?");
+    let sql = format!("SELECT s.title_json FROM series s {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
     params.extend(extra);
     params.push(Value::Integer(limit));
+    params.push(Value::Integer(offset));
     let items = fetch_titles(conn, &sql, &params)?;
     Ok(SearchOutcome {
         items,
@@ -945,6 +1065,10 @@ fn run_like(
     })
 }
 
+/// Maximum page size accepted by `catalog.search` (v0.3.0: raised from 10 000
+/// to 2 000 so deep-catalog UI pages stay bounded; callers paginate via `offset`).
+pub const CATALOG_SEARCH_MAX_LIMIT: i64 = 2000;
+
 /// Search the local catalog index.
 ///
 /// - Empty/whitespace query: every series matching the filter, ordered by sort
@@ -952,23 +1076,46 @@ fn run_like(
 /// - Non-empty query: FTS5 MATCH over quoted user tokens, then the filter
 ///   applied strictly (matched only). If that yields no rows, fall back to a
 ///   LIKE prefix search on titles and alt titles.
-/// - `total` is the match count before `limit`; `indexSize` is the number of
-///   series in the index.
+/// - `total` is the match count before `limit`/`offset`; `indexSize` is the
+///   number of series in the index. `limit` is clamped to `0..=2000`, `offset`
+///   to `>= 0`; negative offsets behave like 0.
 pub fn search_catalog(
     conn: &Connection,
     query: &str,
     filter: &FilterDto,
     limit: i64,
+    offset: i64,
+) -> ApiResult<SearchOutcome> {
+    search_catalog_filtered(conn, query, filter, limit, offset, None)
+}
+
+/// Same as [`search_catalog`] with an optional adult-content gate:
+/// `include_adult = Some(false)` additionally excludes titles whose
+/// `contentRating` is `ADULT` or whose `contentType` is an adult-only type
+/// (`HENTAI`, `DOUJINSHI`, `GAME_CG`, `ARTIST_CG`) — the SQL equivalent of the
+/// app's `TitleDto.isAdultContent()` check. `None`/`Some(true)` keep the
+/// previous behaviour (no adult filtering). The gate is applied before
+/// `limit`/`offset` and before `total` is counted, so previews and results
+/// agree when 18+ mode is off.
+pub fn search_catalog_filtered(
+    conn: &Connection,
+    query: &str,
+    filter: &FilterDto,
+    limit: i64,
+    offset: i64,
+    include_adult: Option<bool>,
 ) -> ApiResult<SearchOutcome> {
     let resolved = resolve_filter(filter);
-    let limit = limit.clamp(0, 10_000);
+    let limit = limit.clamp(0, CATALOG_SEARCH_MAX_LIMIT);
+    let offset = offset.max(0);
+    let exclude_adult = matches!(include_adult, Some(false));
     let index_size = count_rows(conn, "SELECT COUNT(*) FROM series", &[])?;
 
     let trimmed = query.trim();
     if trimmed.is_empty() {
         let mut clauses = Vec::new();
         let mut params = Vec::new();
-        push_filter_sql(&resolved, &mut clauses, &mut params);
+        push_filter_sql(&resolved, &mut clauses, &mut params, exclude_adult);
         let where_sql = where_clause(&clauses);
         let total = count_rows(
             conn,
@@ -983,10 +1130,11 @@ pub fn search_catalog(
             });
         }
         let sql = format!(
-            "SELECT s.title_json FROM series s {where_sql} ORDER BY {} LIMIT ?",
+            "SELECT s.title_json FROM series s {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
             base_order(resolved.sort)
         );
         params.push(Value::Integer(limit));
+        params.push(Value::Integer(offset));
         let items = fetch_titles(conn, &sql, &params)?;
         return Ok(SearchOutcome {
             items,
@@ -998,12 +1146,192 @@ pub fn search_catalog(
     let tokens = fts_tokens(trimmed);
     if !tokens.is_empty() {
         let fts_query = build_fts_query(&tokens);
-        let outcome = run_fts(conn, &fts_query, &resolved, limit, index_size)?;
+        let outcome = run_fts(
+            conn,
+            &fts_query,
+            &resolved,
+            limit,
+            offset,
+            index_size,
+            exclude_adult,
+        )?;
         if outcome.total > 0 {
             return Ok(outcome);
         }
     }
-    run_like(conn, trimmed, &resolved, limit, index_size)
+    run_like(conn, trimmed, &resolved, limit, offset, index_size, exclude_adult)
+}
+
+// ---------------------------------------------------------------------------
+// Catalog stats & persistent per-source index state (v0.3.0)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSourceStat {
+    pub source_id: String,
+    pub source_name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogStats {
+    pub total: i64,
+    pub by_source: Vec<CatalogSourceStat>,
+}
+
+/// Per-source series counts in the local catalog index, sorted by count desc
+/// (ties: sourceId asc). `sourceId`/`sourceName` come from the stored TitleDto
+/// JSON; a missing sourceId falls back to the `SOURCE:` prefix of `series.key`.
+pub fn catalog_stats(conn: &Connection) -> ApiResult<CatalogStats> {
+    let total = count_rows(conn, "SELECT COUNT(*) FROM series", &[])?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                 CASE
+                     WHEN json_extract(title_json, '$.sourceId') IS NOT NULL
+                          AND json_extract(title_json, '$.sourceId') <> ''
+                     THEN json_extract(title_json, '$.sourceId')
+                     WHEN instr(key, ':') > 0 THEN substr(key, 1, instr(key, ':') - 1)
+                     ELSE key
+                 END AS source_id,
+                 COALESCE(json_extract(title_json, '$.sourceName'), '') AS source_name,
+                 COUNT(*) AS cnt
+             FROM series
+             GROUP BY source_id
+             ORDER BY cnt DESC, source_id ASC",
+        )
+        .map_err(|e| format!("Ошибка подготовки статистики каталога: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("Ошибка чтения статистики каталога: {e}"))?;
+    let mut by_source: Vec<CatalogSourceStat> = Vec::new();
+    for row in rows {
+        let (source_id, source_name, count) =
+            row.map_err(|e| format!("Ошибка чтения статистики каталога: {e}"))?;
+        by_source.push(CatalogSourceStat {
+            source_id,
+            source_name,
+            count,
+        });
+    }
+    Ok(CatalogStats { total, by_source })
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexSourceStateDto {
+    pub source_id: String,
+    pub last_full_at: i64,
+    pub last_refresh_at: i64,
+    pub indexed_count: i64,
+    pub last_error: Option<String>,
+}
+
+/// All per-source index state rows, sorted by source_id.
+pub fn index_status(conn: &Connection) -> ApiResult<Vec<IndexSourceStateDto>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_id, last_full_at, last_refresh_at, indexed_count, last_error
+             FROM source_index_state
+             ORDER BY source_id ASC",
+        )
+        .map_err(|e| format!("Не удалось прочитать состояние индексации: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(IndexSourceStateDto {
+                source_id: row.get::<_, String>(0)?,
+                last_full_at: row.get::<_, i64>(1)?,
+                last_refresh_at: row.get::<_, i64>(2)?,
+                indexed_count: row.get::<_, i64>(3)?,
+                last_error: row.get::<_, Option<String>>(4)?,
+            })
+        })
+        .map_err(|e| format!("Не удалось прочитать состояние индексации: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("Не удалось прочитать состояние индексации: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// Mark the outcome of an indexing run for one source (see docs/CONTRACTS.md §5).
+///
+/// - `success && mode == "full"`: `last_full_at = last_refresh_at = at`,
+///   `indexed_count = indexedCount ?? existing`, `last_error = NULL`.
+/// - `success && mode == "refresh"`: `last_refresh_at = at`,
+///   `indexed_count = indexedCount ?? existing`, `last_error = NULL`.
+/// - `!success`: only `last_error = error ?? "error"`; timestamps/counts stay.
+/// - `at` missing or <= 0 means "now"; an unknown mode is an error.
+pub fn index_mark(
+    conn: &Connection,
+    source_id: &str,
+    mode: &str,
+    success: bool,
+    indexed_count: Option<i64>,
+    at: Option<i64>,
+    error: Option<&str>,
+) -> ApiResult<()> {
+    let source_id = source_id.trim();
+    if source_id.is_empty() {
+        return Err("Не указан обязательный источник (sourceId)".to_string());
+    }
+    let mode = mode.trim().to_ascii_lowercase();
+    if mode != "full" && mode != "refresh" {
+        return Err(format!(
+            "Неизвестный режим индексации «{mode}» (ожидается full или refresh)"
+        ));
+    }
+    let at = at.filter(|v| *v > 0).unwrap_or_else(now_ms);
+    let existing: Option<(i64, i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT last_full_at, last_refresh_at, indexed_count, last_error
+             FROM source_index_state WHERE source_id = ?1",
+            params![source_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(format!("Не удалось прочитать состояние индексации: {other}")),
+        })?;
+    let (mut last_full_at, mut last_refresh_at, mut count, mut last_error) = match existing {
+        Some((f, r, c, e)) => (f, r, c, e),
+        None => (0_i64, 0_i64, 0_i64, None),
+    };
+    if success {
+        let new_count = indexed_count.unwrap_or(count).max(0);
+        count = new_count;
+        last_error = None;
+        if mode == "full" {
+            last_full_at = at;
+            last_refresh_at = at;
+        } else {
+            last_refresh_at = at;
+        }
+    } else {
+        let msg = error.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("error");
+        last_error = Some(msg.to_string());
+    }
+    conn.execute(
+        "INSERT INTO source_index_state (source_id, last_full_at, last_refresh_at, indexed_count, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(source_id) DO UPDATE SET
+             last_full_at = excluded.last_full_at,
+             last_refresh_at = excluded.last_refresh_at,
+             indexed_count = excluded.indexed_count,
+             last_error = excluded.last_error",
+        params![source_id, last_full_at, last_refresh_at, count, last_error],
+    )
+    .map_err(|e| format!("Не удалось сохранить состояние индексации «{source_id}»: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1088,5 +1416,170 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(tag_ids, vec!["fantasy".to_string()]);
+    }
+
+    fn tag_ids_of(conn: &Connection, key: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT st.tag_id FROM series_tags st JOIN series s ON s.id = st.series_id
+                 WHERE s.key = ?1 ORDER BY st.tag_id",
+            )
+            .unwrap();
+        let rows = stmt.query_map(params![key], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn erotica_alias_is_indexed_and_found_in_catalog() {
+        use crate::model::RawTagDto;
+
+        let mut conn = open_db(":memory:").unwrap();
+        let title = TitleDto {
+            key: "SEIMANGA:1".into(),
+            source_id: "SEIMANGA".into(),
+            title: "Erotica Story".into(),
+            tags: vec![RawTagDto { key: "эротика".into(), title: "Эротика".into() }],
+            ..Default::default()
+        };
+        index_titles(&mut conn, &[title]).unwrap();
+        assert_eq!(tag_ids_of(&conn, "SEIMANGA:1"), vec!["erotica".to_string()]);
+
+        let filter = FilterDto {
+            include_tags: vec!["erotica".into()],
+            ..Default::default()
+        };
+        let outcome = search_catalog(&conn, "", &filter, 10, 0).unwrap();
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(outcome.items[0].key, "SEIMANGA:1");
+
+        // Filtering by the Russian alias or by "Smut" resolves to the same canonical id.
+        for alias in ["Эротика", "Erotica", "Smut"] {
+            let f = FilterDto {
+                include_tags: vec![alias.into()],
+                ..Default::default()
+            };
+            assert_eq!(search_catalog(&conn, "", &f, 10, 0).unwrap().total, 1, "alias {alias}");
+        }
+        // A title with only "Этти" must not match the erotica filter.
+        let ecchi_only = TitleDto {
+            key: "SEIMANGA:2".into(),
+            source_id: "SEIMANGA".into(),
+            title: "Ecchi Story".into(),
+            tags: vec![RawTagDto { key: "этти".into(), title: "Этти".into() }],
+            ..Default::default()
+        };
+        index_titles(&mut conn, &[ecchi_only]).unwrap();
+        assert_eq!(search_catalog(&conn, "", &filter, 10, 0).unwrap().total, 1);
+    }
+
+    #[test]
+    fn tag_dictionary_sync_rebuilds_stale_series_tags_on_open() {
+        use crate::model::RawTagDto;
+
+        let dir = std::env::temp_dir().join(format!("mangalume_store_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("catalog.db").to_string_lossy().to_string();
+
+        let created_links;
+        {
+            let mut conn = open_db(&db_path).unwrap();
+            let titles = vec![
+                TitleDto {
+                    key: "S:erotica".into(),
+                    source_id: "S".into(),
+                    title: "Erotica".into(),
+                    tags: vec![RawTagDto { key: "эротика".into(), title: "Эротика".into() }],
+                    ..Default::default()
+                },
+                TitleDto {
+                    key: "S:postapo".into(),
+                    source_id: "S".into(),
+                    title: "Post Apocalypse".into(),
+                    tags: vec![RawTagDto { key: "постапокалиптика".into(), title: "Постапокалиптика".into() }],
+                    ..Default::default()
+                },
+            ];
+            index_titles(&mut conn, &titles).unwrap();
+            created_links = (
+                tag_ids_of(&conn, "S:erotica"),
+                tag_ids_of(&conn, "S:postapo"),
+            );
+        }
+        assert_eq!(created_links.0, vec!["erotica".to_string()]);
+        assert_eq!(created_links.1, vec!["post-apocalyptic".to_string()]);
+
+        // Simulate a catalog indexed by an older dictionary: erase the canonical links and
+        // forget the stored dictionary fingerprint (the old schema had no meta table at all).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM series_tags", []).unwrap();
+            conn.execute("DELETE FROM meta", []).unwrap();
+        }
+        {
+            // Opening the database must rebuild series_tags from the stored raw tags.
+            let conn = open_db(&db_path).unwrap();
+            assert_eq!(tag_ids_of(&conn, "S:erotica"), vec!["erotica".to_string()]);
+            assert_eq!(tag_ids_of(&conn, "S:postapo"), vec!["post-apocalyptic".to_string()]);
+            let stored: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![TAG_DICT_META_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, crate::tags::dictionary_fingerprint());
+            // The catalog is searchable under the new dictionary right away.
+            let filter = FilterDto {
+                include_tags: vec!["Эротика".into()],
+                ..Default::default()
+            };
+            assert_eq!(search_catalog(&conn, "", &filter, 10, 0).unwrap().total, 1);
+        }
+        // A second open with an unchanged dictionary is a no-op and keeps links intact.
+        {
+            let conn = open_db(&db_path).unwrap();
+            assert_eq!(tag_ids_of(&conn, "S:erotica"), vec!["erotica".to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_search_filtered_excludes_adults_before_limit_and_total() {
+        let mut conn = open_db(":memory:").unwrap();
+        let mk = |key: &str, title: &str, rating: Option<&str>, ctype: Option<&str>| TitleDto {
+            key: key.into(),
+            source_id: "S".into(),
+            title: title.into(),
+            rating: 5.0,
+            content_rating: rating.map(str::to_string),
+            content_type: ctype.map(str::to_string),
+            tags: vec![crate::model::RawTagDto { key: "эротика".into(), title: "Эротика".into() }],
+            ..Default::default()
+        };
+        let titles = vec![
+            mk("S:adult", "Adult Erotica", Some("ADULT"), Some("MANGA")),
+            mk("S:hentai", "Hentai Erotica", Some("SAFE"), Some("HENTAI")),
+            mk("S:doujin", "Doujin Erotica", Some("SUGGESTIVE"), Some("DOUJINSHI")),
+            mk("S:ok", "Suggestive Erotica", Some("SUGGESTIVE"), Some("MANGA")),
+        ];
+        index_titles(&mut conn, &titles).unwrap();
+        let filter = FilterDto {
+            include_tags: vec!["erotica".into()],
+            ..Default::default()
+        };
+        // No gate (None / Some(true)) keeps all four.
+        assert_eq!(search_catalog_filtered(&conn, "", &filter, 10, 0, None).unwrap().total, 4);
+        assert_eq!(search_catalog_filtered(&conn, "", &filter, 10, 0, Some(true)).unwrap().total, 4);
+        // Gate on: only the non-adult title remains, and total/limit are computed after the gate.
+        let gated = search_catalog_filtered(&conn, "", &filter, 1, 0, Some(false)).unwrap();
+        assert_eq!(gated.total, 1);
+        assert_eq!(gated.items.len(), 1);
+        assert_eq!(gated.items[0].key, "S:ok");
+        // Query path (FTS) applies the same gate.
+        let fts = search_catalog_filtered(&conn, "Erotica", &filter, 10, 0, Some(false)).unwrap();
+        assert_eq!(fts.total, 1);
+        assert_eq!(fts.items[0].key, "S:ok");
     }
 }

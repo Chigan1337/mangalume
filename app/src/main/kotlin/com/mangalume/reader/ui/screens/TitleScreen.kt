@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,6 +75,7 @@ import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.DownloadTask
 import com.mangalume.reader.MainTab
 import com.mangalume.reader.TitleUiState
+import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.bestCoverUrl
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.chapterDisplayTitle
@@ -85,8 +87,14 @@ import com.mangalume.reader.data.resolvedTagLabels
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.stateLabel
 import com.mangalume.reader.data.thumbCoverUrl
+import com.mangalume.reader.ratings.averageSourcesPhrase
+import com.mangalume.reader.ratings.formatAverageRating
+import com.mangalume.reader.ratings.formatSourceRating
+import com.mangalume.reader.ratings.hasAverageAcrossSources
+import com.mangalume.reader.ratings.sourceRatingLabel
 import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.TitleDto
+import com.mangalume.reader.ui.components.AverageRatingBadge
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.CoverImage
@@ -226,6 +234,9 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         RatingBadge(rating = current.rating, large = true)
+                        if (ui.ratingAggregate?.hasAverageAcrossSources() == true) {
+                            AverageRatingBadge(aggregate = ui.ratingAggregate, large = true, showCount = true)
+                        }
                     }
                 }
                 CircleIconButton(
@@ -341,6 +352,18 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+
+        // ------------------------------------------ Average across sources
+        val ratingAggregate = ui.ratingAggregate
+        if (ratingAggregate != null && ratingAggregate.hasAverageAcrossSources()) {
+            item(key = "title_ratings") {
+                RatingSummaryCard(
+                    aggregate = ratingAggregate,
+                    currentSourceId = current.sourceId,
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp),
+                )
             }
         }
 
@@ -542,6 +565,114 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                 onRetryDownload = { vm.retryDownload(it) },
                 onToggleRead = { vm.toggleChapterRead(current, chapter, !isRead) },
             )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Average rating across sources (v0.3.0)
+// ---------------------------------------------------------------------------
+
+/**
+ * Detail-screen block «Средний рейтинг по источникам»: big average, phrase
+ * «среднее по N источникам», score spread and a per-source breakdown with the
+ * currently opened source highlighted. Only rendered when count >= 2.
+ */
+@Composable
+private fun RatingSummaryCard(
+    aggregate: RatingAggregateDto,
+    currentSourceId: String,
+    modifier: Modifier = Modifier,
+) {
+    val averageText = formatAverageRating(aggregate.average) ?: return
+    val rows = aggregate.sources.filter { formatSourceRating(it.rating) != null }
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = null,
+                    tint = Ml.Amber,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Средний рейтинг по источникам",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    text = averageText,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Ml.AmberSoft,
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.padding(bottom = 3.dp)) {
+                    Text(
+                        text = averageSourcesPhrase(aggregate.count),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    val min = formatSourceRating(aggregate.min)
+                    val max = formatSourceRating(aggregate.max)
+                    if (min != null && max != null && min != max) {
+                        Text(
+                            text = "оценки от $min до $max",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            )
+            Spacer(Modifier.height(6.dp))
+            rows.forEach { source ->
+                val isCurrent = source.sourceId == currentSourceId
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = sourceRatingLabel(source),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isCurrent) {
+                        Text(
+                            text = "этот источник",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                    Text(
+                        text = formatSourceRating(source.rating).orEmpty(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Ml.AmberSoft,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
+            }
         }
     }
 }

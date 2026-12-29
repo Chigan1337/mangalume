@@ -135,7 +135,15 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
                 label = "rootOnboarding",
             ) { done ->
                 if (!done) {
-                    OnboardingScreen(onStart = { adult -> vm.completeOnboarding(adult) })
+                    OnboardingScreen(
+                        onStart = { adult ->
+                            val language = com.mangalume.reader.lang.LanguagePreferences
+                                .searchSettings(vm.container.prefs).language
+                            vm.applyOnboardingLanguage(language)
+                            vm.completeOnboarding(adult)
+                        },
+                        onLanguageChange = { language -> vm.applyOnboardingLanguage(language) },
+                    )
                 } else {
                     val screen = stack.lastOrNull() ?: Screen.Tab(MainTab.LIBRARY)
                     if (screen is Screen.Reader) {

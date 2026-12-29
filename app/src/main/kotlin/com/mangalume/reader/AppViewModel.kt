@@ -4,10 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.request.ImageRequest
+import com.mangalume.reader.catalog.CatalogIndexProgress
+import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.QuickFilter
+import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.SavedSearchDto
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.UpdatesInboxItem
@@ -16,10 +19,15 @@ import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.mergeTitle
 import com.mangalume.reader.data.normalizeTag
+import com.mangalume.reader.data.pluralSources
+import com.mangalume.reader.data.pluralTitles
 import com.mangalume.reader.data.readingOrderChapters
 import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.toggleQuick
+import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
+import com.mangalume.reader.ratings.hasAverageAcrossSources
+import com.mangalume.reader.ratings.toRatingQuery
 import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourceDto
@@ -32,11 +40,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -79,6 +89,9 @@ data class TitleUiState(
     val alternativesLoading: Boolean = false,
     val alternativesSearched: Boolean = false,
     val migratingKey: String? = null,
+    /** v0.3.0: average rating across all sources for the opened title (`ratings.aggregate`). */
+    val ratingAggregate: RatingAggregateDto? = null,
+    val ratingLoading: Boolean = false,
 )
 
 enum class UpdateSourceStatus { QUEUED, LOADING, DONE, EMPTY, ERROR }
@@ -116,6 +129,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val coordinator: SearchCoordinator = container.searchCoordinator
     val downloads: DownloadManager = container.downloadManager
     private val imageLoader = container.imageLoader
+    private val healthStore: SourceHealthStore = sources.healthStore
+    private val catalogIndexer = container.catalogIndexer
 
     // ----------------------------------------------------------- preferences
     val onboardingDone: StateFlow<Boolean> = sources.onboardingDone
@@ -124,6 +139,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val defaultScopeAll: StateFlow<Boolean> = sources.defaultScopeAll
     val sourcesState: StateFlow<SourcesUiState> = sources.state
     val languageFilter: StateFlow<String?> = sources.languageFilter
+
+    /** Live per-source health (verified/failures/cooldown/latency); collected by the Sources screen. */
+    val sourceHealth: StateFlow<Map<String, SourceHealthInfo>> = healthStore.health
 
     // ------------------------------------------------------------ navigation
     val backStack = MutableStateFlow<List<Screen>>(listOf(Screen.Tab(MainTab.LIBRARY)))
@@ -146,9 +164,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val searchFilter = MutableStateFlow(FilterDto())
     val searchScope = MutableStateFlow(SearchScope.PINNED)
 
+    /** Progress of the deep background catalog indexer (active/phase/doneSources/totalSources/indexedTitles). */
+    val catalogIndexState: StateFlow<CatalogIndexProgress> = catalogIndexer.state
+
     // --------------------------------------------------- updates / title / etc
     val updates = MutableStateFlow(UpdatesState())
     val titleState = MutableStateFlow(TitleUiState())
+
+    /** v0.3.0: cross-source rating aggregates for current search results (title key → aggregate, count ≥ 2). */
+    val searchRatings = MutableStateFlow<Map<String, RatingAggregateDto>>(emptyMap())
+    private var searchRatingsJob: Job? = null
 
     /** Downloads visible in the current 18+ mode; adult tasks stay on disk but are hidden when 18+ is off. */
     val downloadsState: StateFlow<List<DownloadTask>> =
@@ -178,6 +203,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var updatesJob: Job? = null
     private var inboxJob: Job? = null
     private var progressErrorShown = false
+    private var catalogWasActive = false
+    private var catalogHandledKey: Pair<Long, Int>? = null
+    private var suppressIndexMessageOnce = false
 
     init {
         viewModelScope.launch { sources.load() }
@@ -185,12 +213,57 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refreshLibrary()
         refreshHistory()
         refreshSaved()
+        observeCatalogIndexer()
+        // Startup incremental refresh: after a full catalog exists, only refresh sources the user has read.
+        viewModelScope.launch {
+            delay(AUTO_REFRESH_START_DELAY_MS)
+            autoRefreshReadSources()
+        }
         viewModelScope.launch {
             val all = sources.defaultScopeAll.first()
             searchScope.value = if (all) SearchScope.ALL else SearchScope.PINNED
         }
         container.core.initError?.let { emit("Ядро недоступно: $it") }
         container.facadeError?.let { emit("Источники недоступны: $it") }
+    }
+
+    /**
+     * Watches the deep catalog indexer: when a run finishes successfully, refresh the current search so
+     * freshly indexed titles appear as cached catalog matches, and tell the user how many titles were added.
+     * Searching never starts the indexer, so re-running the search cannot loop.
+     */
+    private fun observeCatalogIndexer() {
+        viewModelScope.launch {
+            catalogIndexer.state.collect { progress ->
+                val wasActive = catalogWasActive
+                catalogWasActive = progress.active
+                val key = progress.lastIndexedAt to progress.indexedTitles
+                if (catalogHandledKey == null) {
+                    // First observation: remember what was already there before this ViewModel existed. If a run is
+                    // already active, zero its count so its completion (active -> false) still notifies below.
+                    catalogHandledKey = if (progress.active) (progress.lastIndexedAt to 0) else key
+                    return@collect
+                }
+                if (progress.active) return@collect
+                val finishedNow = wasActive
+                val keyChanged = key != catalogHandledKey
+                if ((finishedNow || keyChanged) && progress.indexedTitles > 0) {
+                    catalogHandledKey = key
+                    val count = progress.indexedTitles
+                    // Silent startup refresh: skip the snackbar, but still refresh the active search below.
+                    val silent = suppressIndexMessageOnce
+                    suppressIndexMessageOnce = false
+                    if (!silent) emit("Каталог обновлён: +$count ${pluralTitles(count)}")
+                    if (coordinator.state.value.requestId != 0L) {
+                        runSearch(searchQuery.value, searchFilter.value, searchScope.value)
+                    }
+                } else {
+                    // Remember idle states (including empty/failed runs) so they never trigger later.
+                    catalogHandledKey = key
+                    if (finishedNow || keyChanged) suppressIndexMessageOnce = false
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- messages
@@ -236,6 +309,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             else -> if (stack.size > 1) backStack.value = stack.dropLast(1)
+        }
+    }
+
+    /** Applies the language picked in onboarding: syncs the Sources filter and enables verified sources. */
+    fun applyOnboardingLanguage(language: String) {
+        val normalized = com.mangalume.reader.lang.normalizeSearchLanguage(language)
+        if (normalized == com.mangalume.reader.lang.LANGUAGE_ALL) {
+            setLanguageFilter(null)
+        } else {
+            setLanguageFilter(normalized)
+            if (normalized != com.mangalume.reader.lang.LANGUAGE_RU) enableLanguage(normalized)
         }
     }
 
@@ -492,6 +576,166 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (st.requestId == 0L && !st.active) {
             runSearch(searchQuery.value, searchFilter.value, searchScope.value)
         }
+        // One-time, non-blocking deep catalog build once the sources are loaded and the user opens Search.
+        if (!container.prefs.getBoolean(PREF_AUTO_CATALOG, false)) {
+            viewModelScope.launch {
+                if (!sources.state.value.loaded) {
+                    withTimeoutOrNull(10_000L) { sources.state.first { it.loaded || it.error != null } }
+                }
+                // A startup incremental refresh (or manual run) may be using the indexer right now: wait for it
+                // (bounded) so the one-time full build is neither mistaken for "already indexed" nor dropped.
+                if (catalogIndexState.value.active) {
+                    withTimeoutOrNull(INCREMENTAL_WAIT_MS) { catalogIndexState.first { !it.active } }
+                }
+                maybeAutoBuildCatalog()
+            }
+        }
+    }
+
+    /**
+     * Starts the one-time full catalog index after the sources load, unless [PREF_AUTO_CATALOG] is already set
+     * (full build already launched or cancelled earlier), English is the active language filter, an indexer run
+     * is still active, or a full index already exists according to per-source SQLite metadata
+     * (`indexStatus().any { lastFullAt > 0 }`). An incremental refresh of read sources does NOT count as a full
+     * index (`lastFullAt` stays 0), so it can never cause the one-time full build to be skipped. When busy,
+     * returns without consuming the one-time pref so a later Search tab entry can still run it.
+     */
+    private suspend fun maybeAutoBuildCatalog() {
+        if (container.prefs.getBoolean(PREF_AUTO_CATALOG, false)) return
+        val srcState = sources.state.value
+        if (!srcState.loaded) return
+        val lang = languageFilter.value
+        if (lang == "en") return
+        if (catalogIndexState.value.active) return
+        val fullIndexExists = try {
+            withContext(Dispatchers.IO) { core.indexStatus().any { it.lastFullAt > 0L } }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
+        }
+        if (fullIndexExists) {
+            container.prefs.edit().putBoolean(PREF_AUTO_CATALOG, true).apply()
+            return
+        }
+        // Mark before starting so a failed, cancelled or empty full build never retries on every tab entry.
+        container.prefs.edit().putBoolean(PREF_AUTO_CATALOG, true).apply()
+        buildCatalogIndex(lang ?: "ru")
+    }
+
+    /**
+     * Builds the local deep catalog index over healthy sources visible in the current 18+ mode, restricted to
+     * [language] (null = all languages, default "ru"). Uses the active include-tags plus [DEFAULT_INDEX_TAGS].
+     */
+    fun buildCatalogIndex(language: String? = "ru") {
+        val srcState = sources.state.value
+        if (!srcState.loaded) {
+            emit("Список источников ещё загружается")
+            return
+        }
+        val lang = normalizeLanguageFilter(language)
+        val selected = srcState.visibleSources(adultEnabled.value)
+            .filter { !it.isBroken && healthStore.isHealthy(it.id) && (lang == null || it.languageCode() == lang) }
+        if (selected.isEmpty()) {
+            emit("Нет проверенных источников для каталога")
+            return
+        }
+        val tagIds = (searchFilter.value.includeTags + DEFAULT_INDEX_TAGS).distinct()
+        try {
+            val started = catalogIndexer.start(selected, deep = true, tagIds = tagIds)
+            if (started) {
+                // An explicit full build also satisfies the one-time auto build.
+                container.prefs.edit().putBoolean(PREF_AUTO_CATALOG, true).apply()
+                emit("Индексация каталога: ${selected.size} ${pluralSources(selected.size)}")
+            } else {
+                emit("Индексация каталога уже идёт")
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            emit("Не удалось запустить индексацию: ${t.friendlyMessage()}")
+        }
+    }
+
+    /** Stops an in-flight deep catalog indexing pass; already indexed titles stay in the catalog. */
+    fun cancelCatalogIndex() {
+        try {
+            catalogIndexer.cancel()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Stops the active live source search and keeps already found items on screen. */
+    fun cancelSearch() {
+        coordinator.cancel()
+    }
+
+    /**
+     * Incremental startup refresh of the catalog: only sources that contain titles from the user's reading
+     * history are refreshed (`deep = false`, up to two latest pages per source). Runs at most once per app
+     * process, is throttled across launches via [PREF_AUTO_REFRESH_AT] (15 min), skips when the indexer is busy
+     * (without touching the throttle), filters sources by loaded/healthy/enabled/18+ state (no language filter),
+     * caps at [AUTO_REFRESH_MAX_SOURCES] most recent distinct sources, and never crashes startup. The completion
+     * is silent (no snackbar) but still refreshes an already started search.
+     */
+    fun autoRefreshReadSources() {
+        if (autoRefreshProcessHandled) return
+        autoRefreshProcessHandled = true
+        viewModelScope.launch { runAutoRefreshReadSources() }
+    }
+
+    private suspend fun runAutoRefreshReadSources() {
+        try {
+            val now = System.currentTimeMillis()
+            val last = container.prefs.getLong(PREF_AUTO_REFRESH_AT, 0L)
+            if (last > 0L && now >= last && now - last < AUTO_REFRESH_MIN_INTERVAL_MS) return
+            if (!sources.state.value.loaded) {
+                withTimeoutOrNull(10_000L) { sources.state.first { it.loaded || it.error != null } }
+            }
+            if (!sources.state.value.loaded) return
+            // If a full-index build or another run is already active, skip this launch without marking throttle.
+            if (catalogIndexer.state.value.active) return
+            val entries = try {
+                withContext(Dispatchers.IO) { core.historyList(50) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val historySourceIds = entries.map { it.title.sourceId }.filter { it.isNotBlank() }
+            if (historySourceIds.isEmpty()) return
+            val srcState = sources.state.value
+            val adult = adultEnabled.value
+            val selected = selectReadRefreshSources(
+                historySourceIds = historySourceIds,
+                sources = srcState.sources,
+                enabledIds = srcState.enabledIds,
+                isHealthy = { healthStore.isHealthy(it) },
+                adultAllowed = { adult || !it.isAdult },
+                max = AUTO_REFRESH_MAX_SOURCES,
+            )
+            if (selected.isEmpty()) return
+            if (catalogIndexer.state.value.active) return
+            suppressIndexMessageOnce = true
+            val started = try {
+                catalogIndexer.start(selected, deep = false)
+            } catch (c: CancellationException) {
+                suppressIndexMessageOnce = false
+                throw c
+            } catch (_: Throwable) {
+                suppressIndexMessageOnce = false
+                false
+            }
+            if (started) {
+                container.prefs.edit().putLong(PREF_AUTO_REFRESH_AT, System.currentTimeMillis()).apply()
+            } else {
+                suppressIndexMessageOnce = false
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            // Startup refresh is best-effort and must never crash or block the app.
+        }
     }
 
     fun runSearch(
@@ -535,8 +779,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun previewCacheCount(query: String, filter: FilterDto): Int? = try {
+        val adult = adultEnabled.value
         withContext(Dispatchers.IO) {
-            core.catalogSearch(query.trim(), filter.sanitized(adultEnabled.value), 1).total
+            // includeAdult keeps the preview count consistent with the adult filter applied by search.
+            core.catalogSearch(
+                query = query.trim(),
+                filter = filter.sanitized(adult),
+                limit = 1,
+                includeAdult = adult,
+            ).total
         }
     } catch (c: CancellationException) {
         throw c
@@ -569,17 +820,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onSourcesChanged()
     }
 
+    /** Enables only healthy sources (audit-verified or proven by live successes) for the current language/18+ mode. */
     fun enableAllSources() {
         sources.enableAll()
         onSourcesChanged()
     }
+
+    /** Legacy advanced action: enables every non-broken source including unverified ones. */
+    fun enableAllIncludingUnverified() {
+        sources.enableAllIncludingUnverified()
+        onSourcesChanged()
+    }
+
+    /** Clears runtime health stats (failures, cooldown, latency) for one source; verified ids stay verified. */
+    fun resetSourceHealth(sourceId: String) {
+        healthStore.resetSource(sourceId)
+        emit("Здоровье источника сброшено")
+    }
+
+    /** Clears runtime health stats for every source (verified seed is kept). */
+    fun resetAllSourceHealth() {
+        healthStore.resetAll()
+        emit("Здоровье источников сброшено")
+    }
+
+    /** Whether the source is currently healthy/searchable; collect [sourceHealth] for recomposition. */
+    fun isSourceHealthy(sourceId: String): Boolean = healthStore.isHealthy(sourceId)
+
+    /** Number of enabled visible sources that are healthy right now. */
+    fun enabledHealthyCount(): Int = sources.enabledHealthyCount()
 
     /** Filters the Sources screen and scopes "Включить все" to a single language; null = all languages. */
     fun setLanguageFilter(code: String?) {
         sources.setLanguageFilter(code)
     }
 
-    /** Selects a language, enables all its sources and pins verified defaults for it. */
+    /** Selects a language, enables its healthy sources and pins verified defaults for it. */
     fun enableLanguage(code: String) {
         sources.enableLanguage(code)
         onSourcesChanged()
@@ -965,6 +1241,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             alternativesLoading = false,
             alternativesSearched = false,
             migratingKey = null,
+            ratingAggregate = null,
+            ratingLoading = true,
         )
         titleJob = viewModelScope.launch {
             val resolvedTitle = CompletableDeferred<TitleDto>()
@@ -1027,6 +1305,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 launch {
+                    // v0.3.0: average rating across sources. Ask the core right away with the title we
+                    // have, then re-ask once details bring a fresher rating/authors/alt titles. Optional:
+                    // any failure leaves the aggregate block hidden.
+                    try {
+                        var aggregate = withContext(Dispatchers.IO) {
+                            core.ratingsAggregate(listOf(base.toRatingQuery())).firstOrNull()
+                        }
+                        titleState.update {
+                            if (it.key == base.key) it.copy(ratingAggregate = aggregate, ratingLoading = false) else it
+                        }
+                        val fresh = resolvedTitle.await()
+                        val changed = fresh.title != base.title || fresh.rating != base.rating ||
+                            fresh.authors != base.authors || fresh.altTitles != base.altTitles
+                        if (changed) {
+                            aggregate = withContext(Dispatchers.IO) {
+                                core.ratingsAggregate(listOf(fresh.toRatingQuery())).firstOrNull()
+                            }
+                            titleState.update {
+                                if (it.key == base.key) it.copy(ratingAggregate = aggregate, ratingLoading = false) else it
+                            }
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        titleState.update {
+                            if (it.key == base.key) it.copy(ratingLoading = false) else it
+                        }
+                    }
+                }
+                launch {
                     // Similar titles: seed the catalog with the resolved title first, then ask the core.
                     try {
                         val seed = resolvedTitle.await()
@@ -1057,6 +1365,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryTitle() {
         val t = titleState.value.title ?: return
         loadTitle(t)
+    }
+
+    // ------------------------------------------------------- search ratings
+
+    /**
+     * v0.3.0: batch-loads averaged ratings across sources for the visible search results
+     * (`ratings.aggregate`, one JNI call per chunk of [RATINGS_AGGREGATE_MAX_BATCH] titles).
+     * Non-blocking and optional: failures just leave [searchRatings] empty.
+     */
+    fun refreshSearchRatings(items: List<TitleDto>) {
+        searchRatingsJob?.cancel()
+        val titles = items.distinctBy { it.key }
+        if (titles.isEmpty()) {
+            searchRatings.value = emptyMap()
+            return
+        }
+        searchRatingsJob = viewModelScope.launch {
+            try {
+                val aggregates = ArrayList<RatingAggregateDto>(titles.size)
+                withContext(Dispatchers.IO) {
+                    titles.chunked(RATINGS_AGGREGATE_MAX_BATCH).forEach { chunk ->
+                        aggregates.addAll(core.ratingsAggregate(chunk.map { it.toRatingQuery() }))
+                    }
+                }
+                searchRatings.value = aggregates
+                    .filter { it.hasAverageAcrossSources() }
+                    .associateBy { it.key }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                searchRatings.value = emptyMap()
+            }
+        }
     }
 
     // ------------------------------------------------------------- read marks
@@ -1391,7 +1732,57 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_ALTERNATIVE_SOURCES = 6
         private const val MAX_SEARCH_ALTERNATIVES = 8
         private const val MAX_TOTAL_ALTERNATIVES = 16
+        private const val PREF_AUTO_CATALOG = "auto_catalog_v1"
+        private const val PREF_AUTO_REFRESH_AT = "auto_refresh_read_sources_at"
+        private const val AUTO_REFRESH_MIN_INTERVAL_MS = 15 * 60_000L
+        private const val AUTO_REFRESH_START_DELAY_MS = 2_500L
+        private const val AUTO_REFRESH_MAX_SOURCES = 8
+        private const val INCREMENTAL_WAIT_MS = 45_000L
+
+        /** Process-wide guard: the startup read-source refresh runs at most once per app process. */
+        @Volatile
+        private var autoRefreshProcessHandled = false
+
+        /**
+         * Popular canonical tags requested from every source when building the deep catalog index.
+         * Single source of truth: [CatalogIndexer.DEFAULT_TAG_IDS] (includes erotica since the dictionary
+         * update so «Эротика» tag passes run on every source that exposes the genre natively).
+         */
+        val DEFAULT_INDEX_TAGS: List<String> = CatalogIndexer.DEFAULT_TAG_IDS
     }
+}
+
+/**
+ * Pure selection for the startup read-source refresh: walks [historySourceIds] in history order (most recent
+ * first), keeps just the ids present in [sources] (non-broken), enabled, healthy and allowed by the 18+ mode,
+ * dedupes and returns at most [max] sources. Unknown, disabled, broken, unhealthy and disallowed sources are
+ * skipped; no language filter is applied.
+ */
+internal fun selectReadRefreshSources(
+    historySourceIds: List<String>,
+    sources: List<SourceDto>,
+    enabledIds: Set<String>,
+    isHealthy: (String) -> Boolean,
+    adultAllowed: (SourceDto) -> Boolean,
+    max: Int = 8,
+): List<SourceDto> {
+    if (historySourceIds.isEmpty() || max <= 0) return emptyList()
+    val byId = sources.filter { !it.isBroken }.distinctBy { it.id }.associateBy { it.id }
+    if (byId.isEmpty()) return emptyList()
+    val out = ArrayList<SourceDto>(minOf(max, historySourceIds.size))
+    val seen = HashSet<String>()
+    for (raw in historySourceIds) {
+        val id = raw.trim()
+        if (id.isEmpty()) continue
+        if (!seen.add(id)) continue
+        if (id !in enabledIds) continue
+        val src = byId[id] ?: continue
+        if (!adultAllowed(src)) continue
+        if (!isHealthy(id)) continue
+        out.add(src)
+        if (out.size >= max) break
+    }
+    return out
 }
 
 private val ALT_WORD_REGEX = Regex("[^\\p{L}\\p{N}]+")

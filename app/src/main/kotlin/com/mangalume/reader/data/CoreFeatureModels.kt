@@ -94,6 +94,39 @@ data class ReadListResponse(
 )
 
 // ---------------------------------------------------------------------------
+// v0.3.0 core feature DTOs: catalog stats, pagination and per-source index state
+// (mirror docs/CONTRACTS.md §5; camelCase keys)
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class CatalogSourceStat(
+    val sourceId: String = "",
+    val sourceName: String = "",
+    val count: Int = 0,
+)
+
+@Serializable
+data class CatalogStats(
+    val total: Int = 0,
+    val bySource: List<CatalogSourceStat> = emptyList(),
+)
+
+/** Persistent per-source catalog index metadata (`index.status` / `index.mark`). */
+@Serializable
+data class IndexSourceStateDto(
+    val sourceId: String = "",
+    val lastFullAt: Long = 0L,
+    val lastRefreshAt: Long = 0L,
+    val indexedCount: Int = 0,
+    val lastError: String? = null,
+)
+
+@Serializable
+data class IndexStatusResponse(
+    val items: List<IndexSourceStateDto> = emptyList(),
+)
+
+// ---------------------------------------------------------------------------
 // Internal request payloads
 // ---------------------------------------------------------------------------
 
@@ -156,4 +189,29 @@ internal data class SimilarParams(
 @Serializable
 internal data class BackupImportParams(
     val data: String,
+)
+
+/**
+ * `catalog.search` payload with v0.3.0 `offset` (kept separate from the v0.1 `CatalogSearchParams`).
+ * `includeAdult = false` hides adult-rated titles (ADULT rating or HENTAI/DOUJINSHI/GAME_CG/ARTIST_CG
+ * content type) in SQL before LIMIT/total, so 18+ titles neither eat the page limit nor inflate counts.
+ */
+@Serializable
+internal data class CatalogSearchPageParams(
+    val query: String,
+    val filter: FilterDto,
+    val limit: Int,
+    val offset: Int = 0,
+    val includeAdult: Boolean = true,
+)
+
+/** `index.mark` payload; null optional fields are omitted by the core's Json config or ignored by Rust. */
+@Serializable
+internal data class IndexMarkParams(
+    val sourceId: String,
+    val mode: String,
+    val success: Boolean = true,
+    val indexedCount: Int? = null,
+    val at: Long? = null,
+    val error: String? = null,
 )

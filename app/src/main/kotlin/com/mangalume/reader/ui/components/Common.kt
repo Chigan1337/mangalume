@@ -57,6 +57,8 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -70,12 +72,16 @@ import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.displayTags
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.ratingText
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.thumbCoverUrl
+import com.mangalume.reader.ratings.averageContentDescription
+import com.mangalume.reader.ratings.compactAverageText
+import com.mangalume.reader.ratings.hasAverageAcrossSources
 import com.mangalume.reader.sources.TitleDto
 import com.mangalume.reader.ui.theme.Ml
 
@@ -235,6 +241,47 @@ fun Pill(
     }
 }
 
+/**
+ * Subtle second badge with the cross-source average rating: `★ 9.1 ср.` on cards or
+ * `★ 9.1 · среднее по 5` when [showCount]. Renders nothing unless [aggregate] has an average
+ * backed by at least two rated sources, so cards without cross-source data look unchanged.
+ */
+@Composable
+fun AverageRatingBadge(
+    aggregate: RatingAggregateDto?,
+    modifier: Modifier = Modifier,
+    large: Boolean = false,
+    showCount: Boolean = false,
+) {
+    val text = aggregate?.compactAverageText(showCount = showCount) ?: return
+    val description = aggregate.averageContentDescription() ?: text
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color(0xFF0B0A12).copy(alpha = 0.78f))
+            .padding(
+                horizontal = if (large) 12.dp else 8.dp,
+                vertical = if (large) 6.dp else 4.dp,
+            )
+            .semantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Star,
+            contentDescription = null,
+            tint = Ml.Amber,
+            modifier = Modifier.size(if (large) 18.dp else 13.dp),
+        )
+        Text(
+            text = text,
+            color = Ml.AmberSoft,
+            style = if (large) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Title card (cover-forward, shared by library / search / updates)
 // ---------------------------------------------------------------------------
@@ -249,6 +296,7 @@ fun TitleCard(
     tagsOverride: List<String>? = null,
     onLongClick: (() -> Unit)? = null,
     showTags: Boolean = true,
+    aggregate: RatingAggregateDto? = null,
 ) {
     val shape = RoundedCornerShape(22.dp)
     val tags = remember(title.key, title.tags, aliasIndex, tagsOverride) {
@@ -291,10 +339,22 @@ fun TitleCard(
                         )
                     )
             )
-            RatingBadge(
-                rating = title.rating,
-                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-            )
+            if (aggregate?.hasAverageAcrossSources() == true) {
+                // Own source rating on top, subtle cross-source average underneath.
+                Column(
+                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RatingBadge(rating = title.rating)
+                    AverageRatingBadge(aggregate = aggregate)
+                }
+            } else {
+                RatingBadge(
+                    rating = title.rating,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                )
+            }
             if (title.isAdultContent()) {
                 Pill(
                     text = "18+",

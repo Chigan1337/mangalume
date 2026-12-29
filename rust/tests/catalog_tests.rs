@@ -726,3 +726,45 @@ fn catalog_active_filter_set_equals_filter_evaluate_matched_set() {
         assert_eq!(data["indexSize"], 8);
     }
 }
+
+#[test]
+fn catalog_search_include_adult_gate_filters_before_limit_and_total() {
+    let t = TestCore::new();
+    let mut adult = title("SRC:adult", "Adult Erotica");
+    adult["contentRating"] = json!("ADULT");
+    adult["contentType"] = json!("MANGA");
+    adult["tags"] = json!([tag("Эротика", "эротика")]);
+    let mut hentai = title("SRC:hentai", "Hentai Erotica");
+    hentai["contentRating"] = json!("SAFE");
+    hentai["contentType"] = json!("HENTAI");
+    hentai["tags"] = json!([tag("Эротика", "эротика")]);
+    let mut doujin = title("SRC:doujin", "Doujin Erotica");
+    doujin["contentRating"] = json!("SUGGESTIVE");
+    doujin["contentType"] = json!("DOUJINSHI");
+    doujin["tags"] = json!([tag("Smut", "")]);
+    let mut safe = title("SRC:safe", "Suggestive Erotica");
+    safe["contentRating"] = json!("SUGGESTIVE");
+    safe["contentType"] = json!("MANGA");
+    safe["tags"] = json!([tag("Эротика", "эротика")]);
+    t.ok("catalog.index", json!({"titles": [adult, hentai, doujin, safe]}));
+
+    let filter = json!({"includeTags": ["Эротика"]});
+    // Without the gate (field omitted / true) all four are returned.
+    let all = t.ok("catalog.search", json!({"query": "", "filter": filter, "limit": 10}));
+    assert_eq!(all["total"], 4);
+    let all_true = t.ok("catalog.search", json!({"query": "", "filter": filter, "limit": 10, "includeAdult": true}));
+    assert_eq!(all_true["total"], 4);
+
+    // With the gate only the non-adult title remains; total is counted after the gate.
+    let gated = t.ok("catalog.search", json!({"query": "", "filter": filter, "limit": 10, "includeAdult": false}));
+    assert_eq!(gated["total"], 1);
+    assert_eq!(item_keys(&gated), vec!["SRC:safe".to_string()]);
+    // Limit smaller than the unfiltered set still returns the non-adult title (gate runs before LIMIT).
+    let limited = t.ok("catalog.search", json!({"query": "", "filter": filter, "limit": 1, "includeAdult": false}));
+    assert_eq!(limited["total"], 1);
+    assert_eq!(item_keys(&limited), vec!["SRC:safe".to_string()]);
+    // Query path (FTS) applies the same gate.
+    let fts = t.ok("catalog.search", json!({"query": "Erotica", "filter": filter, "limit": 10, "includeAdult": false}));
+    assert_eq!(fts["total"], 1);
+    assert_eq!(item_keys(&fts), vec!["SRC:safe".to_string()]);
+}

@@ -9,6 +9,7 @@ pub mod api;
 pub mod features;
 pub mod filter;
 pub mod model;
+pub mod ratings;
 pub mod store;
 pub mod tags;
 

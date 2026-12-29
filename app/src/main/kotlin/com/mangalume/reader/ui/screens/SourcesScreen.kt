@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Search
@@ -65,10 +66,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.SELECTABLE_LANGUAGES
+import com.mangalume.reader.SourceHealthInfo
 import com.mangalume.reader.data.contentTypeLabel
+import com.mangalume.reader.data.pluralSources
 import com.mangalume.reader.languageCode
 import com.mangalume.reader.languageLabel
 import com.mangalume.reader.sources.SourceDto
+import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.EmptyState
 import com.mangalume.reader.ui.components.ErrorCard
@@ -77,26 +81,57 @@ import com.mangalume.reader.ui.components.MlTopHeader
 import com.mangalume.reader.ui.components.MonogramAvatar
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private const val SOURCE_TAB_ALL = 0
 private const val SOURCE_TAB_ENABLED = 1
 private const val SOURCE_TAB_PINNED = 2
+private const val SOURCE_TAB_PROBLEM = 3
 
 /** Human-readable source title; never repeats the parser id as the main label when a title exists. */
 private fun sourceDisplayTitle(source: SourceDto): String =
     source.title.trim().ifBlank { source.name.trim().ifBlank { source.id } }
+
+/** Display state derived from the backend health record; `null` (no record yet) counts as unverified. */
+private enum class SourceStatus { VERIFIED_OK, HEALTHY_LEARNED, FAILING_COOLDOWN, UNVERIFIED }
+
+private fun SourceHealthInfo?.status(now: Long): SourceStatus {
+    if (this == null) return SourceStatus.UNVERIFIED
+    return when {
+        verified && failures < 2 && cooldownUntil <= now -> SourceStatus.VERIFIED_OK
+        !verified && successes > 0 && failures < 2 && cooldownUntil <= now -> SourceStatus.HEALTHY_LEARNED
+        failures >= 2 || cooldownUntil > now -> SourceStatus.FAILING_COOLDOWN
+        else -> SourceStatus.UNVERIFIED
+    }
+}
+
+/** "Проблемные" tab predicate: health data exists and marks the source unverified or failing. */
+private fun SourceHealthInfo?.isProblem(): Boolean =
+    this?.let { it.failures > 0 || !it.verified } == true
+
+private fun SourceHealthInfo?.isHealthy(now: Long): Boolean {
+    val st = status(now)
+    return st == SourceStatus.VERIFIED_OK || st == SourceStatus.HEALTHY_LEARNED
+}
+
+private fun cooldownClock(until: Long): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(until))
 
 @Composable
 fun SourcesScreen(vm: AppViewModel) {
     val state by vm.sourcesState.collectAsStateWithLifecycle()
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
     val activeLanguage by vm.languageFilter.collectAsStateWithLifecycle()
+    val health by vm.sourceHealth.collectAsStateWithLifecycle()
     var search by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf(SOURCE_TAB_ALL) }
     var confirmDisableAll by remember { mutableStateOf(false) }
+    var confirmEnableAllProblem by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val focusManager = LocalFocusManager.current
+    val now = remember(health) { System.currentTimeMillis() }
 
     val allVisible = remember(state, adult) { state.visibleSources(adult) }
     val languages = remember(allVisible) {
@@ -110,10 +145,13 @@ fun SourcesScreen(vm: AppViewModel) {
         visible.count { it.id in state.pinnedIds && it.id in state.enabledIds }
     }
     val totalEnabledCount = remember(allVisible, state.enabledIds) { allVisible.count { it.id in state.enabledIds } }
-    val totalPinnedCount = remember(allVisible, state.enabledIds, state.pinnedIds) {
-        allVisible.count { it.id in state.pinnedIds && it.id in state.enabledIds }
+    val healthyCount = remember(visible, health, now) { visible.count { health[it.id].isHealthy(now) } }
+    val problemCount = remember(visible, health) { visible.count { health[it.id].isProblem() } }
+    // Sources that "Включить проверенные" leaves out: failing, cooling down, unverified or without a health record.
+    val unverifiedCount = remember(visible, health, now) {
+        visible.count { !health[it.id].isHealthy(now) }
     }
-    val filtered = remember(visible, search, tab, state.enabledIds, state.pinnedIds) {
+    val filtered = remember(visible, search, tab, state.enabledIds, state.pinnedIds, health) {
         val q = search.trim().lowercase(Locale.ROOT)
         val searched = if (q.isEmpty()) {
             visible
@@ -129,6 +167,7 @@ fun SourcesScreen(vm: AppViewModel) {
         val byTab = when (tab) {
             SOURCE_TAB_ENABLED -> searched.filter { it.id in state.enabledIds }
             SOURCE_TAB_PINNED -> searched.filter { it.id in state.pinnedIds && it.id in state.enabledIds }
+            SOURCE_TAB_PROBLEM -> searched.filter { health[it.id].isProblem() }
             else -> searched
         }
         // Useful sources first: pinned, then enabled, then the rest — stable alphabetically by title.
@@ -145,8 +184,8 @@ fun SourcesScreen(vm: AppViewModel) {
             title = "Источники",
             subtitle = when {
                 state.loaded && activeLanguage != null ->
-                    "$totalEnabledCount включено · ${languageLabel(activeLanguage ?: "")}: $enabledCount из ${visible.size}"
-                state.loaded -> "$totalEnabledCount включено · $totalPinnedCount закреплено"
+                    "$totalEnabledCount включено · ${languageLabel(activeLanguage ?: "")}: $enabledCount из ${visible.size} · проверенных $healthyCount"
+                state.loaded -> "$totalEnabledCount включено · проверенных $healthyCount из ${visible.size}"
                 state.loading -> "Загружаю каталог парсеров…"
                 else -> "Каталог источников недоступен"
             },
@@ -282,35 +321,49 @@ fun SourcesScreen(vm: AppViewModel) {
                         selected = tab == SOURCE_TAB_PINNED,
                         onClick = { tab = SOURCE_TAB_PINNED },
                     )
+                    SourceTabChip(
+                        label = "Проблемные ($problemCount)",
+                        selected = tab == SOURCE_TAB_PROBLEM,
+                        onClick = { tab = SOURCE_TAB_PROBLEM },
+                    )
                 }
 
-                // Bulk actions
-                Row(
+                // Bulk actions: the primary pill enables only verified/healthy sources for the active language filter.
+                ChipFlow(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        Pill(
-                            text = if (activeLanguage != null) "Включить: ${languageLabel(activeLanguage ?: "")}" else "Включить все",
-                            leadingIcon = Icons.Rounded.CheckCircle,
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            onClick = {
-                                val lang = activeLanguage
-                                if (lang != null) vm.enableLanguage(lang) else vm.enableAllSources()
-                            },
-                            textStyle = MaterialTheme.typography.labelLarge,
-                        )
-                    }
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        Pill(
-                            text = "Выключить все",
-                            leadingIcon = Icons.Rounded.Close,
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            onClick = { confirmDisableAll = true },
-                            textStyle = MaterialTheme.typography.labelLarge,
-                        )
+                    Pill(
+                        text = if (activeLanguage != null) "Включить проверенные: ${languageLabel(activeLanguage ?: "")}" else "Включить проверенные",
+                        leadingIcon = Icons.Rounded.CheckCircle,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onClick = { vm.enableAllSources() },
+                        textStyle = MaterialTheme.typography.labelLarge,
+                    )
+                    Pill(
+                        text = "Выключить все",
+                        leadingIcon = Icons.Rounded.Close,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        onClick = { confirmDisableAll = true },
+                        textStyle = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                if (unverifiedCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        TextButton(
+                            onClick = { confirmEnableAllProblem = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Включить все, включая проблемные…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
 
@@ -363,19 +416,23 @@ fun SourcesScreen(vm: AppViewModel) {
                         val canReset = hasSearch || tab != SOURCE_TAB_ALL || activeLanguage != null
                         item(key = "sources_no_match") {
                             EmptyState(
-                                icon = Icons.Rounded.SearchOff,
-                                title = "Ничего не найдено",
+                                icon = if (tab == SOURCE_TAB_PROBLEM && !hasSearch) Icons.Rounded.CheckCircle else Icons.Rounded.SearchOff,
+                                title = if (tab == SOURCE_TAB_PROBLEM && !hasSearch) "Проблемных источников нет" else "Ничего не найдено",
                                 message = when {
                                     hasSearch && tab == SOURCE_TAB_ENABLED ->
                                         "По запросу «${search.trim()}» нет включённых источников. Измените запрос или сбросьте фильтры."
                                     hasSearch && tab == SOURCE_TAB_PINNED ->
                                         "По запросу «${search.trim()}» нет закреплённых источников. Измените запрос или сбросьте фильтры."
+                                    hasSearch && tab == SOURCE_TAB_PROBLEM ->
+                                        "По запросу «${search.trim()}» проблемных источников нет. Измените запрос или сбросьте фильтры."
                                     hasSearch ->
                                         "По запросу «${search.trim()}» источников нет. Измените запрос или сбросьте поиск."
                                     tab == SOURCE_TAB_ENABLED ->
-                                        "Нет включённых источников. Включите нужные переключателем или нажмите «Включить все»."
+                                        "Нет включённых источников. Включите нужные переключателем или нажмите «Включить проверенные»."
                                     tab == SOURCE_TAB_PINNED ->
                                         "Нет закреплённых источников. Закрепите нужные звёздочкой — они будут первыми в списке и в быстром поиске."
+                                    tab == SOURCE_TAB_PROBLEM ->
+                                        "В этой выборке все источники проверены и работают без сбоев."
                                     else -> "В этой категории пока пусто."
                                 },
                                 actionLabel = if (canReset) "Сбросить фильтры" else null,
@@ -397,8 +454,11 @@ fun SourcesScreen(vm: AppViewModel) {
                             source = src,
                             enabled = src.id in state.enabledIds,
                             pinned = src.id in state.pinnedIds,
+                            health = health[src.id],
+                            now = now,
                             onEnabledChange = { vm.setSourceEnabled(src.id, it) },
                             onPinToggle = { vm.toggleSourcePinned(src.id) },
+                            onResetHealth = { vm.resetSourceHealth(src.id) },
                         )
                     }
                     item(key = "sources_footer") {
@@ -455,6 +515,37 @@ fun SourcesScreen(vm: AppViewModel) {
             shape = RoundedCornerShape(28.dp),
         )
     }
+
+    if (confirmEnableAllProblem) {
+        val lang = activeLanguage
+        AlertDialog(
+            onDismissRequest = { confirmEnableAllProblem = false },
+            title = {
+                Text(if (lang != null) "Включить все источники (${languageLabel(lang)})?" else "Включить все источники?")
+            },
+            text = {
+                Text(
+                    "Будет включено ${visible.size} ${pluralSources(visible.size)}, из них $unverifiedCount проблемных/непроверенных. " +
+                        "Поиск по всем может быть медленным; проблемные источники будут пропускаться планировщиком."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmEnableAllProblem = false
+                        vm.enableAllIncludingUnverified()
+                    }
+                ) {
+                    Text("Включить все", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEnableAllProblem = false }) { Text("Отмена") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(28.dp),
+        )
+    }
 }
 
 @Composable
@@ -479,8 +570,11 @@ private fun SourceRow(
     source: SourceDto,
     enabled: Boolean,
     pinned: Boolean,
+    health: SourceHealthInfo?,
+    now: Long,
     onEnabledChange: (Boolean) -> Unit,
     onPinToggle: () -> Unit,
+    onResetHealth: (() -> Unit)? = null,
 ) {
     val title = sourceDisplayTitle(source)
     Surface(
@@ -547,6 +641,8 @@ private fun SourceRow(
                         )
                     }
                 }
+                Spacer(Modifier.height(4.dp))
+                SourceHealthLine(health = health, now = now, onResetHealth = onResetHealth)
             }
             CircleIconButton(
                 icon = if (pinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
@@ -560,6 +656,98 @@ private fun SourceRow(
             )
             Spacer(Modifier.width(2.dp))
             Switch(checked = enabled, onCheckedChange = onEnabledChange)
+        }
+    }
+}
+
+/**
+ * Compact health line under the source metadata: status badge (Mint = verified/working, amber/error = problematic,
+ * muted = never checked), optional "Сбои: N" / "Пауза до HH:mm" / "~N мс" details. Problematic rows get at most one
+ * extra line with the truncated last error and a compact "Сбросить" action that clears runtime health stats.
+ */
+@Composable
+private fun SourceHealthLine(
+    health: SourceHealthInfo?,
+    now: Long,
+    onResetHealth: (() -> Unit)? = null,
+) {
+    val status = health.status(now)
+    val tint = when (status) {
+        SourceStatus.VERIFIED_OK, SourceStatus.HEALTHY_LEARNED -> Ml.Mint
+        SourceStatus.FAILING_COOLDOWN ->
+            if ((health?.failures ?: 0) >= 2) MaterialTheme.colorScheme.error else Ml.Amber
+        SourceStatus.UNVERIFIED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val icon = when (status) {
+        SourceStatus.VERIFIED_OK, SourceStatus.HEALTHY_LEARNED -> Icons.Rounded.CheckCircle
+        SourceStatus.FAILING_COOLDOWN -> Icons.Rounded.ErrorOutline
+        SourceStatus.UNVERIFIED -> Icons.Rounded.Info
+    }
+    val label = when (status) {
+        SourceStatus.VERIFIED_OK -> "Проверен"
+        SourceStatus.HEALTHY_LEARNED -> "Работает"
+        SourceStatus.FAILING_COOLDOWN -> "Проблемный"
+        SourceStatus.UNVERIFIED -> "Не проверялся"
+    }
+    val details = ArrayList<String>()
+    if (health != null) {
+        if (health.failures > 0) details.add("Сбои: ${health.failures}")
+        if (health.cooldownUntil > now) details.add("Пауза до ${cooldownClock(health.cooldownUntil)}")
+        if (health.avgLatencyMs > 0) details.add("~${health.avgLatencyMs} мс")
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+        if (details.isNotEmpty()) {
+            Text(
+                text = " · " + details.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+    }
+    val lastError = health?.lastError?.replace('\n', ' ')?.trim().orEmpty()
+    if (status == SourceStatus.FAILING_COOLDOWN && (lastError.isNotEmpty() || onResetHealth != null)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (lastError.isNotEmpty()) {
+                Text(
+                    text = lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (onResetHealth != null) {
+                Text(
+                    text = "Сбросить",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .padding(start = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onResetHealth)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
         }
     }
 }

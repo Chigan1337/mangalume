@@ -20,6 +20,10 @@ import org.junit.Test
 /**
  * Plain-JVM tests for [SourceRepository] selection behavior using in-memory [SharedPreferences] and a fake
  * [SourcesFacade]. No Android framework code is executed and no bridge parsers are loaded.
+ *
+ * v0.3.0 rules: first-run defaults include every audit-verified Russian source present in the catalogue plus
+ * MANGAPILL and FLAMECOMICS; enableAll()/enableLanguage() enable only HEALTHY (verified / proven) sources and are
+ * additive; enableAllIncludingUnverified() preserves the legacy "everything" behavior.
  */
 class SourceRepositorySelectionTest {
 
@@ -56,13 +60,18 @@ class SourceRepositorySelectionTest {
         src("BROKEN_RU", "ru", broken = true),
     )
 
-    private val expectedCurated: List<String> =
-        (SourceRepository.DEFAULT_RU_SOURCE_IDS + SourceRepository.DEFAULT_SOURCE_IDS).distinct().take(12)
+    /** Verified Russian ids present in this test catalogue: the 10 known defaults + DESUME and MANGABALL_RU. */
+    private val expectedCuratedIds: List<String> =
+        SourceRepository.DEFAULT_RU_SOURCE_IDS + listOf("DESUME", "MANGABALL_RU", "MANGAPILL", "FLAMECOMICS")
 
     private val expectedPinned = listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "MANGAPILL", "FLAMECOMICS")
 
     private fun nonBroken(predicate: (SourceDto) -> Boolean): Set<String> =
         catalog.filter { !it.isBroken && predicate(it) }.map { it.id }.toSet()
+
+    /** Audit-verified, non-broken sources matching [predicate]: what healthy-only bulk enabling targets. */
+    private fun healthy(predicate: (SourceDto) -> Boolean): Set<String> =
+        catalog.filter { !it.isBroken && it.id in VerifiedSources.OK_SOURCE_IDS && predicate(it) }.map { it.id }.toSet()
 
     private fun loadedRepo(prefs: FakePrefs = FakePrefs()): Pair<SourceRepository, FakePrefs> {
         val repo = SourceRepository(FakeFacade(catalog), prefs)
@@ -71,24 +80,27 @@ class SourceRepositorySelectionTest {
     }
 
     @Test
-    fun firstRunSeedsRussianFirstCuratedDefaults() = runBlocking {
+    fun firstRunSeedsAllVerifiedRussianSourcesPlusGlobalCatalogs() = runBlocking {
         val (repo, prefs) = loadedRepo()
-        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
-        assertEquals(12, expectedCurated.size)
-        assertEquals(12, repo.enabledCount())
+        assertEquals(14, expectedCuratedIds.size)
+        assertEquals(14, repo.enabledCount())
+        assertEquals(14, repo.enabledHealthyCount())
         assertEquals(6, repo.pinnedCount())
         assertEquals(1, repo.state.value.brokenCount)
         assertTrue(repo.state.value.sources.none { it.id == "BROKEN_RU" })
         assertNull(repo.languageFilter.value)
-        assertEquals(expectedCurated.toSet(), prefs.getStringSet(SourceRepository.KEY_ENABLED, null))
+        assertEquals(expectedCuratedIds.toSet(), prefs.getStringSet(SourceRepository.KEY_ENABLED, null))
         assertTrue(prefs.getBoolean(SourceRepository.KEY_DEFAULTS_DONE, false))
-        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
-        // Russian verified sources lead the curated list; global verified fill the rest.
+        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        // Russian verified sources lead the curated list; MANGAPILL + FLAMECOMICS fill the rest.
         assertTrue(repo.state.value.enabledIds.containsAll(SourceRepository.DEFAULT_RU_SOURCE_IDS))
-        assertTrue(repo.state.value.enabledIds.containsAll(listOf("MANGAPILL", "FLAMECOMICS")))
-        assertFalse(repo.state.value.enabledIds.contains("MANGA18"))
-        assertFalse(repo.state.value.enabledIds.contains("ALLHENTAI"))
+        assertTrue(repo.state.value.enabledIds.containsAll(listOf("DESUME", "MANGABALL_RU", "MANGAPILL", "FLAMECOMICS")))
+        // Unverified / 18+ sources are never part of the first-run selection.
+        for (excluded in listOf("ACOMICS", "USAGI", "MANGADEX", "MANGA18", "ALLHENTAI")) {
+            assertFalse("$excluded must not be enabled by default", excluded in repo.state.value.enabledIds)
+        }
     }
 
     @Test
@@ -101,9 +113,9 @@ class SourceRepositorySelectionTest {
             .apply()
         val repo = SourceRepository(FakeFacade(catalog), prefs)
         repo.load()
-        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
-        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
 
         // After the one-time migration the user's own changes stick across reloads.
         repo.setEnabled("ACOMICS", true)
@@ -111,7 +123,7 @@ class SourceRepositorySelectionTest {
         reloaded.load()
         assertTrue("ACOMICS" in reloaded.state.value.enabledIds)
         assertTrue("SEIMANGA" in reloaded.state.value.enabledIds)
-        assertEquals(expectedCurated.toSet() + "ACOMICS", reloaded.state.value.enabledIds)
+        assertEquals(expectedCuratedIds.toSet() + "ACOMICS", reloaded.state.value.enabledIds)
     }
 
     @Test
@@ -121,7 +133,7 @@ class SourceRepositorySelectionTest {
         prefs.edit().putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true).apply()
         val repo = SourceRepository(FakeFacade(catalog), prefs)
         repo.load()
-        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
 
         // A subset of the old default ids also counts as untouched legacy state.
@@ -133,8 +145,25 @@ class SourceRepositorySelectionTest {
             .apply()
         val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
         repo2.load()
-        assertEquals(expectedCurated.toSet(), repo2.state.value.enabledIds)
+        assertEquals(expectedCuratedIds.toSet(), repo2.state.value.enabledIds)
         assertEquals(expectedPinned.toSet(), repo2.state.value.pinnedIds)
+
+        // The untouched v0.2.0 curated set (10 RU + MANGAPILL + FLAMECOMICS) is upgraded to the full v0.3.0 set.
+        val prefs3 = FakePrefs()
+        prefs3.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 2)
+            .putStringSet(
+                SourceRepository.KEY_ENABLED,
+                (SourceRepository.DEFAULT_RU_SOURCE_IDS + listOf("MANGAPILL", "FLAMECOMICS")).toMutableSet(),
+            )
+            .putStringSet(SourceRepository.KEY_PINNED, expectedPinned.toMutableSet())
+            .apply()
+        val repo3 = SourceRepository(FakeFacade(catalog), prefs3)
+        repo3.load()
+        assertEquals(expectedCuratedIds.toSet(), repo3.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo3.state.value.pinnedIds)
+        assertEquals(3, prefs3.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
     }
 
     @Test
@@ -152,7 +181,7 @@ class SourceRepositorySelectionTest {
         repo.load()
         assertEquals(manual, repo.state.value.enabledIds)
         assertEquals(manualPinned, repo.state.value.pinnedIds)
-        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        assertEquals(3, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
 
         // The "enable everything" state from the bug report contains non-legacy ids, so it is not touched either.
         val allNonAdult = nonBroken { !it.isAdult }
@@ -169,15 +198,39 @@ class SourceRepositorySelectionTest {
     }
 
     @Test
-    fun enableAllWithoutFilterKeepsOriginalSemantics() = runBlocking {
+    fun enableAllEnablesOnlyHealthySourcesAndIsAdditive() = runBlocking {
         val (repo, _) = loadedRepo()
         repo.disableAll()
         assertEquals(0, repo.enabledCount())
         assertEquals(0, repo.pinnedCount())
         repo.enableAll()
+        val expected = healthy { !it.isAdult }
+        assertEquals(expected, repo.state.value.enabledIds)
+        assertEquals(expected.size, repo.enabledCount())
+        assertEquals(expected.size, repo.enabledHealthyCount())
+        // Unverified (ACOMICS, USAGI, MANGADEX) and 18+ sources are not enabled while 18+ mode is off.
+        for (excluded in listOf("MANGA18", "NHENTAI", "ALLHENTAI", "HANMAN18", "MANGADEX", "ACOMICS", "USAGI")) {
+            assertFalse("$excluded must not be enabled by healthy enableAll", excluded in repo.state.value.enabledIds)
+        }
+        assertTrue(repo.state.value.enabledIds.containsAll(listOf("SEIMANGA", "MANGABUFF", "MANGAPILL", "COMICK_FUN")))
+
+        // Additive: a previously enabled (even unverified) source is kept and nothing is disabled.
+        repo.setEnabled("MANGADEX", true)
+        repo.enableAll()
+        assertTrue("MANGADEX" in repo.state.value.enabledIds)
+        assertEquals(expected + "MANGADEX", repo.state.value.enabledIds)
+        assertEquals(expected.size, repo.enabledHealthyCount())
+    }
+
+    @Test
+    fun enableAllIncludingUnverifiedRestoresLegacyBehavior() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.enableAllIncludingUnverified()
         assertEquals(nonBroken { !it.isAdult }, repo.state.value.enabledIds)
-        assertEquals(nonBroken { !it.isAdult }.size, repo.enabledCount())
-        // No adult source gets enabled while 18+ mode is off.
+        assertTrue("MANGADEX" in repo.state.value.enabledIds)
+        assertTrue("ACOMICS" in repo.state.value.enabledIds)
+        assertTrue("USAGI" in repo.state.value.enabledIds)
         assertTrue(repo.state.value.enabledIds.none { it in setOf("MANGA18", "NHENTAI", "ALLHENTAI", "HANMAN18") })
     }
 
@@ -189,29 +242,39 @@ class SourceRepositorySelectionTest {
         assertEquals("ru", repo.languageFilter.value)
         assertEquals("ru", prefs.getString(SourceRepository.KEY_LANGUAGE_FILTER, null))
         repo.enableAll()
-        val expectedRu = nonBroken { !it.isAdult && it.languageCode() == "ru" }
+        val expectedRu = healthy { !it.isAdult && it.languageCode() == "ru" }
         assertEquals(expectedRu, repo.state.value.enabledIds)
         assertTrue("SEIMANGA" in repo.state.value.enabledIds)
-        assertTrue("ACOMICS" in repo.state.value.enabledIds)
+        assertTrue("DESUME" in repo.state.value.enabledIds)
+        assertFalse("ACOMICS" in repo.state.value.enabledIds)
+        assertFalse("USAGI" in repo.state.value.enabledIds)
         assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
         assertFalse("MANGAPILL" in repo.state.value.enabledIds)
         assertFalse("COMICK_FUN" in repo.state.value.enabledIds)
 
-        // "all" clears the filter and restores the unfiltered behavior.
+        // The legacy including-unverified action enables every non-adult Russian source.
+        repo.disableAll()
+        repo.enableAllIncludingUnverified()
+        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
+        assertTrue("ACOMICS" in repo.state.value.enabledIds)
+        assertTrue("USAGI" in repo.state.value.enabledIds)
+
+        // "all" clears the filter and restores the unfiltered healthy behavior.
         repo.setLanguageFilter("all")
         assertNull(repo.languageFilter.value)
         assertFalse(prefs.contains(SourceRepository.KEY_LANGUAGE_FILTER))
+        repo.disableAll()
         repo.enableAll()
-        assertEquals(nonBroken { !it.isAdult }, repo.state.value.enabledIds)
+        assertEquals(healthy { !it.isAdult }, repo.state.value.enabledIds)
     }
 
     @Test
-    fun enableLanguageRuEnablesRussianSourcesAndPinsVerifiedDefaults() = runBlocking {
+    fun enableLanguageRuEnablesHealthyRussianSourcesAndPinsVerifiedDefaults() = runBlocking {
         val (repo, _) = loadedRepo()
         repo.disableAll()
         repo.enableLanguage("ru-RU")
         assertEquals("ru", repo.languageFilter.value)
-        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
+        assertEquals(healthy { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
         assertEquals(SourceRepository.DEFAULT_RU_SOURCE_IDS.take(6).toSet(), repo.state.value.pinnedIds)
         assertEquals(
             listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN"),
@@ -219,6 +282,14 @@ class SourceRepositorySelectionTest {
         )
         assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
         assertFalse("MANGAPILL" in repo.state.value.enabledIds)
+        assertFalse("ACOMICS" in repo.state.value.enabledIds)
+
+        // includeUnverified = true enables every non-adult Russian source (legacy behavior).
+        repo.disableAll()
+        repo.enableLanguage("ru", includeUnverified = true)
+        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
+        assertTrue("ACOMICS" in repo.state.value.enabledIds)
+        assertTrue("USAGI" in repo.state.value.enabledIds)
     }
 
     @Test
@@ -227,20 +298,21 @@ class SourceRepositorySelectionTest {
         repo.disableAll()
         repo.enableLanguage("en")
         assertEquals("en", repo.languageFilter.value)
-        val enIds = nonBroken { !it.isAdult && it.languageCode() == "en" }
-        assertEquals(enIds, repo.state.value.enabledIds)
+        val enHealthy = healthy { !it.isAdult && it.languageCode() == "en" }
+        assertEquals(enHealthy, repo.state.value.enabledIds)
         assertEquals(
             setOf("MANGAPILL", "FLAMECOMICS", "TOONILY", "HMANGABAT", "ASURASCANS", "MANGAPLUSPARSER_EN"),
             repo.state.value.pinnedIds,
         )
-        // Empty-locale global catalogs belong to "other", not to "en".
+        // Empty-locale global catalogs belong to "other", not to "en"; unverified MANGADEX is excluded.
         assertFalse("COMICK_FUN" in repo.state.value.enabledIds)
         assertFalse("XBATCAT" in repo.state.value.enabledIds)
+        assertFalse("MANGADEX" in repo.state.value.enabledIds)
 
-        // Switching to Russian while 18+ is off is additive; pins switch to the Russian verified defaults.
+        // Switching to Russian is additive; pins switch to the Russian verified defaults.
         repo.enableLanguage("ru")
         assertEquals("ru", repo.languageFilter.value)
-        assertTrue(repo.state.value.enabledIds.containsAll(enIds))
+        assertTrue(repo.state.value.enabledIds.containsAll(enHealthy))
         assertTrue(repo.state.value.enabledIds.containsAll(SourceRepository.DEFAULT_RU_SOURCE_IDS))
         assertEquals(SourceRepository.DEFAULT_RU_SOURCE_IDS.take(6).toSet(), repo.state.value.pinnedIds)
 
@@ -248,7 +320,7 @@ class SourceRepositorySelectionTest {
         repo.disableAll()
         repo.enableLanguage("other")
         assertEquals("other", repo.languageFilter.value)
-        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "other" }, repo.state.value.enabledIds)
+        assertEquals(healthy { !it.isAdult && it.languageCode() == "other" }, repo.state.value.enabledIds)
         assertEquals(setOf("COMICK_FUN", "XBATCAT"), repo.state.value.pinnedIds)
     }
 
@@ -258,8 +330,9 @@ class SourceRepositorySelectionTest {
         val pinsBefore = repo.state.value.pinnedIds
         repo.enableLanguage("zh")
         assertEquals("zh", repo.languageFilter.value)
-        // Only adult zh source exists in the catalog and 18+ is off -> nothing enabled, pins stay.
-        assertTrue(repo.state.value.enabledIds.containsAll(expectedCurated))
+        // Only an adult zh source exists in the catalog and 18+ is off -> nothing enabled, pins stay.
+        assertTrue(repo.state.value.enabledIds.containsAll(expectedCuratedIds))
+        assertEquals(expectedCuratedIds.toSet(), repo.state.value.enabledIds)
         assertEquals(pinsBefore, repo.state.value.pinnedIds)
     }
 
@@ -271,7 +344,7 @@ class SourceRepositorySelectionTest {
         val adultDefaults = listOf("NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI")
         assertTrue(repo.state.value.enabledIds.containsAll(adultDefaults))
         assertTrue(repo.state.value.pinnedIds.containsAll(adultDefaults.take(4)))
-        assertEquals(12 + 6, repo.enabledCount())
+        assertEquals(14 + 6, repo.enabledCount())
         assertEquals(6 + 4, repo.pinnedCount())
     }
 
@@ -289,9 +362,25 @@ class SourceRepositorySelectionTest {
         assertFalse("NHENTAI" in repo.state.value.enabledIds)
 
         repo.enableAll()
-        assertEquals(nonBroken { (adultTypes.contains(it.contentType) || !it.isAdult) && it.languageCode() == "en" }, repo.state.value.enabledIds)
+        assertEquals(healthy { it.languageCode() == "en" }, repo.state.value.enabledIds)
         assertFalse("SEIMANGA" in repo.state.value.enabledIds)
         assertFalse("NHENTAI" in repo.state.value.enabledIds)
+    }
+
+    @Test
+    fun enableAllWithAdultModeOnPreservesExistingSelection() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.setEnabled("MANGADEX", true)
+        repo.setAdultEnabled(true)
+        assertTrue("MANGADEX" in repo.state.value.enabledIds)
+        repo.enableAll()
+        assertTrue("MANGADEX" in repo.state.value.enabledIds)
+        // Every healthy verified source (adult + non-adult, no language filter) is added; nothing is removed.
+        val expected = healthy { true } + "MANGADEX"
+        assertEquals(expected, repo.state.value.enabledIds)
+        assertTrue("ALLHENTAI" !in repo.state.value.enabledIds)
+        assertTrue("ACOMICS" !in repo.state.value.enabledIds)
     }
 
     @Test
@@ -304,10 +393,49 @@ class SourceRepositorySelectionTest {
         assertEquals(0, repo.enabledCount())
 
         repo.enableAll()
+        assertEquals(healthy { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
+        assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
+
+        repo.enableAllIncludingUnverified()
         val allRu = nonBroken { it.languageCode() == "ru" }
         assertEquals(allRu, repo.state.value.enabledIds)
         assertTrue("ALLHENTAI" in repo.state.value.enabledIds)
+        assertTrue("ACOMICS" in repo.state.value.enabledIds)
         assertTrue(repo.state.value.enabledIds.none { catalog.first { s -> s.id == it }.languageCode() != "ru" })
+    }
+
+    @Test
+    fun healthCooldownExcludesSourceFromEnableAllUntilReset() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.healthStore.recordFailure("SEIMANGA", "timeout", 100)
+        assertTrue("one failure is not yet a cooldown", repo.isHealthySource("SEIMANGA"))
+        repo.healthStore.recordFailure("SEIMANGA", "timeout", 100)
+        assertFalse("two consecutive failures put the source in cooldown", repo.isHealthySource("SEIMANGA"))
+
+        repo.enableAll()
+        val expected = healthy { !it.isAdult } - "SEIMANGA"
+        assertEquals(expected, repo.state.value.enabledIds)
+        assertEquals(expected.size, repo.enabledHealthyCount())
+        assertTrue(repo.state.value.enabledIds.containsAll(listOf("MANGABUFF", "MANGAPILL")))
+
+        repo.healthStore.resetSource("SEIMANGA")
+        assertTrue(repo.isHealthySource("SEIMANGA"))
+        repo.enableAll()
+        assertTrue("SEIMANGA" in repo.state.value.enabledIds)
+        assertEquals(healthy { !it.isAdult }, repo.state.value.enabledIds)
+    }
+
+    @Test
+    fun unverifiedSourceBecomesEligibleAfterLiveSuccess() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        assertFalse(repo.isHealthySource("MANGADEX"))
+        repo.healthStore.recordSuccess("MANGADEX", 250)
+        assertTrue(repo.isHealthySource("MANGADEX"))
+        repo.enableAll()
+        assertTrue("MANGADEX" in repo.state.value.enabledIds)
+        assertEquals(healthy { !it.isAdult } + "MANGADEX", repo.state.value.enabledIds)
     }
 
     @Test

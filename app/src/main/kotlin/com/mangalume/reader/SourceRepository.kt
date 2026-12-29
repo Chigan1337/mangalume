@@ -96,7 +96,9 @@ fun normalizeLanguageFilter(raw: String?): String? {
  */
 class SourceRepository(
     private val facade: SourcesFacade,
-    private val prefs: SharedPreferences,
+    val prefs: SharedPreferences,
+    /** Shared health tracker; defaults to a store backed by the same preferences. */
+    val healthStore: SourceHealthStore = SourceHealthStore(prefs),
 ) {
     private val loadMutex = Mutex()
 
@@ -142,11 +144,13 @@ class SourceRepository(
                         .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
                         .apply()
                 } else if (defaultsVersion < DEFAULTS_VERSION) {
-                    // One-time v0.2.0 migration: re-seed curated defaults only when the stored selection is still
-                    // untouched legacy state (empty, or consisting solely of the old English-first default ids).
-                    // Any other enabled set is a manual choice and is left untouched.
+                    // One-time migration to the current curated defaults: re-seed only when the stored selection is
+                    // still untouched earlier default state (empty, the old English-first ids, or the v0.2.0
+                    // 12-source curated set). Any other enabled set is a manual choice and is left untouched.
                     val legacyIds = OLD_DEFAULT_SOURCE_IDS.toSet()
-                    val untouchedLegacy = enabled.isEmpty() || enabled.all { it in legacyIds }
+                    val v2CuratedIds = (DEFAULT_RU_SOURCE_IDS + DEFAULT_SOURCE_IDS.take(CURATED_GLOBAL_COUNT)).toSet()
+                    val untouchedLegacy = enabled.isEmpty() ||
+                        enabled.all { it in legacyIds || it in v2CuratedIds }
                     if (untouchedLegacy) {
                         val curated = curatedDefaults(nonBroken)
                         if (curated.isNotEmpty()) {
@@ -262,13 +266,35 @@ class SourceRepository(
     }
 
     /**
-     * Enables all non-broken non-adult sources, plus adult ones only when 18+ is enabled.
-     * When [languageFilter] is set, only sources of that language are targeted (with no filter this is the original
-     * "enable everything" behavior). With 18+ off the targets are added to the current selection; with 18+ on the
-     * selection becomes exactly the targets, as before.
+     * Enables every currently HEALTHY source (audit-verified or proven by live successes, fewer than 2
+     * consecutive failures and not in cooldown) matching [languageFilter] (null = all languages) and 18+ mode.
+     * Additive: previously enabled sources are kept, nothing is disabled. Unverified sources are excluded;
+     * use [enableAllIncludingUnverified] for the legacy "enable everything" action.
      */
     fun enableAll() {
         val s = _state.value
+        if (!s.loaded) return
+        val lang = languageFilter.value
+        val targets = s.sources
+            .filter { (adultEnabled.value || !it.isAdult) && (lang == null || it.languageCode() == lang) }
+            .filter { healthStore.isHealthy(it.id) }
+            .map { it.id }
+            .toSet()
+        val newEnabled = s.enabledIds + targets
+        val newPinned = s.pinnedIds.intersect(newEnabled)
+        persistIds(newEnabled, newPinned)
+        _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }
+    }
+
+    /**
+     * Legacy "enable everything" behavior kept for advanced users: enables every non-broken source matching
+     * [languageFilter] (adult ones only when 18+ is on), including sources without audit verification.
+     * With 18+ off the targets are added to the current selection; with 18+ on the selection becomes exactly
+     * the targets (the pre-v0.3.0 rule).
+     */
+    fun enableAllIncludingUnverified() {
+        val s = _state.value
+        if (!s.loaded) return
         val lang = languageFilter.value
         val targets = s.sources
             .filter { (adultEnabled.value || !it.isAdult) && (lang == null || it.languageCode() == lang) }
@@ -281,21 +307,22 @@ class SourceRepository(
     }
 
     /**
-     * One-tap setup for a language: sets [languageFilter] to [code], enables every matching non-broken source
-     * (adult ones only when 18+ mode is on) and pins the verified defaults for that language when there are any.
-     * Switching languages is additive while 18+ is off, so sources enabled earlier are kept; with 18+ on the
-     * selection becomes exactly the matching sources (same rule as [enableAll]).
+     * One-tap setup for a language: sets [languageFilter] to [code], enables the healthy sources of that
+     * language (adult ones only when 18+ mode is on) and pins the verified defaults for that language when
+     * there are any. Switching languages is additive, so sources enabled earlier are kept. Pass
+     * [includeUnverified] = true to enable every matching non-broken source instead (legacy behavior).
      */
-    fun enableLanguage(code: String) {
+    fun enableLanguage(code: String, includeUnverified: Boolean = false) {
         val lang = normalizeLanguageFilter(code)
         setLanguageFilter(lang)
         val s = _state.value
         if (!s.loaded) return
         val targets = s.sources
             .filter { (lang == null || it.languageCode() == lang) && (adultEnabled.value || !it.isAdult) }
+            .filter { includeUnverified || healthStore.isHealthy(it.id) }
             .map { it.id }
             .toSet()
-        val newEnabled = if (adultEnabled.value) targets else s.enabledIds + targets
+        val newEnabled = s.enabledIds + targets
         val verifiedPins = if (lang == null) {
             emptyList()
         } else {
@@ -319,9 +346,16 @@ class SourceRepository(
 
     fun enabledCount(): Int = _state.value.enabledVisible(adultEnabled.value).size
 
+    /** Enabled, visible sources that are currently healthy (the ones a "Все проверенные" search will target). */
+    fun enabledHealthyCount(): Int =
+        _state.value.enabledVisible(adultEnabled.value).count { healthStore.isHealthy(it.id) }
+
     fun pinnedCount(): Int = _state.value.pinnedVisible(adultEnabled.value).size
 
     fun isAdultSource(id: String): Boolean = _state.value.isAdultSource(id)
+
+    /** Convenience wrapper around [SourceHealthStore.isHealthy]. */
+    fun isHealthySource(id: String): Boolean = healthStore.isHealthy(id)
 
     private fun persistIds(enabled: Set<String>, pinned: Set<String>) {
         prefs.edit()
@@ -341,16 +375,33 @@ class SourceRepository(
     }
 
     /**
-     * First-run selection, Russian-first: verified Russian sources ([DEFAULT_RU_SOURCE_IDS]) come first, then the
-     * verified global catalogs ([DEFAULT_SOURCE_IDS]) fill the remaining slots up to [MAX_DEFAULT_ENABLED].
+     * First-run selection, Russian-first: every audit-verified Russian source present in the catalogue
+     * ([DEFAULT_RU_SOURCE_IDS] in priority order, then any other [VerifiedSources.OK_RU_SOURCE_IDS]),
+     * followed by the two verified global catalogs MANGAPILL and FLAMECOMICS.
      */
     private fun curatedDefaults(sources: List<SourceDto>): List<SourceDto> {
         val nonAdult = sources.filter { !it.isAdult }
         if (nonAdult.isEmpty()) return emptyList()
         val byId = nonAdult.associateBy { it.id }
+        // If a language was chosen before the first catalog load (onboarding / settings), seed that language.
+        val requestedLang = languageFilter.value
+        if (requestedLang != null && requestedLang != "ru") {
+            val preferred = DEFAULT_SOURCE_IDS
+                .filter { byId[it]?.languageCode() == requestedLang }
+                .mapNotNull { byId[it] }
+            val rest = nonAdult
+                .filter { it.languageCode() == requestedLang && healthStore.isHealthy(it.id) }
+                .sortedBy { it.id.lowercase(Locale.ROOT) }
+            val langCurated = (preferred + rest).distinctBy { it.id }.take(MAX_DEFAULT_ENABLED)
+            if (langCurated.isNotEmpty()) return langCurated
+        }
         val ruVerified = DEFAULT_RU_SOURCE_IDS.mapNotNull { byId[it] }
-        val globalVerified = DEFAULT_SOURCE_IDS.mapNotNull { byId[it] }
-        val verified = (ruVerified + globalVerified).distinctBy { it.id }
+        val extraRu = VerifiedSources.OK_RU_SOURCE_IDS
+            .filter { it !in DEFAULT_RU_SOURCE_IDS }
+            .mapNotNull { byId[it] }
+            .sortedWith(compareBy<SourceDto>({ priorityScore(it) }, { it.id }))
+        val globalVerified = DEFAULT_SOURCE_IDS.take(CURATED_GLOBAL_COUNT).mapNotNull { byId[it] }
+        val verified = (ruVerified + extraRu + globalVerified).distinctBy { it.id }
         if (verified.size >= 4) return verified.take(MAX_DEFAULT_ENABLED)
         // Fallback for an unexpected parser revision: Russian-reading sources first, then priority keywords.
         val preferred = nonAdult.filter { it.languageCode() == "ru" || isPreferredLocale(it.locale) }
@@ -362,7 +413,7 @@ class SourceRepository(
                 { it.name.lowercase(Locale.ROOT) },
             )
         ).take(MAX_DEFAULT_ENABLED)
-        return (ruVerified + globalVerified + fallback).distinctBy { it.id }.take(MAX_DEFAULT_ENABLED)
+        return (ruVerified + extraRu + globalVerified + fallback).distinctBy { it.id }.take(MAX_DEFAULT_ENABLED)
     }
 
     /** Curated pin mix ([DEFAULT_PINNED_IDS]), padded from the curated selection up to [MAX_DEFAULT_PINNED]. */
@@ -392,8 +443,9 @@ class SourceRepository(
         const val KEY_LANGUAGE_FILTER = "source_language_filter"
         const val KEY_DEFAULTS_VERSION = "defaults_version"
 
-        private const val DEFAULTS_VERSION = 2
-        private const val MAX_DEFAULT_ENABLED = 12
+        private const val DEFAULTS_VERSION = 3
+        private const val MAX_DEFAULT_ENABLED = 20
+        private const val CURATED_GLOBAL_COUNT = 2
         private const val MAX_DEFAULT_PINNED = 6
 
         /**

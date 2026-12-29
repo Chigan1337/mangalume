@@ -26,6 +26,18 @@ import java.util.concurrent.TimeUnit
 /**
  * [SourcesFacade] backed by the bundled Kotatsu parser library (`ParsersBundleImpl`).
  * One shared OkHttp client (cookies + browser UA) is used by parsers and by the app's image loader.
+ *
+ * v0.3.0 deep-paging notes (see docs/CATALOG_DEEP_AUDIT.md and docs/CONTRACTS.md §4):
+ * - Offsets are **item offsets** and real page sizes differ per source (SEIMANGA/READMANGA_RU/SELFMANGA 50,
+ *   MANGABUFF 60, MANGACHAN 20, REMANGA 20, DESUME 24, ZENMANGA 30...). Fixed `page * 20` therefore repeated or
+ *   skipped items on big pages. [SearchPaging] now steps by the previous page's returned item count per request
+ *   signature; page 0 still starts at offset 0 and the public `search(page)` contract is unchanged.
+ * - Parsers are pooled **per (source, request signature)** so `PagedMangaParser`'s internal offset→page cache is
+ *   never polluted by a different query/filter/sort (different page sizes would otherwise skip pages later).
+ * - When native include tags were actually sent to the source, the matched native tags are merged into the
+ *   returned `TitleDto.tags` (many sources only put 2-3 genres on list cards, so strict local verification would
+ *   otherwise reject genuinely filtered titles). A page that only repeats keys already seen in the session is
+ *   treated as the end of the list.
  */
 class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
@@ -47,8 +59,16 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
     )
     private val filterOptionsCache = ConcurrentHashMap<String, FilterOptionsDto>()
 
-    // Parsers are reused per source: some of them keep pagination cursors / caches in instance fields.
-    private val parsersBySource = ConcurrentHashMap<String, MangaParser>()
+    // Parsers used for details/chapters/pages/filterOptions (never for list paging).
+    private val detailsParsers = ConcurrentHashMap<String, MangaParser>()
+
+    // Per-source pool of list parsers keyed by request signature (most recently used first).
+    private val parserPoolLock = Any()
+    private val searchParsers = LinkedHashMap<String, ArrayDeque<PooledSearchParser>>()
+
+    /** Adaptive per-signature offset bookkeeping (see [SearchPaging]). */
+    private val paging = SearchPaging()
+
     private val sourceOrderByName: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         ParsersBundleImpl.sources.withIndex().associate { (index, source) -> source.name to index }
     }
@@ -82,8 +102,69 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             val source = ParsersBundleImpl.findSource(sourceId)
                 ?: return@withContext SourcePageResult(errors = listOf("Источник не найден: $sourceId"))
             sourceLabel = source.title
-            val parser = parserFor(source)
-            executeSearch(source, parser, query, nativeFilter, page)
+            val parser = detailsParserFor(source)
+            val plan = buildSearchPlan(source, parser, query, nativeFilter)
+            if (plan.error != null) return@withContext plan.error
+            val pageIndex = page.coerceAtLeast(0)
+            val offset = paging.offsetFor(source.name, plan.signature, pageIndex)
+            val listParser = searchParserFor(source, plan.signature)
+            val mangas = listParser.getList(offset = offset, order = plan.sortOrder, filter = plan.filter)
+            val keys = mangas.map { it.id.toString() }
+            val repeated = paging.record(source.name, plan.signature, pageIndex, offset, keys)
+            if (repeated) {
+                // The source ignored the offset and returned only items we have already seen: end of list.
+                return@withContext SourcePageResult(
+                    titles = emptyList(),
+                    errors = emptyList(),
+                    hasMore = false,
+                    nativeFiltersApplied = plan.nativeFiltersApplied,
+                    nextOffset = offset + mangas.size,
+                )
+            }
+            val titles = mapTitles(plan, listParser, mangas)
+            SourcePageResult(
+                titles = titles,
+                errors = emptyList(),
+                hasMore = titles.size >= HAS_MORE_MIN_RESULTS,
+                nativeFiltersApplied = plan.nativeFiltersApplied,
+                nextOffset = offset + mangas.size,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            SourcePageResult(errors = listOf(readableError(e, sourceLabel)))
+        }
+    }
+
+    /**
+     * v0.3.0: fetch one page at an explicit **item offset** (no session bookkeeping). Used by deep indexers and
+     * callers that want to drive offsets themselves; `nextOffset` in the result is `offset + returnedItemCount`.
+     */
+    override suspend fun searchAtOffset(
+        sourceId: String,
+        query: String,
+        nativeFilter: NativeFilterRequest?,
+        offset: Int,
+    ): SourcePageResult = withContext(Dispatchers.IO) {
+        var sourceLabel = sourceId
+        try {
+            val source = ParsersBundleImpl.findSource(sourceId)
+                ?: return@withContext SourcePageResult(errors = listOf("Источник не найден: $sourceId"))
+            sourceLabel = source.title
+            val parser = detailsParserFor(source)
+            val plan = buildSearchPlan(source, parser, query, nativeFilter)
+            if (plan.error != null) return@withContext plan.error
+            val explicitOffset = offset.coerceAtLeast(0)
+            val listParser = searchParserFor(source, plan.signature)
+            val mangas = listParser.getList(offset = explicitOffset, order = plan.sortOrder, filter = plan.filter)
+            val titles = mapTitles(plan, listParser, mangas)
+            SourcePageResult(
+                titles = titles,
+                errors = emptyList(),
+                hasMore = titles.size >= HAS_MORE_MIN_RESULTS,
+                nativeFiltersApplied = plan.nativeFiltersApplied,
+                nextOffset = explicitOffset + mangas.size,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -93,7 +174,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
     override suspend fun details(sourceId: String, title: TitleDto): TitleDto = withContext(Dispatchers.IO) {
         val source = requireSource(sourceId)
-        val parser = parserFor(source)
+        val parser = detailsParserFor(source)
         val details = parser.getDetails(title.toManga(source))
         val mapped = details.toTitleDto(sourceOrderByName[source.name] ?: title.sourceOrder)
         rememberImageUrls(parser, mapped.coverUrl, mapped.largeCoverUrl)
@@ -109,7 +190,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
     override suspend fun chapters(sourceId: String, title: TitleDto): List<ChapterDto> =
         withContext(Dispatchers.IO) {
             val source = requireSource(sourceId)
-            val parser = parserFor(source)
+            val parser = detailsParserFor(source)
             val details = parser.getDetails(title.toManga(source))
             details.chapters.orEmpty().map { chapter -> chapter.toChapterDto(source.name) }
         }
@@ -117,7 +198,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
     override suspend fun pages(sourceId: String, chapter: ChapterDto): List<PageDto> =
         withContext(Dispatchers.IO) {
             val source = requireSource(sourceId)
-            val parser = parserFor(source)
+            val parser = detailsParserFor(source)
             parser.getPages(chapter.toChapter(source)).map { page ->
                 val dto = page.toPageDto()
                 rememberImageUrls(parser, dto.url, dto.preview)
@@ -128,7 +209,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
     override suspend fun pageUrl(sourceId: String, chapter: ChapterDto, page: PageDto): String =
         withContext(Dispatchers.IO) {
             val source = requireSource(sourceId)
-            val parser = parserFor(source)
+            val parser = detailsParserFor(source)
             val resolved = parser.getPageUrl(page.toPage(source))
             rememberImageUrls(parser, resolved, page.url)
             resolved.ifBlank { page.url }
@@ -136,14 +217,18 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
 
     override suspend fun filterOptions(sourceId: String): FilterOptionsDto = withContext(Dispatchers.IO) {
         val source = requireSource(sourceId)
-        loadFilterOptions(source, parserFor(source))
+        loadFilterOptions(source, detailsParserFor(source))
     }
+
+    override suspend fun nativeTags(sourceId: String): List<RawTagDto> = filterOptions(sourceId).tags
 
     override fun imageHttpClient(): OkHttpClient = httpClient
 
     override fun close() {
         filterOptionsCache.clear()
-        parsersBySource.clear()
+        detailsParsers.clear()
+        synchronized(parserPoolLock) { searchParsers.clear() }
+        paging.clear()
         runCatching { httpClient.connectionPool.evictAll() }
     }
 
@@ -174,8 +259,34 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         ParsersBundleImpl.findSource(sourceId)
             ?: throw IllegalArgumentException("Неизвестный источник: $sourceId")
 
-    private fun parserFor(source: ParserMangaSource): MangaParser =
-        parsersBySource.getOrPut(source.name) { ParsersBundleImpl.newParser(source, loaderContext) }
+    /** Parser for details/chapters/pages/filterOptions (never used for list paging). */
+    private fun detailsParserFor(source: ParserMangaSource): MangaParser =
+        detailsParsers.getOrPut(source.name) { ParsersBundleImpl.newParser(source, loaderContext) }
+
+    /**
+     * Parser for list paging, pooled per (source, request signature). A dedicated instance per signature keeps
+     * `PagedMangaParser`'s internal `Paginator` page cache consistent for that signature's page size.
+     */
+    private fun searchParserFor(source: ParserMangaSource, signature: String): MangaParser = synchronized(parserPoolLock) {
+        val deque = searchParsers.getOrPut(source.name) { ArrayDeque() }
+        val existing = deque.firstOrNull { it.signature == signature }
+        if (existing != null) {
+            deque.remove(existing)
+            deque.addFirst(existing)
+            return existing.parser
+        }
+        val parser = ParsersBundleImpl.newParser(source, loaderContext)
+        deque.addFirst(PooledSearchParser(signature, parser))
+        while (deque.size > MAX_PARSERS_PER_SOURCE) deque.removeLast()
+        if (searchParsers.size > MAX_POOLED_SOURCES) {
+            val iterator = searchParsers.keys.iterator()
+            while (searchParsers.size > MAX_POOLED_SOURCES && iterator.hasNext()) {
+                val key = iterator.next()
+                if (key != source.name) iterator.remove()
+            }
+        }
+        parser
+    }
 
     /** Loads and caches filter options; a failing `getFilterOptions()` degrades to sort orders only. */
     private suspend fun loadFilterOptions(source: ParserMangaSource, parser: MangaParser): FilterOptionsDto {
@@ -202,23 +313,39 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         return options
     }
 
-    private suspend fun executeSearch(
+    private class SearchPlan(
+        val source: ParserMangaSource,
+        val query: String,
+        val sortOrder: SortOrder,
+        val filter: MangaListFilter,
+        val signature: String,
+        val selectedIncludeTags: List<RawTagDto>,
+        val nativeFiltersApplied: Boolean,
+        val error: SourcePageResult? = null,
+    )
+
+    private suspend fun buildSearchPlan(
         source: ParserMangaSource,
         parser: MangaParser,
         query: String,
         nativeFilter: NativeFilterRequest?,
-        page: Int,
-    ): SourcePageResult {
+    ): SearchPlan {
         val request = nativeFilter ?: NativeFilterRequest()
         val effectiveQuery = query.trim().ifEmpty { request.query.trim() }
         val capabilities = parser.filterCapabilities
         if (effectiveQuery.isNotEmpty() && !capabilities.isSearchSupported) {
-            return SourcePageResult(errors = listOf("Источник не поддерживает поиск по названию"))
+            return errorPlan(source, SourcePageResult(errors = listOf("Источник не поддерживает поиск по названию")))
         }
 
         // --- tags: map canonical alias groups onto the source's native tags ---
-        val includeGroups = request.includeTagAliases.filter { it.isNotEmpty() }
-        val excludeGroups = request.excludeTagAliases.filter { it.isNotEmpty() }
+        // Some sources advertise native tags but ignore them with the sort used for list requests (MANGABUFF
+        // with sort=popular returns the unfiltered popular page). Sending a tag there and merging it into every
+        // returned card would make strict local verification accept the whole unfiltered page as matches, so
+        // such sources get no native tag filter and no tag enrichment: only cards that really carry the genre
+        // pass the evaluator (and the catalog indexer skips tag passes for them as well).
+        val tagFiltersUnsafe = sourceIgnoresNativeTagFilters(source.name)
+        val includeGroups = if (tagFiltersUnsafe) emptyList() else request.includeTagAliases.filter { it.isNotEmpty() }
+        val excludeGroups = if (tagFiltersUnsafe) emptyList() else request.excludeTagAliases.filter { it.isNotEmpty() }
         val availableTags: List<RawTagDto> = if (includeGroups.isNotEmpty() || excludeGroups.isNotEmpty()) {
             loadFilterOptions(source, parser).tags
         } else {
@@ -246,7 +373,8 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             }
         }
 
-        val includeTruncated = !capabilities.isMultipleTagsSupported && matchedInclude.size > 1
+        val multiTagSupported = capabilities.isMultipleTagsSupported && source.name !in MULTI_TAG_UNSAFE_SOURCES
+        val includeTruncated = !multiTagSupported && matchedInclude.size > 1
         val selectedInclude: Set<RawTagDto> = if (includeTruncated) {
             linkedSetOf(matchedInclude.first())
         } else {
@@ -254,7 +382,7 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
         }
         val exclusionSupported = capabilities.isTagsExclusionSupported
         val selectedExclude: Set<RawTagDto> = if (exclusionSupported) matchedExclude else emptySet()
-        val tagsApplied = allIncludeMapped && !includeTruncated &&
+        val tagsApplied = !tagFiltersUnsafe && allIncludeMapped && !includeTruncated &&
             (excludeGroups.isEmpty() || (exclusionSupported && allExcludeMapped))
 
         // --- enums (unknown names are ignored; the Rust core verifies the final items anyway) ---
@@ -327,32 +455,108 @@ class KotatsuSourcesFacade(context: Context) : SourcesFacade {
             yearFrom = filterYearFrom,
             yearTo = filterYearTo,
         )
-
-        val offset = page.coerceAtLeast(0) * PAGE_OFFSET_STEP
-        val mangas = parser.getList(offset = offset, order = sortOrder, filter = filter)
-        val sourceOrder = sourceOrderByName[source.name] ?: -1
-        val titles = mangas.map { manga ->
-            val dto = manga.toTitleDto(sourceOrder)
-            rememberImageUrls(parser, dto.coverUrl, dto.largeCoverUrl)
-            dto
-        }
-        return SourcePageResult(
-            titles = titles,
-            errors = emptyList(),
-            hasMore = titles.size >= HAS_MORE_MIN_RESULTS,
+        return SearchPlan(
+            source = source,
+            query = effectiveQuery,
+            sortOrder = sortOrder,
+            filter = filter,
+            signature = buildSearchSignature(effectiveQuery, sortOrder, filter),
+            selectedIncludeTags = selectedInclude.toList(),
             nativeFiltersApplied = tagsApplied && queryApplied && yearApplied,
         )
     }
 
+    private fun errorPlan(source: ParserMangaSource, error: SourcePageResult) = SearchPlan(
+        source = source,
+        query = "",
+        sortOrder = SortOrder.POPULARITY,
+        filter = MangaListFilter.EMPTY,
+        signature = "",
+        selectedIncludeTags = emptyList(),
+        nativeFiltersApplied = false,
+        error = error,
+    )
+
+    private fun mapTitles(plan: SearchPlan, parser: MangaParser, mangas: List<org.koitharu.kotatsu.parsers.model.Manga>): List<TitleDto> {
+        val sourceOrder = sourceOrderByName[plan.source.name] ?: -1
+        return mangas.map { manga ->
+            val dto = manga.toTitleDto(sourceOrder)
+            val merged = if (plan.selectedIncludeTags.isEmpty()) {
+                dto
+            } else {
+                // The source was asked for these native include tags, so every returned row satisfies them even
+                // when the list card only prints 2-3 genres. Merge them in for strict local verification.
+                dto.copy(tags = mergeNativeTags(dto.tags, plan.selectedIncludeTags))
+            }
+            rememberImageUrls(parser, merged.coverUrl, merged.largeCoverUrl)
+            merged
+        }
+    }
+
+    private fun buildSearchSignature(query: String, sort: SortOrder, filter: MangaListFilter): String {
+        val sb = StringBuilder(128)
+        sb.append(query).append(SIGNATURE_SEP).append(sort.name).append(SIGNATURE_SEP)
+        filter.tags.map { it.key }.sorted().joinTo(sb, ",")
+        sb.append(SIGNATURE_SEP)
+        filter.tagsExclude.map { it.key }.sorted().joinTo(sb, ",")
+        sb.append(SIGNATURE_SEP)
+        filter.states.map { it.name }.sorted().joinTo(sb, ",")
+        sb.append(SIGNATURE_SEP)
+        filter.types.map { it.name }.sorted().joinTo(sb, ",")
+        sb.append(SIGNATURE_SEP)
+        filter.contentRating.map { it.name }.sorted().joinTo(sb, ",")
+        sb.append(SIGNATURE_SEP)
+        sb.append(filter.year).append(',').append(filter.yearFrom).append(',').append(filter.yearTo)
+        return sb.toString()
+    }
+
+    private class PooledSearchParser(val signature: String, val parser: MangaParser)
+
     private companion object {
         const val SORT_POPULARITY = "popularity"
         const val SORT_NEWEST = "newest"
-
-        // Upstream parsers page in units of 20 items (MangaDex: limit=20&offset=offset; PagedMangaParser has
-        // pageSize=20, and its Paginator maps offset 24 to page 3, skipping page 2). Stepping by 20 fits them.
-        const val PAGE_OFFSET_STEP = 20
         const val HAS_MORE_MIN_RESULTS = 20
+        const val MAX_PARSERS_PER_SOURCE = 8
+        const val MAX_POOLED_SOURCES = 256
+        const val SIGNATURE_SEP = '\u001F'
+
+        /**
+         * Sources whose parser advertises `isMultipleTagsSupported = true` but whose backend keeps only the
+         * last tag filter instead of AND-ing them. Verified live in docs/CATALOG_DEEP_AUDIT.md: ZENMANGA's
+         * api.inkstory.net receives repeated `labelsInclude=a&labelsInclude=b` and returns the list for `b`
+         * only. Treating them as single-tag makes the bridge send the first mapped tag (sound superset for
+         * local verification) and avoids merging a tag the source never applied.
+         */
+        val MULTI_TAG_UNSAFE_SOURCES: Set<String> = setOf("ZENMANGA")
     }
+}
+
+/**
+ * Sources whose parser advertises native tag filters but whose backend ignores them with the sort used for
+ * list requests. Verified live in docs/CATALOG_DEEP_AUDIT.md: MANGABUFF ignores `genres[]` when sort=popular
+ * (its only list sort orders in the parser are POPULARITY/UPDATED), returning the unfiltered popular page.
+ */
+internal val TAG_FILTER_UNSAFE_SOURCES: Set<String> = setOf("MANGABUFF")
+
+/** True when native tag filters must not be sent (nor merged into returned cards) for [sourceName]. */
+internal fun sourceIgnoresNativeTagFilters(sourceName: String): Boolean =
+    sourceName in TAG_FILTER_UNSAFE_SOURCES
+
+/** Merge native include tags into card tags, skipping duplicates by normalized key/title. */
+internal fun mergeNativeTags(tags: List<RawTagDto>, extra: List<RawTagDto>): List<RawTagDto> {
+    if (extra.isEmpty()) return tags
+    val out = ArrayList<RawTagDto>(tags.size + extra.size)
+    out.addAll(tags)
+    for (tag in extra) {
+        val normKey = normalizeTagText(tag.key)
+        val normTitle = normalizeTagText(tag.title)
+        val present = out.any { existing ->
+            (normKey.isNotEmpty() && normalizeTagText(existing.key) == normKey) ||
+                (normTitle.isNotEmpty() && normalizeTagText(existing.title) == normTitle)
+        }
+        if (!present) out.add(tag)
+    }
+    return out
 }
 
 private fun buildMangaLumeHttpClient(
@@ -412,14 +616,14 @@ private fun readableError(error: Throwable, sourceLabel: String): String {
 private val WHITESPACE_REGEX = Regex("\\s+")
 
 /** Lowercase, `ё` -> `е`, keep only Unicode letters and digits. Must stay in sync with the Rust core. */
-private fun normalizeTagText(text: String): String = buildString(text.length) {
+internal fun normalizeTagText(text: String): String = buildString(text.length) {
     for (ch in text.lowercase().replace('ё', 'е')) {
         if (ch.isLetterOrDigit()) append(ch)
     }
 }
 
 /** Exact normalized match of any alias against a native tag's title or key. Earlier aliases win. */
-private fun findTagForAliases(aliases: List<String>, available: List<RawTagDto>): RawTagDto? {
+internal fun findTagForAliases(aliases: List<String>, available: List<RawTagDto>): RawTagDto? {
     if (aliases.isEmpty() || available.isEmpty()) return null
     val index = HashMap<String, RawTagDto>(available.size * 2)
     for (tag in available) {
@@ -455,6 +659,7 @@ private fun pickSortOrder(requested: String?, hasQuery: Boolean, available: Set<
         "newest" -> when {
             SortOrder.NEWEST in available -> SortOrder.NEWEST
             SortOrder.ADDED in available -> SortOrder.ADDED
+            SortOrder.UPDATED in available -> SortOrder.UPDATED
             else -> fallback
         }
         "alphabetical" -> if (SortOrder.ALPHABETICAL in available) SortOrder.ALPHABETICAL else fallback

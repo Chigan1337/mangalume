@@ -6,8 +6,9 @@ import com.mangalume.reader.data.AlternativesResponse
 import com.mangalume.reader.data.BackupExportResponse
 import com.mangalume.reader.data.BackupImportParams
 import com.mangalume.reader.data.BackupImportResult
-import com.mangalume.reader.data.CatalogSearchParams
+import com.mangalume.reader.data.CatalogSearchPageParams
 import com.mangalume.reader.data.CatalogSearchResponse
+import com.mangalume.reader.data.CatalogStats
 import com.mangalume.reader.data.ContainsResponse
 import com.mangalume.reader.data.EvaluatedItem
 import com.mangalume.reader.data.FilterDto
@@ -18,7 +19,10 @@ import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.HistoryListResponse
 import com.mangalume.reader.data.HistoryUpdateParams
 import com.mangalume.reader.data.IdParams
+import com.mangalume.reader.data.IndexMarkParams
 import com.mangalume.reader.data.IndexResponse
+import com.mangalume.reader.data.IndexSourceStateDto
+import com.mangalume.reader.data.IndexStatusResponse
 import com.mangalume.reader.data.InitParams
 import com.mangalume.reader.data.InitResponse
 import com.mangalume.reader.data.KeyParams
@@ -27,6 +31,10 @@ import com.mangalume.reader.data.LibraryMigrateParams
 import com.mangalume.reader.data.LimitParams
 import com.mangalume.reader.data.MigrateResult
 import com.mangalume.reader.data.OkResponse
+import com.mangalume.reader.data.RatingAggregateDto
+import com.mangalume.reader.data.RatingQueryDto
+import com.mangalume.reader.data.RatingsAggregateParams
+import com.mangalume.reader.data.RatingsAggregateResponse
 import com.mangalume.reader.data.ReadListParams
 import com.mangalume.reader.data.ReadListResponse
 import com.mangalume.reader.data.ReadMarkAllParams
@@ -207,12 +215,52 @@ class CoreRepository(
         return call("catalog.index", params, IndexResponse.serializer()).indexed
     }
 
-    suspend fun catalogSearch(query: String, filter: FilterDto, limit: Int = 100): CatalogSearchResponse {
+    suspend fun catalogSearch(
+        query: String,
+        filter: FilterDto,
+        limit: Int = 100,
+        offset: Int = 0,
+        includeAdult: Boolean = true,
+    ): CatalogSearchResponse {
         val params = json.encodeToString(
-            CatalogSearchParams.serializer(),
-            CatalogSearchParams(query, filter, limit),
+            CatalogSearchPageParams.serializer(),
+            CatalogSearchPageParams(query, filter, limit, offset.coerceAtLeast(0), includeAdult),
         )
         return call("catalog.search", params, CatalogSearchResponse.serializer())
+    }
+
+    /** v0.3.0: per-source series counts in the local catalog index (`catalog.stats`). */
+    suspend fun catalogStats(): CatalogStats =
+        call("catalog.stats", "{}", CatalogStats.serializer())
+
+    /** v0.3.0: persistent per-source index metadata, sorted by sourceId (`index.status`). */
+    suspend fun indexStatus(): List<IndexSourceStateDto> =
+        call("index.status", "{}", IndexStatusResponse.serializer()).items
+
+    /**
+     * v0.3.0: record the outcome of an indexing run for one source (`index.mark`).
+     * [mode] is "full" (deep index) or "refresh" (incremental newest-only update).
+     */
+    suspend fun indexMark(
+        sourceId: String,
+        mode: String,
+        success: Boolean = true,
+        indexedCount: Int? = null,
+        at: Long? = null,
+        error: String? = null,
+    ) {
+        val params = json.encodeToString(
+            IndexMarkParams.serializer(),
+            IndexMarkParams(
+                sourceId = sourceId,
+                mode = mode,
+                success = success,
+                indexedCount = indexedCount,
+                at = at,
+                error = error,
+            ),
+        )
+        call("index.mark", params, OkResponse.serializer())
     }
 
     suspend fun filterEvaluate(items: List<TitleDto>, filter: FilterDto): List<EvaluatedItem> {
@@ -222,6 +270,22 @@ class CoreRepository(
             FilterEvaluateParams(items, filter),
         )
         return call("filter.evaluate", params, FilterEvaluateResponse.serializer()).items
+    }
+
+    // -------------------------------------------------------------- ratings
+
+    /**
+     * v0.3.0: average rating across all sources for each title in [titles] (`ratings.aggregate`).
+     * One JNI call; the core caps a batch at 500 titles (see `RATINGS_AGGREGATE_MAX_BATCH`).
+     * Results keep the input order and echo each input `key`.
+     */
+    suspend fun ratingsAggregate(titles: List<RatingQueryDto>): List<RatingAggregateDto> {
+        if (titles.isEmpty()) return emptyList()
+        val params = json.encodeToString(
+            RatingsAggregateParams.serializer(),
+            RatingsAggregateParams(titles),
+        )
+        return call("ratings.aggregate", params, RatingsAggregateResponse.serializer()).items
     }
 
     // ---------------------------------------------------------------- saved

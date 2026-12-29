@@ -1,5 +1,6 @@
 package com.mangalume.reader.ui.screens
 
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -52,18 +54,46 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mangalume.reader.R
+import com.mangalume.reader.lang.LANGUAGE_ALL
+import com.mangalume.reader.lang.LANGUAGE_EN
+import com.mangalume.reader.lang.LANGUAGE_RU
+import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.lang.PREFS_NAME
+import com.mangalume.reader.lang.normalizeSearchLanguage
+import com.mangalume.reader.ui.components.MlSegmented
 import com.mangalume.reader.ui.theme.Ml
 
+/**
+ * First-run screen. [onLanguageChange] is an optional hook for the app shell: AppRoot currently calls
+ * `OnboardingScreen(onStart = ...)`, and the selected language is always persisted to "mangalume_prefs"
+ * here (search_language, default "ru"). Once the shell wires `onLanguageChange = { vm.setLanguageFilter(...) }`,
+ * the Sources screen language filter will follow the onboarding choice immediately as well.
+ */
 @Composable
-fun OnboardingScreen(onStart: (Boolean) -> Unit) {
+fun OnboardingScreen(
+    onStart: (Boolean) -> Unit,
+    onLanguageChange: (String) -> Unit = {},
+) {
     var adult by rememberSaveable { mutableStateOf(false) }
     var confirmAdult by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val prefs = remember(context) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    var language by rememberSaveable { mutableStateOf(LanguagePreferences.searchSettings(prefs).language) }
+    val selectLanguage: (String) -> Unit = { code ->
+        val normalized = normalizeSearchLanguage(code)
+        LanguagePreferences.setSearchLanguage(prefs, normalized)
+        language = normalized
+        onLanguageChange(normalized)
+    }
 
     Box(
         modifier = Modifier
@@ -158,6 +188,77 @@ fun OnboardingScreen(onStart: (Boolean) -> Unit) {
                     title = "Чтение без интернета",
                     text = "Скачивайте главы, продолжайте с места остановки и выбирайте режим под формат тайтла.",
                 )
+            }
+
+            // Content language: Russian-first by default; persisted to "mangalume_prefs" (search_language).
+            Spacer(Modifier.height(20.dp))
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Ml.Lavender.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Language,
+                                contentDescription = null,
+                                tint = Ml.Lavender,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(
+                                text = "Что искать?",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Русские источники уже включены — начнём с них. Язык можно изменить в настройках.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    MlSegmented(
+                        options = listOf("Русский", "English", "Всё"),
+                        selectedIndex = when (language) {
+                            LANGUAGE_EN -> 1
+                            LANGUAGE_ALL -> 2
+                            else -> 0
+                        },
+                        onSelect = { index ->
+                            selectLanguage(
+                                when (index) {
+                                    1 -> LANGUAGE_EN
+                                    2 -> LANGUAGE_ALL
+                                    else -> LANGUAGE_RU
+                                }
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (language != LANGUAGE_RU) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = if (language == LANGUAGE_ALL) {
+                                "В поиске будут участвовать источники всех языков, русские — первыми."
+                            } else {
+                                "Чтобы искать на английском, включите английские источники в разделе «Настройки → Источники»."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(20.dp))

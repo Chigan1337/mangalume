@@ -108,7 +108,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 2, "expected migrations 1 and 2 to be applied");
+        assert_eq!(version, 4, "expected migrations 1, 2, 3 and 4 to be applied");
         let schema_objects = |kind_filter: &str| -> Vec<String> {
             let sql = format!("SELECT name FROM sqlite_master WHERE type IN ({kind_filter})");
             let mut stmt = conn.prepare(&sql).unwrap();
@@ -123,6 +123,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
             "library",
             "history",
             "saved_searches",
+            "meta",
             "series_ai",
             "series_ad",
             "series_au",
@@ -151,7 +152,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
     params["dbPath"] = json!(t.db_path);
     let conn = rusqlite::Connection::open(&t.db_path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -210,7 +211,7 @@ fn tags_aliases_returns_full_curated_dictionary() {
 
     for required in [
         "isekai", "fantasy", "romance", "adventure", "action", "comedy", "drama", "slice-of-life",
-        "harem", "ecchi", "adult", "hentai", "yaoi", "yuri", "shounen", "shoujo", "seinen", "josei",
+        "harem", "ecchi", "erotica", "adult", "hentai", "yaoi", "yuri", "shounen", "shoujo", "seinen", "josei",
         "supernatural", "mystery", "horror", "sci-fi", "mecha", "school", "magic", "demons",
         "monsters", "reincarnation", "system", "martial-arts", "historical", "psychological",
         "thriller", "sports", "music", "cooking", "villainess", "time-travel", "military",

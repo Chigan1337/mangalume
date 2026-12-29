@@ -4,10 +4,17 @@ import com.mangalume.reader.core.CoreRepository
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.buildAliasIndex
+import com.mangalume.reader.data.compileNativeFilters
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.isAdultContent
+import com.mangalume.reader.data.pagesPerNativeVariant
 import com.mangalume.reader.data.ratingValue
 import com.mangalume.reader.data.sanitized
+import com.mangalume.reader.lang.LANGUAGE_ALL
+import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.lang.searchLanguageLabel
+import com.mangalume.reader.lang.sourceMatchesLanguage
+import com.mangalume.reader.lang.titlesMatchingLanguage
 import com.mangalume.reader.languageCode
 import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourceDto
@@ -27,14 +34,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class SearchScope(val label: String) {
     PINNED("Закреплённые"),
-    ALL("Все включённые"),
+    ALL("Все проверенные"),
 }
 
 enum class SourceSearchStatus {
@@ -82,22 +87,122 @@ data class SearchState(
     val error: String? = null,
     val startedAt: Long = 0L,
     val finishedAt: Long = 0L,
+    /** Number of deep catalog matches merged into [items] (from the local index, before live hits). */
+    val catalogCount: Int = 0,
+    /** Selected sources that were skipped because of unhealthy/cooldown state or the per-search cap. */
+    val skippedUnhealthy: Int = 0,
+    /** True when the overall search budget elapsed before every attempted source was checked. */
+    val budgetExceeded: Boolean = false,
 ) {
     val isZeroResult: Boolean get() = finished && items.isEmpty()
 }
 
+/** Result of health/limit filtering before a search fan-out starts. */
+internal data class SourceSelection(
+    val attempted: List<SourceDto>,
+    val skipped: Int,
+)
+
+/**
+ * Chooses which sources a search actually contacts.
+ *  - PINNED: every (non-broken) pinned source is attempted, even if its health is currently poor.
+ *  - ALL: only healthy/searchable sources are attempted (RU first, then pinned, then the rest), capped at
+ *    [maxAll]; skipped sources are counted in [SourceSelection.skipped].
+ */
+internal fun selectSourcesForSearch(
+    candidates: List<SourceDto>,
+    pinnedIds: Set<String>,
+    scope: SearchScope,
+    isSearchable: (String) -> Boolean,
+    maxAll: Int = SearchCoordinator.MAX_ALL_SOURCES_PER_SEARCH,
+): SourceSelection {
+    val unique = candidates.distinctBy { it.id }
+    val nonBroken = unique.filter { !it.isBroken }
+    val brokenSkipped = unique.size - nonBroken.size
+    val sorted = nonBroken.sortedWith(
+        compareBy<SourceDto>(
+            { if (it.languageCode() == "ru") 0 else 1 },
+            // Within non-RU sources, pinned ones come before the rest; RU order is preserved as given.
+            { if (it.languageCode() != "ru" && scope == SearchScope.ALL && it.id in pinnedIds) 0 else 1 },
+        )
+    )
+    if (scope == SearchScope.PINNED) return SourceSelection(sorted, brokenSkipped)
+    val healthy = sorted.filter { isSearchable(it.id) }
+    var skipped = brokenSkipped + (sorted.size - healthy.size)
+    val attempted = if (healthy.size > maxAll) {
+        skipped += healthy.size - maxAll
+        healthy.take(maxAll)
+    } else {
+        healthy
+    }
+    return SourceSelection(attempted, skipped)
+}
+
+/** Round-robin interleave of live per-source results so every responding source is represented near the top. */
+internal fun roundRobinLiveItems(
+    sourceIds: List<String>,
+    resultsBySource: Map<String, List<TitleDto>>,
+    limit: Int = SearchCoordinator.MAX_LIVE_ITEMS,
+): List<TitleDto> {
+    if (sourceIds.isEmpty() || limit <= 0) return emptyList()
+    val lists = sourceIds.map { resultsBySource[it].orEmpty() }
+    if (lists.all { it.isEmpty() }) return emptyList()
+    val live = ArrayList<TitleDto>()
+    val seen = HashSet<String>()
+    var row = 0
+    var progressed = true
+    while (live.size < limit && progressed) {
+        progressed = false
+        for (list in lists) {
+            val item = list.getOrNull(row) ?: continue
+            progressed = true
+            if (seen.add(item.key)) {
+                live.add(item)
+                if (live.size >= limit) break
+            }
+        }
+        row++
+    }
+    return live
+}
+
+/**
+ * Merges deep catalog matches with live source hits: catalog matches come first (deduped by key), then live
+ * hits that are not already present are appended, capped at [limit].
+ */
+internal fun mergeCatalogAndLive(
+    catalog: List<TitleDto>,
+    live: List<TitleDto>,
+    limit: Int = SearchCoordinator.MAX_LIVE_ITEMS,
+): List<TitleDto> {
+    if (limit <= 0 || (catalog.isEmpty() && live.isEmpty())) return emptyList()
+    val merged = ArrayList<TitleDto>(minOf(limit, catalog.size + live.size))
+    val seen = HashSet<String>(catalog.size + live.size)
+    for (item in catalog) {
+        if (merged.size >= limit) break
+        if (seen.add(item.key)) merged.add(item)
+    }
+    for (item in live) {
+        if (merged.size >= limit) break
+        if (seen.add(item.key)) merged.add(item)
+    }
+    return merged
+}
+
 /**
  * Orchestrates multi-source search:
- *  - instant cached results from the local Rust index (catalog.search)
- *  - parallel fan-out over selected sources (max 4 concurrent)
+ *  - instant catalog results from the local Rust index (deep matches are never hidden by live hits)
+ *  - health-aware fan-out over selected sources with a fixed worker pool (5 pinned / 8 all)
+ *  - per-source timeout, overall search budget, health recording and honest per-source coverage
  *  - strict filter verification through Rust filter.evaluate
- *  - progressive state emission + honest per-source coverage
+ *  - progressive state emission; live results are merged into the catalog list
  */
 class SearchCoordinator(
     private val scope: CoroutineScope,
     private val facade: SourcesFacade,
     private val core: CoreRepository,
     private val sources: SourceRepository,
+    private val healthStore: SourceHealthStore = sources.healthStore,
 ) {
     private val _state = MutableStateFlow(SearchState())
     val state: StateFlow<SearchState> = _state.asStateFlow()
@@ -128,53 +233,140 @@ class SearchCoordinator(
         searchJob = this.scope.launch { runSearch(id, q, safeFilter, scope) }
     }
 
+    /**
+     * Stops the active search, preserves the items found so far and invalidates late callbacks from the
+     * cancelled fan-out (requestCounter is bumped so stale workers cannot publish).
+     */
+    fun cancel() {
+        val job = searchJob
+        val wasActive = job?.isActive == true || _state.value.active
+        if (!wasActive) {
+            searchJob = null
+            return
+        }
+        requestCounter++
+        job?.cancel()
+        searchJob = null
+        _state.update { s ->
+            if (!s.active && s.finished) s
+            else s.copy(
+                active = false,
+                finished = true,
+                finishedAt = System.currentTimeMillis(),
+                message = "Поиск остановлен",
+            )
+        }
+    }
+
     private suspend fun runSearch(id: Long, query: String, filter: FilterDto, scopeSel: SearchScope) {
         try {
-            // 1) instant cached results from the local index
-            val cacheRaw = runCatchingIo { core.catalogSearch(query, filter, CACHE_LIMIT) }.getOrNull()
+            // 1) Instant deep matches from the local index (up to the catalog limit, offset 0).
+            val langSettings = LanguagePreferences.searchSettings(sources.prefs)
+            val wantedLanguage = langSettings.language
+            val strictLanguage = langSettings.strict
+            val adultAtStart = sources.adultEnabled.value
+            // The adult gate is applied in SQL (before LIMIT/total), so 18+ titles cannot eat the catalog
+            // limit or inflate counts while 18+ mode is off. The client-side filter below stays as a safeguard.
+            val cacheRaw = runCatchingIo {
+                core.catalogSearch(query, filter, CATALOG_LIMIT, includeAdult = adultAtStart)
+            }.getOrNull()
             val cache = cacheRaw?.let { c ->
-                if (sources.adultEnabled.value) c else c.copy(items = c.items.filter { !it.isAdultContent() })
+                if (adultAtStart) c else c.copy(items = c.items.filter { !it.isAdultContent() })
             }
+            var baseCatalog: List<TitleDto> = cache?.items.orEmpty()
+                .filter { it.key.isNotBlank() }
+                .distinctBy { it.key }
             if (id != requestCounter) return
-            if (cache != null && cache.items.isNotEmpty()) {
+            if (cache != null) {
                 _state.update { s ->
                     if (s.requestId != id) s else s.copy(
-                        items = cache.items,
-                        cachedCount = cache.items.size,
-                        fromCache = true,
+                        items = baseCatalog,
+                        catalogCount = baseCatalog.size,
+                        cachedCount = baseCatalog.size,
+                        fromCache = baseCatalog.isNotEmpty(),
                         indexSize = cache.indexSize,
                     )
                 }
             }
 
-            // 2) wait (bounded) for the source catalog
+            // 2) Wait (bounded) for the source catalog and pick the sources to actually contact.
             withTimeoutOrNull(15_000L) { sources.state.first { it.loaded || it.error != null } }
             if (id != requestCounter) return
             val srcState = sources.state.value
             val adult = sources.adultEnabled.value
-            // Russian-first ordering (language priority, stable within each group): round-robin results
-            // then lead with RU catalogs instead of English-only sources.
-            val selected: List<SourceDto> = when (scopeSel) {
+            val localeOf: (String) -> String? = { sourceId ->
+                srcState.sources.firstOrNull { it.id == sourceId }?.locale
+            }
+            // Content-language separation: strict mode keeps only sources of the chosen language;
+            // non-strict keeps that language + ambiguous multi-language sources (never other single languages).
+            baseCatalog = if (wantedLanguage == LANGUAGE_ALL) {
+                baseCatalog
+            } else {
+                titlesMatchingLanguage(baseCatalog, localeOf, wantedLanguage, strictLanguage)
+            }
+            val rawBeforeLanguage: List<SourceDto> = when (scopeSel) {
                 SearchScope.PINNED -> srcState.pinnedVisible(adult)
                 SearchScope.ALL -> srcState.enabledVisible(adult)
-            }.sortedBy { if (it.languageCode() == "ru") 0 else 1 }
+            }
+            val rawSelected = rawBeforeLanguage.filter {
+                sourceMatchesLanguage(it.locale, wantedLanguage, strictLanguage)
+            }
+            val languageSkipped = rawBeforeLanguage.size - rawSelected.size
+            val now = System.currentTimeMillis()
+            val selection = selectSourcesForSearch(
+                candidates = rawSelected,
+                pinnedIds = srcState.pinnedIds,
+                scope = scopeSel,
+                isSearchable = { healthStore.isSearchable(it, now) },
+            )
+            val attempted = selection.attempted
+            val skipped = selection.skipped
+
+            // Skip-audit logging for large "all" selections: how many sources were not contacted by category.
+            val allEnabled = if (scopeSel == SearchScope.ALL) srcState.enabledVisible(adult) else emptyList()
+            val skippedNotHealthy = allEnabled.count { !healthStore.isSearchable(it.id, now) }
+            val skippedByCap = (skipped - skippedNotHealthy).coerceAtLeast(0)
+
+            val languageLabel = searchLanguageLabel(wantedLanguage)
             val selectionMessage = when {
-                selected.isEmpty() && srcState.error != null ->
+                rawBeforeLanguage.isEmpty() && srcState.error != null ->
                     "Не удалось загрузить список источников: ${srcState.error}"
-                selected.isEmpty() && scopeSel == SearchScope.PINNED ->
-                    "Нет закреплённых источников. Закрепите источники в разделе «Источники» или выберите «Все включённые»."
-                selected.isEmpty() ->
+                rawBeforeLanguage.isEmpty() && scopeSel == SearchScope.PINNED ->
+                    "Нет закреплённых источников. Закрепите источники в разделе «Источники» или выберите «Все проверенные»."
+                rawBeforeLanguage.isEmpty() ->
                     "Нет включённых источников. Включите источники в разделе «Источники»."
+                rawSelected.isEmpty() ->
+                    "Нет источников на языке «$languageLabel» в выбранной области. Включите источники этого языка в разделе «Источники» или смените язык поиска в настройках."
+                attempted.isEmpty() ->
+                    "Нет доступных источников: $skipped пропущено (кулдаун после ошибок). Сбросьте здоровье в разделе «Источники» или включите проверенные."
+                skipped > 0 || languageSkipped > 0 -> buildString {
+                    if (skipped > 0) {
+                        append("Пропущено проблемных источников: $skipped")
+                        val reasons = ArrayList<String>()
+                        if (skippedNotHealthy > 0) reasons.add("кулдаун/не проверены: $skippedNotHealthy")
+                        if (skippedByCap > 0) reasons.add("сверх лимита $MAX_ALL_SOURCES_PER_SEARCH за поиск: $skippedByCap")
+                        if (reasons.isNotEmpty()) append(" (${reasons.joinToString(", ")})")
+                        append(". ")
+                    }
+                    if (languageSkipped > 0) {
+                        append("Язык «$languageLabel»: не участвуют источники других языков: $languageSkipped.")
+                    }
+                }.trim()
                 else -> null
             }
             _state.update { s ->
                 if (s.requestId != id) s else s.copy(
-                    perSource = selected.map { SourceSearchState(it.id, it.name.ifBlank { it.id }) },
-                    totalSelected = selected.size,
+                    perSource = attempted.map { SourceSearchState(it.id, it.name.ifBlank { it.id }) },
+                    totalSelected = attempted.size,
+                    skippedUnhealthy = skipped,
                     message = selectionMessage,
+                    items = baseCatalog,
+                    catalogCount = baseCatalog.size,
+                    cachedCount = baseCatalog.size,
+                    fromCache = baseCatalog.isNotEmpty(),
                 )
             }
-            if (selected.isEmpty()) {
+            if (attempted.isEmpty()) {
                 _state.update { s ->
                     if (s.requestId == id) s.copy(
                         active = false,
@@ -182,18 +374,28 @@ class SearchCoordinator(
                         finishedAt = System.currentTimeMillis(),
                         sourcesDone = 0,
                         errorCount = 0,
+                        fromCache = baseCatalog.isNotEmpty(),
+                        catalogCount = baseCatalog.size,
                     ) else s
                 }
                 return
             }
 
-            // 3) compile native filter (alias groups) and fan out
+            // 3) Compile the native filter (alias groups) and fan out through a fixed worker pool.
             loadTagsForAliases()
-            val nativeFilter = compileNativeFilter(query, filter, tags)
+            val nativeFilters = compileNativeFilters(query, filter, tags)
             val hasQuery = query.isNotBlank()
             val constrained = filter.isConstrained()
             val discover = !hasQuery && !constrained
-            val maxPages = if (hasQuery || constrained) 2 else 1
+            val maxPages = when {
+                discover -> 1
+                scopeSel == SearchScope.PINNED -> PINNED_MAX_PAGES
+                else -> ALL_MAX_PAGES
+            }
+            val concurrency = if (scopeSel == SearchScope.PINNED) PINNED_CONCURRENCY else ALL_CONCURRENCY
+            val sourceTimeoutMs = if (scopeSel == SearchScope.PINNED) PINNED_TIMEOUT_MS else ALL_TIMEOUT_MS
+            val workerCount = minOf(concurrency, attempted.size)
+            val attemptedIds = attempted.map { it.id }
 
             val resultsBySource = ConcurrentHashMap<String, List<TitleDto>>()
             val rejectedTotal = AtomicInteger(0)
@@ -209,32 +411,18 @@ class SearchCoordinator(
 
             fun publishResults() {
                 if (id != requestCounter) return
+                val live = roundRobinLiveItems(attemptedIds, resultsBySource, MAX_LIVE_ITEMS)
+                // The merged cap is larger than the catalog page so live hits from other sources are still
+                // appended when the catalog already returned a full page of CATALOG_LIMIT matches.
+                val merged = mergeCatalogAndLive(baseCatalog, live, MAX_RESULT_ITEMS)
+                val liveEmpty = live.isEmpty()
                 _state.update { s ->
                     if (s.requestId != id) return@update s
-                    // Round-robin across sources so every source (including 18+ ones late in parser order)
-                    // is represented near the top instead of one large catalog filling the whole limit.
-                    val live = ArrayList<TitleDto>()
-                    val seen = HashSet<String>()
-                    val lists = selected.map { resultsBySource[it.id].orEmpty() }
-                    var row = 0
-                    var progressed = true
-                    while (live.size < MAX_LIVE_ITEMS && progressed) {
-                        progressed = false
-                        for (list in lists) {
-                            val item = list.getOrNull(row) ?: continue
-                            progressed = true
-                            if (seen.add(item.key)) {
-                                live.add(item)
-                                if (live.size >= MAX_LIVE_ITEMS) break
-                            }
-                        }
-                        row++
-                    }
-                    val usingCache = live.isEmpty() && s.cachedCount > 0
                     s.copy(
-                        items = if (live.isNotEmpty()) live else if (usingCache) s.items else emptyList(),
+                        items = merged,
+                        catalogCount = baseCatalog.size,
                         liveCount = live.size,
-                        fromCache = usingCache,
+                        fromCache = liveEmpty && baseCatalog.isNotEmpty(),
                         sourcesDone = s.perSource.count { it.isTerminal },
                         errorCount = s.perSource.count { it.isError },
                         rejectedTotal = rejectedTotal.get(),
@@ -243,34 +431,72 @@ class SearchCoordinator(
                 }
             }
 
+            val nextIndex = AtomicInteger(0)
             val timedOut = withTimeoutOrNull(SEARCH_BUDGET_MS) {
                 coroutineScope {
-                    val semaphore = Semaphore(4)
-                    for (src in selected) {
+                    repeat(workerCount) {
                         launch {
-                            semaphore.withPermit {
-                                if (id != requestCounter) return@withPermit
+                            while (true) {
+                                if (id != requestCounter) break
+                                val index = nextIndex.getAndIncrement()
+                                if (index >= attempted.size) break
+                                val src = attempted[index]
+                                val name = src.name.ifBlank { src.id }
                                 publishSource(
                                     SourceSearchState(
                                         sourceId = src.id,
-                                        sourceName = src.name.ifBlank { src.id },
+                                        sourceName = name,
                                         status = SourceSearchStatus.SEARCHING,
                                     )
                                 )
-                                val outcome = searchOneSource(
-                                    id = id,
-                                    src = src,
-                                    query = query,
-                                    nativeFilter = nativeFilter,
-                                    filter = filter,
-                                    maxPages = maxPages,
-                                    discover = discover,
-                                    rejectedTotal = rejectedTotal,
-                                    unverifiedTotal = unverifiedTotal,
-                                    resultsSink = resultsBySource,
+                                val startedAt = System.currentTimeMillis()
+                                val outcome: SourceSearchState? = try {
+                                    withTimeoutOrNull(sourceTimeoutMs) {
+                                        searchOneSource(
+                                            id = id,
+                                            src = src,
+                                            query = query,
+                                            nativeFilters = nativeFilters,
+                                            filter = filter,
+                                            maxPages = maxPages,
+                                            discover = discover,
+                                            rejectedTotal = rejectedTotal,
+                                            unverifiedTotal = unverifiedTotal,
+                                            resultsSink = resultsBySource,
+                                        )
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (t: Throwable) {
+                                    SourceSearchState(
+                                        sourceId = src.id,
+                                        sourceName = name,
+                                        status = SourceSearchStatus.ERROR,
+                                        message = t.friendlyMessage(),
+                                    )
+                                }
+                                val elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+                                val wasTimeout = outcome == null
+                                val finalOutcome = outcome ?: SourceSearchState(
+                                    sourceId = src.id,
+                                    sourceName = name,
+                                    status = SourceSearchStatus.ERROR,
+                                    message = "Источник не ответил вовремя (таймаут)",
                                 )
-                                if (id != requestCounter) return@withPermit
-                                publishSource(outcome)
+                                if (id != requestCounter) break
+                                when (finalOutcome.status) {
+                                    SourceSearchStatus.DONE, SourceSearchStatus.EMPTY ->
+                                        healthStore.recordSuccess(src.id, elapsedMs)
+                                    SourceSearchStatus.ERROR -> healthStore.recordFailure(
+                                        src.id,
+                                        if (wasTimeout) "timeout" else finalOutcome.message,
+                                        elapsedMs,
+                                    )
+                                    // UNSUPPORTED means the parser has no search endpoint, not that the source is
+                                    // dead: keep it healthy for catalog indexing/defaults, just report it honestly.
+                                    else -> Unit
+                                }
+                                publishSource(finalOutcome)
                                 publishResults()
                             }
                         }
@@ -280,16 +506,28 @@ class SearchCoordinator(
 
             if (id != requestCounter) return
             if (timedOut) {
-                // Large "all sources" searches have a hard budget; unsearched sources are reported honestly.
+                // Overall budget elapsed: sources that never finished are reported honestly, never as empty.
                 _state.update { s ->
-                    if (s.requestId != id) s else s.copy(
-                        perSource = s.perSource.map {
-                            if (it.isTerminal) it
-                            else it.copy(status = SourceSearchStatus.ERROR, message = "Не проверено: лимит времени поиска")
-                        },
-                        message = s.message ?: "Лимит времени поиска: часть источников не проверена",
+                    if (s.requestId != id) return@update s
+                    val updatedPer = s.perSource.map {
+                        if (it.isTerminal) it
+                        else it.copy(status = SourceSearchStatus.ERROR, message = "Не проверено: лимит времени")
+                    }
+                    val done = updatedPer.count { it.isTerminal }
+                    val total = updatedPer.size
+                    val summary = buildString {
+                        append("Лимит времени: проверено $done из $total. Сузьте область или используйте каталог.")
+                        if (s.skippedUnhealthy > 0) append(" Пропущено источников: ${s.skippedUnhealthy}.")
+                    }
+                    s.copy(
+                        perSource = updatedPer,
+                        budgetExceeded = true,
+                        message = summary,
+                        sourcesDone = done,
+                        errorCount = updatedPer.count { it.isError },
                     )
                 }
+                publishResults()
             }
             _state.update { s ->
                 if (s.requestId != id) s else s.copy(
@@ -320,7 +558,7 @@ class SearchCoordinator(
         id: Long,
         src: SourceDto,
         query: String,
-        nativeFilter: NativeFilterRequest,
+        nativeFilters: List<NativeFilterRequest>,
         filter: FilterDto,
         maxPages: Int,
         discover: Boolean,
@@ -332,39 +570,43 @@ class SearchCoordinator(
         val candidates = LinkedHashMap<String, TitleDto>()
         val messages = ArrayList<String>()
         var pagesFetched = 0
-        val filterArg = nativeFilter.takeIf { it.isMeaningful() }
+        val variants = nativeFilters.ifEmpty { listOf(NativeFilterRequest(query = query)) }
+        val pagesPerVariant = pagesPerNativeVariant(maxPages, variants.size)
 
-        for (page in 0 until maxPages) {
+        // One variant normally; in OR mode each include tag is fetched as its own native query (all variants
+        // keep the same excludes/states/types/ratings/year), candidates are merged by key and the Rust
+        // evaluator applies OR exactly afterwards.
+        for (variant in variants) {
             if (id != requestCounter) return SourceSearchState(src.id, name, status = SourceSearchStatus.ERROR, message = "Отменено")
-            val result = try {
-                withContext(Dispatchers.IO) { facade.search(src.id, query, filterArg, page) }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (t: Throwable) {
-                if (page == 0) {
-                    return SourceSearchState(
-                        sourceId = src.id,
-                        sourceName = name,
-                        status = SourceSearchStatus.ERROR,
-                        message = t.friendlyMessage(),
-                    )
+            val filterArg = variant.takeIf { it.isMeaningful() }
+            for (page in 0 until pagesPerVariant) {
+                if (id != requestCounter) return SourceSearchState(src.id, name, status = SourceSearchStatus.ERROR, message = "Отменено")
+                val result = try {
+                    withContext(Dispatchers.IO) { facade.search(src.id, query, filterArg, page) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    if (page == 0 && variants.size == 1) {
+                        return SourceSearchState(
+                            sourceId = src.id,
+                            sourceName = name,
+                            status = SourceSearchStatus.ERROR,
+                            message = t.friendlyMessage(),
+                        )
+                    }
+                    // Multi-variant (OR): one failing tag query must not discard results of the other variants.
+                    messages.add(t.friendlyMessage())
+                    break
                 }
-                break
-            }
-            if (page == 0) {
-                pagesFetched = 1
+                if (page == 0) pagesFetched += 1
                 if (result.errors.isNotEmpty()) {
                     messages.addAll(result.errors)
                 }
                 result.titles.forEach { t -> if (t.key.isNotBlank()) candidates.putIfAbsent(t.key, t) }
+                // Stop this variant on error, empty page or a page budget of one; otherwise walk its pages
+                // (pinned constrained/query searches may use up to PINNED_MAX_PAGES pages per variant).
                 if (result.titles.isEmpty() || result.errors.isNotEmpty()) break
-                if (maxPages <= 1) break
-            } else {
-                if (result.errors.isEmpty()) {
-                    pagesFetched = page + 1
-                    result.titles.forEach { t -> if (t.key.isNotBlank()) candidates.putIfAbsent(t.key, t) }
-                }
-                break
+                if (page > 0) pagesFetched += 1
             }
         }
 
@@ -458,36 +700,6 @@ class SearchCoordinator(
         }
     }
 
-    private fun compileNativeFilter(query: String, filter: FilterDto, tags: List<TagInfo>): NativeFilterRequest {
-        val byId = tags.associateBy { it.id }
-        fun aliasesFor(tagId: String): List<String> {
-            val info = byId[tagId]
-            return if (info == null) listOf(tagId)
-            else (listOf(info.id, info.label) + info.aliases)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
-        }
-        // "Any of" (OR) cannot be pushed natively as multiple tags (parsers AND them or drop all
-        // but the first), so fetch broader candidates and let the Rust evaluator apply OR exactly.
-        val nativeInclude = if (filter.tagMode.equals("any", ignoreCase = true)) {
-            emptyList()
-        } else {
-            filter.includeTags.map { aliasesFor(it) }
-        }
-        return NativeFilterRequest(
-            query = query,
-            includeTagAliases = nativeInclude,
-            excludeTagAliases = filter.excludeTags.map { aliasesFor(it) },
-            includeStates = filter.states,
-            includeTypes = filter.types,
-            includeContentRatings = filter.contentRatings,
-            yearFrom = filter.yearFrom,
-            yearTo = filter.yearTo,
-            sort = filter.sort,
-        )
-    }
-
     private fun sortResults(items: List<TitleDto>, sort: String, discover: Boolean): List<TitleDto> {
         val effective = if (discover && sort == "relevance") "rating" else sort
         return when (effective) {
@@ -518,8 +730,25 @@ class SearchCoordinator(
             yearFrom != null || yearTo != null || sort != "relevance"
 
     companion object {
-        private const val CACHE_LIMIT = 100
-        private const val MAX_LIVE_ITEMS = 240
-    private const val SEARCH_BUDGET_MS = 45_000L
+        /** Deep catalog results fetched up front (catalogCount/cachedCount) and shown before live hits. */
+        const val CATALOG_LIMIT = 1000
+
+        /** Maximum number of live items (round-robin across sources) contributed by the live fan-out. */
+        const val MAX_LIVE_ITEMS = 1000
+
+        /**
+         * Maximum number of merged items (catalog + live) kept in [SearchState.items]. Kept above
+         * [CATALOG_LIMIT] so a full catalog page never crowds live hits from other sources out of the list.
+         */
+        const val MAX_RESULT_ITEMS = 2000
+
+        const val SEARCH_BUDGET_MS = 35_000L
+        const val PINNED_TIMEOUT_MS = 12_000L
+        const val ALL_TIMEOUT_MS = 10_000L
+        const val PINNED_CONCURRENCY = 5
+        const val ALL_CONCURRENCY = 8
+        const val MAX_ALL_SOURCES_PER_SEARCH = 80
+        const val PINNED_MAX_PAGES = 4
+        const val ALL_MAX_PAGES = 1
     }
 }

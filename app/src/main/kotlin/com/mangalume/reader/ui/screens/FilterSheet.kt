@@ -59,7 +59,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mangalume.reader.data.ADULT_FILTER_TAG_IDS
 import com.mangalume.reader.data.ADULT_TYPE_VALUES
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.RATING_OPTIONS
@@ -68,10 +67,12 @@ import com.mangalume.reader.data.STATUS_OPTIONS
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.TYPE_OPTIONS
 import com.mangalume.reader.data.buildTagLabelMap
+import com.mangalume.reader.data.canonicalized
 import com.mangalume.reader.data.expression
-import com.mangalume.reader.data.normalizeTag
+import com.mangalume.reader.data.matchesTagQuery
 import com.mangalume.reader.data.pluralTitles
 import com.mangalume.reader.data.sanitized
+import com.mangalume.reader.data.visibleFilterTags
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.ErrorCard
 import com.mangalume.reader.ui.components.LoadingShimmer
@@ -94,11 +95,17 @@ fun FilterSheet(
     onApply: (FilterDto) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var draft by remember { mutableStateOf(current.sanitized(adultEnabled)) }
+    var draft by remember { mutableStateOf(current.canonicalized(tags).sanitized(adultEnabled)) }
     var tagSearch by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<Int?>(null) }
     var previewLoading by remember { mutableStateOf(true) }
     val tagLabels = remember(tags) { buildTagLabelMap(tags) }
+
+    // The dictionary may still be loading when the sheet opens (or may change); canonicalize once it arrives
+    // (before sanitizing, so legacy label values such as «Хентай» also get gated by ADULT_FILTER_TAG_IDS).
+    LaunchedEffect(tags) {
+        if (tags.isNotEmpty()) draft = draft.canonicalized(tags).sanitized(adultEnabled)
+    }
 
     LaunchedEffect(draft, query) {
         previewLoading = true
@@ -193,12 +200,12 @@ fun FilterSheet(
                             LoadingShimmer(Modifier.fillMaxWidth().height(72.dp), RoundedCornerShape(16.dp))
                         }
                         else -> {
-                            val allowedTags = if (adultEnabled) tags else tags.filter { it.id !in ADULT_FILTER_TAG_IDS }
+                            val allowedTags = visibleFilterTags(tags, adultEnabled)
                             val selectedInclude = draft.includeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
                             val selectedExclude = draft.excludeTags.mapNotNull { id -> allowedTags.firstOrNull { it.id == id } }
                             val rest = allowedTags
                                 .filter { it.id !in draft.includeTags && it.id !in draft.excludeTags }
-                                .filter { matchesTag(it, tagSearch) }
+                                .filter { matchesTagQuery(it, tagSearch) }
                                 .sortedBy { it.label.lowercase(Locale.ROOT) }
                             val ordered = selectedInclude + selectedExclude + rest
                             if (ordered.isEmpty()) {
@@ -288,7 +295,7 @@ fun FilterSheet(
                     }
                     if (!adultEnabled) {
                         Text(
-                            text = "Рейтинг 18+ и взрослые типы скрыты — включите их в настройках.",
+                            text = "Рейтинг 18+, взрослые типы и жанры 18+ (Хентай, 18+) скрыты — включите их в настройках.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -503,14 +510,3 @@ private fun SheetTextField(
 
 private fun toggleValue(list: List<String>, value: String): List<String> =
     if (value in list) list - value else list + value
-
-private fun matchesTag(tag: TagInfo, rawQuery: String): Boolean {
-    val q = rawQuery.trim().lowercase(Locale.ROOT)
-    if (q.isEmpty()) return true
-    if (tag.label.lowercase(Locale.ROOT).contains(q) || tag.id.contains(q)) return true
-    val nq = normalizeTag(rawQuery)
-    if (nq.isNotEmpty() && normalizeTag(tag.label).contains(nq)) return true
-    return tag.aliases.any { alias ->
-        alias.lowercase(Locale.ROOT).contains(q) || (nq.isNotEmpty() && normalizeTag(alias).contains(nq))
-    }
-}

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -96,6 +97,7 @@ import com.mangalume.reader.SearchScope
 import com.mangalume.reader.SearchState
 import com.mangalume.reader.SourceSearchState
 import com.mangalume.reader.SourceSearchStatus
+import com.mangalume.reader.catalog.CatalogIndexProgress
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.QUICK_FILTERS
 import com.mangalume.reader.data.QUICK_TAG_IDS
@@ -110,9 +112,11 @@ import com.mangalume.reader.data.isQuickActive
 import com.mangalume.reader.data.pluralRecords
 import com.mangalume.reader.data.pluralSources
 import com.mangalume.reader.data.pluralTitles
+import com.mangalume.reader.data.relativeDate
 import com.mangalume.reader.data.relaxations
 import com.mangalume.reader.data.summary
 import com.mangalume.reader.enabledVisible
+import com.mangalume.reader.languageLabel
 import com.mangalume.reader.pinnedVisible
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
@@ -137,6 +141,8 @@ fun SearchScreen(vm: AppViewModel) {
     val saved by vm.savedSearches.collectAsStateWithLifecycle()
     val srcState by vm.sourcesState.collectAsStateWithLifecycle()
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
+    val catalog by vm.catalogIndexState.collectAsStateWithLifecycle()
+    val searchRatings by vm.searchRatings.collectAsStateWithLifecycle()
 
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     var saveDialogOpen by rememberSaveable { mutableStateOf(false) }
@@ -191,6 +197,8 @@ fun SearchScreen(vm: AppViewModel) {
             runCatching { gridState.scrollToItem(0) }
         }
     }
+    // v0.3.0: one batched ratings.aggregate call per results update (failures are silent).
+    LaunchedEffect(state.items) { vm.refreshSearchRatings(state.items) }
 
     Column(Modifier.fillMaxSize()) {
         MlTopHeader(
@@ -281,7 +289,7 @@ fun SearchScreen(vm: AppViewModel) {
                 textStyle = MaterialTheme.typography.labelMedium,
             )
             Pill(
-                text = "Все включённые ($enabledCount)",
+                text = "${SearchScope.ALL.label} ($enabledCount)",
                 containerColor = if (scope == SearchScope.ALL) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                 contentColor = if (scope == SearchScope.ALL) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                 borderColor = if (scope == SearchScope.ALL) null else MaterialTheme.colorScheme.outlineVariant,
@@ -446,6 +454,15 @@ fun SearchScreen(vm: AppViewModel) {
                         }
                     }
                 }
+                item(key = "catalog_panel", span = { GridItemSpan(maxLineSpan) }) {
+                    CatalogPanelCard(
+                        catalog = catalog,
+                        indexSize = state.indexSize,
+                        onRebuildRu = { vm.buildCatalogIndex("ru") },
+                        onRebuildAll = { vm.buildCatalogIndex(null) },
+                        onCancel = { vm.cancelCatalogIndex() },
+                    )
+                }
                 item(key = "landing_saved_header", span = { GridItemSpan(maxLineSpan) }) {
                     SectionHeader(
                         title = "Сохранённые поиски",
@@ -512,6 +529,16 @@ fun SearchScreen(vm: AppViewModel) {
                         )
                     }
                 }
+                // --------------------------------------------------- Catalog panel
+                item(key = "catalog_panel", span = { GridItemSpan(maxLineSpan) }) {
+                    CatalogPanelCard(
+                        catalog = catalog,
+                        indexSize = state.indexSize,
+                        onRebuildRu = { vm.buildCatalogIndex("ru") },
+                        onRebuildAll = { vm.buildCatalogIndex(null) },
+                        onCancel = { vm.cancelCatalogIndex() },
+                    )
+                }
                 // -------------------------------------------------- Coverage card
                 item(key = "coverage", span = { GridItemSpan(maxLineSpan) }) {
                     CoverageCard(
@@ -519,6 +546,7 @@ fun SearchScreen(vm: AppViewModel) {
                         expanded = sourcesExpanded,
                         onToggleExpanded = { sourcesExpanded = !sourcesExpanded },
                         onRefresh = { vm.refreshSearch() },
+                        onCancel = vm::cancelSearch,
                     )
                 }
                 if (state.fromCache && state.active && state.cachedCount > 0) {
@@ -569,6 +597,19 @@ fun SearchScreen(vm: AppViewModel) {
                             onRelax = { applyFilters(it) },
                             onOpenSources = { vm.openSources() },
                             onRetry = { vm.refreshSearch() },
+                            onBuildCatalog = { vm.buildCatalogIndex("ru") },
+                            onSearchAllVerified = if (state.scope != SearchScope.ALL) {
+                                {
+                                    recentSearches = recordRecentSearch(prefs, query)
+                                    if (scope != SearchScope.ALL) {
+                                        vm.setSearchScope(SearchScope.ALL)
+                                    } else {
+                                        vm.refreshSearch()
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }
@@ -587,6 +628,7 @@ fun SearchScreen(vm: AppViewModel) {
                         onClick = { vm.openTitle(title, MainTab.SEARCH) },
                         aliasIndex = aliasIndex,
                         tagsOverride = remember(title.key, aliasIndex) { title.displayTags(aliasIndex, 2) },
+                        aggregate = searchRatings[title.key],
                     )
                 }
             }
@@ -600,7 +642,7 @@ fun SearchScreen(vm: AppViewModel) {
             tagsError = tagsError,
             adultEnabled = adult,
             query = query.trim(),
-            scopeLabel = if (scope == SearchScope.PINNED) "Закреплённые источники" else "Все включённые источники",
+            scopeLabel = if (scope == SearchScope.PINNED) "Закреплённые источники" else "${SearchScope.ALL.label} источники",
             previewCount = { q, f -> vm.previewCacheCount(q, f) },
             onDismiss = { sheetOpen = false },
             onApply = { f ->
@@ -879,11 +921,187 @@ private fun AdultOnlyChip(
 }
 
 @Composable
+private fun CatalogPanelCard(
+    catalog: CatalogIndexProgress,
+    indexSize: Int,
+    onRebuildRu: () -> Unit,
+    onRebuildAll: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 10.dp)) {
+            if (catalog.active) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Собираю каталог" + (catalog.language?.let { ": " + languageLabel(it) } ?: ""),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${catalog.doneSources} из ${catalog.totalSources} источников · уже добавлено ${catalog.indexedTitles} ${pluralTitles(catalog.indexedTitles)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (catalog.totalSources > 0) {
+                    val fraction = (catalog.doneSources.toFloat() / catalog.totalSources.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth().padding(end = 4.dp).height(5.dp).clip(CircleShape),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().padding(end = 4.dp).height(5.dp).clip(CircleShape),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                }
+                val currentLine = listOfNotNull(
+                    catalog.currentSource?.takeIf { it.isNotBlank() },
+                    catalog.phase.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+                if (currentLine.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = currentLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
+                catalog.message?.takeIf { it.isNotBlank() }?.let { msg ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onCancel,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Остановить", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Ml.Amber.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = Ml.Amber,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f).padding(end = 4.dp)) {
+                        Text(
+                            text = if (indexSize > 0) "Каталог: $indexSize ${pluralTitles(indexSize)}" else "Каталог пуст",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = when {
+                                indexSize == 0 -> "Соберите каталог русских источников — фильтры будут искать по тысячам тайтлов, а не по 1–2 страницам."
+                                catalog.lastIndexedAt > 0L ->
+                                    "Глубокий индекс: фильтры ищут мгновенно по всем сохранённым тайтлам. Последнее обновление: ${relativeDate(catalog.lastIndexedAt)}"
+                                else -> "Глубокий индекс: фильтры ищут мгновенно по всем сохранённым тайтлам. Обновляется по кнопке."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                catalog.message?.takeIf { it.isNotBlank() }?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
+                ChipFlow(Modifier.padding(top = 8.dp)) {
+                    Pill(
+                        text = "Обновить каталог RU",
+                        leadingIcon = Icons.Rounded.Refresh,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onClick = onRebuildRu,
+                        textStyle = MaterialTheme.typography.labelLarge,
+                    )
+                    TextButton(
+                        onClick = onRebuildAll,
+                        modifier = Modifier.heightIn(min = 40.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Все языки", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CoverageCard(
     state: SearchState,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onRefresh: () -> Unit,
+    onCancel: () -> Unit = {},
 ) {
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -915,7 +1133,7 @@ private fun CoverageCard(
                         text = coverageSubline(state),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -941,6 +1159,50 @@ private fun CoverageCard(
                 },
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             )
+            if (state.active) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onCancel,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Остановить", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            if (state.skippedUnhealthy > 0) {
+                Text(
+                    text = "Пропущено проблемных источников: ${state.skippedUnhealthy} — они отключены до восстановления",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 8.dp),
+                )
+            }
+            if (state.budgetExceeded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = Ml.Amber,
+                        modifier = Modifier.padding(top = 1.dp).size(14.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Достигнут лимит времени: часть источников не проверена. Сузьте область или используйте каталог.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Ml.AmberSoft,
+                    )
+                }
+            }
             if (state.perSource.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -993,7 +1255,7 @@ private fun coverageLine(state: SearchState): String {
             else -> "Поиск не запущен"
         }
     }
-    val found = if (state.items.size >= 240) "показано 240" else "совпадений ${state.items.size}"
+    val found = "совпадений ${state.items.size}"
     val errors = if (state.errorCount > 0) " · ошибок ${state.errorCount}" else ""
     return "Опрошено ${state.sourcesDone} из ${state.totalSelected} · $found$errors"
 }
@@ -1003,6 +1265,8 @@ private fun coverageSubline(state: SearchState): String {
     parts.add(state.scope.label)
     if (state.active) parts.add("ищу по источникам…")
     if (state.fromCache && state.cachedCount > 0) parts.add("из кэша: ${state.cachedCount}")
+    if (state.catalogCount > 0) parts.add("в каталоге: ${state.catalogCount}")
+    if (state.liveCount > 0) parts.add("из сети: ${state.liveCount}")
     if (state.indexSize > 0) parts.add("в индексе: ${state.indexSize}")
     return parts.joinToString(" · ")
 }
@@ -1095,11 +1359,14 @@ private fun ZeroResultsCard(
     onRelax: (FilterDto) -> Unit,
     onOpenSources: () -> Unit,
     onRetry: () -> Unit,
+    onBuildCatalog: () -> Unit = {},
+    onSearchAllVerified: (() -> Unit)? = null,
 ) {
     val expr = state.filter.expression(tagLabels, state.query)
     val relaxList = state.filter.relaxations(tagLabels)
     val errors = state.perSource.filter { it.isError && !it.message.isNullOrBlank() }
     val emptySources = state.perSource.filter { it.status == SourceSearchStatus.EMPTY }
+    val showCatalogCta = state.indexSize < 100 || state.catalogCount == 0
 
     Surface(
         shape = RoundedCornerShape(26.dp),
@@ -1143,6 +1410,56 @@ private fun ZeroResultsCard(
                 if (state.errorCount > 0) append(" · ошибок источников: ${state.errorCount}")
             }
             Text(stats, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (state.skippedUnhealthy > 0) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Пропущено проблемных источников: ${state.skippedUnhealthy} — они отключены до восстановления.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (state.budgetExceeded) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = Ml.Amber,
+                        modifier = Modifier.padding(top = 1.dp).size(15.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Достигнут лимит времени: часть источников не проверена. Сузьте область поиска или ищите по каталогу — так быстрее.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Ml.AmberSoft,
+                    )
+                }
+            }
+            if (showCatalogCta || onSearchAllVerified != null) {
+                Spacer(Modifier.height(14.dp))
+                ChipFlow {
+                    if (showCatalogCta) {
+                        Pill(
+                            text = "Собрать каталог RU",
+                            leadingIcon = Icons.Rounded.History,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            onClick = onBuildCatalog,
+                            textStyle = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    onSearchAllVerified?.let { searchAll ->
+                        Pill(
+                            text = "Искать по всем проверенным",
+                            leadingIcon = Icons.Rounded.Hub,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            onClick = searchAll,
+                            textStyle = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+            }
             if (emptySources.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Text(

@@ -4,8 +4,11 @@ import com.mangalume.reader.enabledVisible
 import com.mangalume.reader.pinnedVisible
 import com.mangalume.reader.visibleSources
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -28,7 +31,9 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
@@ -57,6 +62,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -77,8 +83,15 @@ import com.mangalume.reader.data.pluralChapters
 import com.mangalume.reader.data.pluralRecords
 import com.mangalume.reader.data.pluralSources
 import com.mangalume.reader.enabledVisible
+import com.mangalume.reader.lang.LANGUAGE_ALL
+import com.mangalume.reader.lang.LANGUAGE_EN
+import com.mangalume.reader.lang.LANGUAGE_RU
+import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.lang.normalizeSearchLanguage
+import com.mangalume.reader.lang.searchLanguageLabel
 import com.mangalume.reader.pinnedVisible
 import com.mangalume.reader.ui.components.MlTopHeader
+import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
 import com.mangalume.reader.update.UpdateInfo
 import com.mangalume.reader.update.UpdateManager
@@ -101,6 +114,28 @@ fun SettingsScreen(vm: AppViewModel) {
     var confirmClearHistory by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
     var cacheEpoch by remember { mutableStateOf(0) }
+
+    // ------------------------------------------------- Content-language separation
+    // Shared preferences "mangalume_prefs" (same instance as container.prefs, see LanguagePreferences.kt).
+    val prefs = vm.container.prefs
+    var searchLanguage by remember { mutableStateOf(LanguagePreferences.searchSettings(prefs).language) }
+    var strictLanguage by remember { mutableStateOf(LanguagePreferences.searchSettings(prefs).strict) }
+    val selectSearchLanguage: (String) -> Unit = { code ->
+        val normalized = normalizeSearchLanguage(code)
+        LanguagePreferences.setSearchLanguage(prefs, normalized)
+        searchLanguage = normalized
+        // Keep the Sources screen language filter and "enable all / enable language" scope in sync.
+        vm.setLanguageFilter(if (normalized == LANGUAGE_ALL) null else normalized)
+    }
+    val changeStrictLanguage: (Boolean) -> Unit = { checked ->
+        LanguagePreferences.setStrictLanguageSearch(prefs, checked)
+        strictLanguage = checked
+    }
+    val languageStatus = when {
+        searchLanguage == LANGUAGE_ALL -> "Сейчас: Все языки"
+        strictLanguage -> "Сейчас: ${searchLanguageLabel(searchLanguage)} · строго"
+        else -> "Сейчас: ${searchLanguageLabel(searchLanguage)} · мягкий режим"
+    }
 
     // ------------------------------------------------------------- In-app updater
     val context = LocalContext.current
@@ -286,6 +321,83 @@ fun SettingsScreen(vm: AppViewModel) {
             }
         }
 
+        // ---------------------------------------------------------- Language
+        item(key = "settings_language") {
+            SettingsSection(title = "Язык контента", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SettingIcon(Icons.Rounded.Language, Ml.Lavender)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(
+                                text = "Язык поиска",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Язык поиска определяет, какие источники участвуют в поиске, каталоге, обновлениях и рекомендациях. Английские источники не попадут в русский поиск.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LanguageOptionRow(
+                            title = "Русский",
+                            subtitle = "Только русскоязычные источники и тайтлы",
+                            selected = searchLanguage == LANGUAGE_RU,
+                            onClick = { selectSearchLanguage(LANGUAGE_RU) },
+                        )
+                        LanguageOptionRow(
+                            title = "English",
+                            subtitle = "English-language sources",
+                            selected = searchLanguage == LANGUAGE_EN,
+                            onClick = { selectSearchLanguage(LANGUAGE_EN) },
+                        )
+                        LanguageOptionRow(
+                            title = "Все языки",
+                            subtitle = "Смешанная выдача, русские источники первыми",
+                            selected = searchLanguage == LANGUAGE_ALL,
+                            onClick = { selectSearchLanguage(LANGUAGE_ALL) },
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Pill(
+                        text = languageStatus,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        leadingIcon = Icons.Rounded.CheckCircle,
+                        textStyle = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                SettingsDivider()
+                SettingSwitchRow(
+                    icon = Icons.Rounded.Tune,
+                    tint = Ml.Mint,
+                    title = "Строго разделять языки",
+                    subtitle = if (searchLanguage == LANGUAGE_ALL) {
+                        "Для режима «Все языки» не применяется"
+                    } else {
+                        "Вкл.: источники и тайтлы других языков исключаются. Выкл.: русские источники первыми, но можно видеть и другие языки."
+                    },
+                    checked = strictLanguage,
+                    onCheckedChange = changeStrictLanguage,
+                    enabled = searchLanguage != LANGUAGE_ALL,
+                )
+                SettingsDivider()
+                SettingActionRow(
+                    icon = Icons.Rounded.Hub,
+                    tint = Ml.Amber,
+                    title = "Источники языка",
+                    subtitle = "Откройте список, чтобы включить источники выбранного языка",
+                    actionLabel = "Открыть",
+                    actionEnabled = true,
+                    onAction = vm::openSources,
+                )
+            }
+        }
+
         // ------------------------------------------------------------ Data
         item(key = "settings_data") {
             SettingsSection(title = "Данные", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
@@ -463,17 +575,81 @@ private fun SettingSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SettingIcon(icon, tint)
+        Box(Modifier.alpha(if (enabled) 1f else 0.4f)) { SettingIcon(icon, tint) }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.75f),
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+    }
+}
+
+/** Selectable card for one search-language option (title + explanation + check mark when selected). */
+@Composable
+private fun LanguageOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            },
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Выбрано",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 10.dp).size(20.dp),
+                )
+            }
+        }
     }
 }
 

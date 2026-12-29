@@ -16,6 +16,7 @@ use crate::features;
 use crate::filter::{evaluate_item, resolve_filter};
 use crate::model::null_default;
 use crate::model::{ChapterDto, EvaluationDto, FilterDto, SavedSearchDto, TitleDto};
+use crate::ratings;
 use crate::store;
 use crate::tags;
 use crate::ApiResult;
@@ -60,6 +61,9 @@ fn to_json<T: Serialize>(value: &T) -> ApiResult<String> {
 struct AppState {
     db_path: String,
     conn: Connection,
+    /// Lazily built cross-source rating index (`ratings.aggregate`); dropped
+    /// whenever the catalog changes so the next call rebuilds it.
+    rating_index: Option<ratings::RatingIndex>,
 }
 
 /// One independent core instance (its own state mutex). Production uses the
@@ -111,7 +115,7 @@ impl Core {
             _ => {
                 let mut guard = self.lock_state();
                 let state = guard.as_mut().ok_or_else(|| NOT_INITIALIZED.to_string())?;
-                dispatch_with_conn(&mut state.conn, method, params_json)
+                dispatch_with_conn(&mut state.conn, &mut state.rating_index, method, params_json)
             }
         }
     }
@@ -136,6 +140,7 @@ impl Core {
         *guard = Some(AppState {
             db_path: db_path.clone(),
             conn,
+            rating_index: None,
         });
         to_json(&InitData {
             version: VERSION,
@@ -144,7 +149,12 @@ impl Core {
     }
 }
 
-fn dispatch_with_conn(conn: &mut Connection, method: &str, params_json: &str) -> ApiResult<String> {
+fn dispatch_with_conn(
+    conn: &mut Connection,
+    rating_index: &mut Option<ratings::RatingIndex>,
+    method: &str,
+    params_json: &str,
+) -> ApiResult<String> {
     match method {
         "tags.aliases" => {
             let _: EmptyParams = parse_params(params_json)?;
@@ -288,17 +298,74 @@ fn dispatch_with_conn(conn: &mut Connection, method: &str, params_json: &str) ->
         "catalog.index" => {
             let p: CatalogIndexParams = parse_params(params_json)?;
             let indexed = store::index_titles(conn, &p.titles)?;
+            // Catalog rows (titles, alt titles, authors, ratings) changed:
+            // the cached rating index is stale now.
+            if indexed > 0 {
+                *rating_index = None;
+            }
             to_json(&IndexedData { indexed })
+        }
+        "ratings.aggregate" => {
+            let p: RatingsAggregateParams = parse_params(params_json)?;
+            if p.titles.len() > ratings::MAX_BATCH_TITLES {
+                return Err(format!(
+                    "Слишком много тайтлов за один запрос: {} (максимум {})",
+                    p.titles.len(),
+                    ratings::MAX_BATCH_TITLES
+                ));
+            }
+            if rating_index.is_none() {
+                *rating_index = Some(ratings::load_index(conn)?);
+            }
+            let index = rating_index.as_ref().expect("rating index is built above");
+            let queries: Vec<ratings::RatingQuery> = p
+                .titles
+                .into_iter()
+                .map(RatingQueryParam::into_query)
+                .collect();
+            let items = index.aggregate_many(&queries);
+            to_json(&RatingsAggregateData { items })
         }
         "catalog.search" => {
             let p: CatalogSearchParams = parse_params(params_json)?;
             let limit = p.limit.unwrap_or(100);
-            let outcome = store::search_catalog(conn, &p.query, &p.filter, limit)?;
+            let offset = p.offset.unwrap_or(0);
+            let outcome = store::search_catalog_filtered(
+                conn,
+                &p.query,
+                &p.filter,
+                limit,
+                offset,
+                p.include_adult,
+            )?;
             to_json(&SearchData {
                 items: outcome.items,
                 total: outcome.total,
                 index_size: outcome.index_size,
             })
+        }
+        "catalog.stats" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let stats = store::catalog_stats(conn)?;
+            to_json(&stats)
+        }
+        "index.status" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let items = store::index_status(conn)?;
+            to_json(&ItemsData { items })
+        }
+        "index.mark" => {
+            let p: IndexMarkParams = parse_params(params_json)?;
+            store::index_mark(
+                conn,
+                &p.source_id,
+                &p.mode,
+                p.success.unwrap_or(true),
+                p.indexed_count,
+                p.at,
+                p.error.as_deref(),
+            )?;
+            to_json(&AckData { ok: true })
         }
         "filter.evaluate" => {
             let p: FilterEvaluateParams = parse_params(params_json)?;
@@ -437,6 +504,73 @@ struct CatalogSearchParams {
     filter: FilterDto,
     #[serde(default)]
     limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+    /// `Some(false)` hides adult-rated titles/types before `limit`/`offset` and `total`.
+    #[serde(default)]
+    include_adult: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct IndexMarkParams {
+    #[serde(default, deserialize_with = "null_default")]
+    source_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    mode: String,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    indexed_count: Option<i64>,
+    #[serde(default)]
+    at: Option<i64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// `ratings.aggregate` request: `{"titles":[RatingQueryParam...]}` (at most
+/// [`ratings::MAX_BATCH_TITLES`] entries).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RatingsAggregateParams {
+    #[serde(default, deserialize_with = "null_default")]
+    titles: Vec<RatingQueryParam>,
+}
+
+/// One title of a `ratings.aggregate` batch. Every field is optional: `key`
+/// and `title` are enough for a catalog lookup, `rating`/`sourceId`/`sourceName`
+/// add the live title's own rating when it is not in the catalog yet.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RatingQueryParam {
+    #[serde(default, deserialize_with = "null_default")]
+    key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "null_default")]
+    alt_titles: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    authors: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    source_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    source_name: String,
+    #[serde(default)]
+    rating: Option<f64>,
+}
+
+impl RatingQueryParam {
+    fn into_query(self) -> ratings::RatingQuery {
+        ratings::RatingQuery {
+            key: self.key,
+            title: self.title,
+            alt_titles: self.alt_titles,
+            authors: self.authors,
+            source_id: self.source_id,
+            source_name: self.source_name,
+            rating: self.rating,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -632,4 +766,9 @@ struct MigrateData {
 struct BackupExportData {
     data: String,
     exported_at: i64,
+}
+
+#[derive(Serialize)]
+struct RatingsAggregateData {
+    items: Vec<ratings::RatingAggregateDto>,
 }

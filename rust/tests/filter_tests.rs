@@ -461,3 +461,52 @@ fn canonical_tags_dedupe_and_prefer_title_over_key() {
     );
     assert_eq!(res["status"], "matched");
 }
+
+#[test]
+fn erotica_is_a_canonical_tag_distinct_from_ecchi() {
+    let t = TestCore::new();
+    // All RU spellings and the English/Smut variants resolve to the same canonical id.
+    for raw in [tag("Эротика", ""), tag("Эротика", "эротика"), tag("Erotica", ""), tag("Smut", ""), tag("Эротикa", "")] {
+        let filter = json!({"includeTags": ["Эротика"]});
+        let res = eval_one(&t, with_tags(vec![raw.clone()]), filter);
+        assert_result(&res, "matched", &[], &[]);
+        assert_eq!(res["title"]["canonicalTags"], json!(["erotica"]), "raw tag {raw}");
+    }
+    // "Этти" (ecchi) must NOT satisfy an erotica filter — they are separate genres on RU sources.
+    let res = eval_one(&t, with_tags(vec![tag("Этти", "этти")]), json!({"includeTags": ["Эротика"]}));
+    assert_result(&res, "rejected", &["tag:erotica"], &[]);
+    // And erotica does not satisfy an ecchi filter.
+    let res = eval_one(&t, with_tags(vec![tag("Эротика", "эротика")]), json!({"includeTags": ["ecchi"]}));
+    assert_result(&res, "rejected", &["tag:ecchi"], &[]);
+    // Raw alias in the filter ("Smut") resolves to the canonical id too.
+    let res = eval_one(&t, with_tags(vec![tag("Эротика", "")]), json!({"includeTags": ["Smut"]}));
+    assert_result(&res, "matched", &[], &[]);
+}
+
+#[test]
+fn common_ru_native_spellings_match_their_canonical_filters() {
+    let t = TestCore::new();
+    let cases: &[(&str, &str)] = &[
+        ("Постапокалиптика", "post-apocalyptic"),
+        ("Героическое фэнтези", "fantasy"),
+        ("Дзёсей", "josei"),
+        ("Сейнен", "seinen"),
+        ("Обратный Гарем", "harem"),
+        ("Сёдзё-ай", "yuri"),
+        ("Сёнэн-ай", "yaoi"),
+        ("Веб", "webtoon"),
+        ("Элементы юмора", "comedy"),
+        ("ЛитРПГ", "system"),
+        ("Военные", "military"),
+        ("Волшебники / маги", "magic"),
+    ];
+    for (raw, canonical) in cases {
+        let res = eval_one(
+            &t,
+            with_tags(vec![tag(raw, "")]),
+            json!({"includeTags": [canonical]}),
+        );
+        assert_eq!(res["status"], "matched", "raw {raw:?} should match filter {canonical}");
+        assert_eq!(res["title"]["canonicalTags"], json!([canonical]), "raw {raw:?}");
+    }
+}

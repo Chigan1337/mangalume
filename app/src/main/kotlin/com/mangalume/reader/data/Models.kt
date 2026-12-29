@@ -223,6 +223,12 @@ val TYPE_OPTIONS = listOf(
 /** Types that are considered adult-only and are hidden while 18+ is off. */
 val ADULT_TYPE_VALUES = setOf("HENTAI", "DOUJINSHI", "GAME_CG", "ARTIST_CG")
 
+/**
+ * Adult-only genre tags hidden in the filter sheet (and stripped from filters) while 18+ mode is off.
+ * Suggestive genres such as `ecchi` and `erotica` («Эротика») are NOT gated here: they are ordinary
+ * source genres, and actual 18+ titles are blocked item-by-item by [isAdultContent] (ADULT rating or
+ * HENTAI/DOUJINSHI/GAME_CG/ARTIST_CG content type) in both catalog and live search.
+ */
 val ADULT_FILTER_TAG_IDS = setOf("adult", "hentai", "mature")
 
 val RATING_OPTIONS = listOf(

@@ -1,7 +1,9 @@
 package com.mangalume.reader.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,9 +26,11 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MenuBook
@@ -75,6 +79,10 @@ import com.mangalume.reader.data.pluralRecords
 import com.mangalume.reader.data.pluralTitles
 import com.mangalume.reader.data.relativeDate
 import com.mangalume.reader.data.thumbCoverUrl
+import com.mangalume.reader.lang.LANGUAGE_ALL
+import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.lang.displayLanguage
+import com.mangalume.reader.lang.titleLanguageBucket
 import com.mangalume.reader.sources.TitleDto
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.CoverImage
@@ -88,6 +96,11 @@ import com.mangalume.reader.ui.components.TitleCard
 import com.mangalume.reader.ui.components.TitleCardShimmer
 import com.mangalume.reader.ui.theme.Ml
 
+/** Display order of the library/history language chips (only codes present in the visible data are shown). */
+private val LANGUAGE_FILTER_ORDER = listOf(
+    "ru", "en", "ja", "ko", "zh", "es", "pt", "fr", "de", "it", "id", "tr", "ar", "other",
+)
+
 @Composable
 fun LibraryScreen(vm: AppViewModel) {
     val rawLibrary by vm.library.collectAsStateWithLifecycle()
@@ -97,11 +110,17 @@ fun LibraryScreen(vm: AppViewModel) {
     val historyLoading by vm.historyLoading.collectAsStateWithLifecycle()
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
-    val library = remember(rawLibrary, adult) {
+    val sourcesState by vm.sourcesState.collectAsStateWithLifecycle()
+    val adultLibrary = remember(rawLibrary, adult) {
         if (adult) rawLibrary else rawLibrary.filter { !it.isAdultContent() && !vm.isAdultSource(it.sourceId) }
     }
-    val history = remember(rawHistory, adult) {
+    val adultHistory = remember(rawHistory, adult) {
         if (adult) rawHistory else rawHistory.filter { !it.title.isAdultContent() && !vm.isAdultSource(it.title.sourceId) }
+    }
+    // Source locale lookup: TitleDto carries no language, so content language comes from SourceDto.locale
+    // (with script detection as fallback for ambiguous/multi-language sources, see LanguagePreferences.kt).
+    val sourceLocales = remember(sourcesState.sources) {
+        sourcesState.sources.associate { it.id to it.locale }
     }
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
     var subTab by rememberSaveable { mutableIntStateOf(0) }
@@ -109,12 +128,49 @@ fun LibraryScreen(vm: AppViewModel) {
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
 
+    // Library/History language chip filter, persisted in "mangalume_prefs" (library_language_filter).
+    val prefs = vm.container.prefs
+    var storedLanguageFilter by rememberSaveable {
+        mutableStateOf(LanguagePreferences.libraryLanguageFilter(prefs))
+    }
+    val availableLanguages = remember(adultLibrary, adultHistory, sourceLocales) {
+        val present = HashSet<String>()
+        adultLibrary.forEach { present += titleLanguageBucket(it, sourceLocales[it.sourceId]) }
+        adultHistory.forEach { present += titleLanguageBucket(it.title, sourceLocales[it.title.sourceId]) }
+        val ordered = LANGUAGE_FILTER_ORDER.filter { it in present }
+        ordered + present.filterNot { it in ordered }.sorted()
+    }
+    val showLanguageChips = availableLanguages.size >= 2
+    // Applied filter: only while chips are visible and the chosen language still exists in the visible data,
+    // so a stale filter can never lock the user into an empty library without a chip to clear it.
+    val activeLanguage = if (
+        showLanguageChips && storedLanguageFilter != LANGUAGE_ALL && storedLanguageFilter in availableLanguages
+    ) {
+        storedLanguageFilter
+    } else {
+        LANGUAGE_ALL
+    }
+    val selectLanguageFilter: (String) -> Unit = { code ->
+        storedLanguageFilter = code
+        LanguagePreferences.setLibraryLanguageFilter(prefs, code)
+    }
+    val library = remember(adultLibrary, activeLanguage, sourceLocales) {
+        if (activeLanguage == LANGUAGE_ALL) adultLibrary
+        else adultLibrary.filter { titleLanguageBucket(it, sourceLocales[it.sourceId]) == activeLanguage }
+    }
+    val history = remember(adultHistory, activeLanguage, sourceLocales) {
+        if (activeLanguage == LANGUAGE_ALL) adultHistory
+        else adultHistory.filter { titleLanguageBucket(it.title, sourceLocales[it.title.sourceId]) == activeLanguage }
+    }
+
     LaunchedEffect(Unit) { vm.onLibraryTabEnter() }
 
     Column(Modifier.fillMaxSize()) {
         MlTopHeader(
             title = "Библиотека",
             subtitle = when {
+                activeLanguage != LANGUAGE_ALL && library.isEmpty() && history.isEmpty() ->
+                    "Фильтр «${displayLanguage(activeLanguage)}»: пока пусто"
                 library.isEmpty() && history.isEmpty() -> "Ваша коллекция и прогресс чтения"
                 else -> "${library.size} ${pluralTitles(library.size)} · ${history.size} ${pluralRecords(history.size)} в истории"
             },
@@ -131,6 +187,29 @@ fun LibraryScreen(vm: AppViewModel) {
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
         )
+        if (showLanguageChips) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LanguageChip(
+                    label = "Все",
+                    selected = activeLanguage == LANGUAGE_ALL,
+                    onClick = { selectLanguageFilter(LANGUAGE_ALL) },
+                )
+                availableLanguages.forEach { code ->
+                    LanguageChip(
+                        label = displayLanguage(code),
+                        selected = activeLanguage == code,
+                        onClick = { selectLanguageFilter(code) },
+                    )
+                }
+            }
+        }
         Box(Modifier.fillMaxSize()) {
             if (subTab == 0) {
                 LibraryGrid(
@@ -139,22 +218,26 @@ fun LibraryScreen(vm: AppViewModel) {
                     aliasIndex = aliasIndex,
                     loading = loading,
                     error = error,
+                    activeLanguage = activeLanguage,
                     gridState = gridState,
                     onOpenTitle = { vm.openTitle(it, MainTab.LIBRARY) },
                     onRemove = { vm.removeFromLibrary(it, offerUndo = true) },
                     onContinue = { vm.continueReading(it) },
                     onRetry = { vm.refreshLibrary() },
                     onGoSearch = { vm.selectTab(MainTab.SEARCH) },
+                    onResetLanguageFilter = { selectLanguageFilter(LANGUAGE_ALL) },
                 )
             } else {
                 HistoryList(
                     history = history,
                     loading = historyLoading,
+                    activeLanguage = activeLanguage,
                     listState = listState,
                     onResume = { vm.continueReading(it) },
                     onDelete = { vm.deleteHistoryEntry(it) },
                     onClear = { confirmClear = true },
                     onGoSearch = { vm.selectTab(MainTab.SEARCH) },
+                    onResetLanguageFilter = { selectLanguageFilter(LANGUAGE_ALL) },
                 )
             }
         }
@@ -191,13 +274,16 @@ private fun LibraryGrid(
     aliasIndex: Map<String, TagInfo>,
     loading: Boolean,
     error: String?,
+    activeLanguage: String,
     gridState: LazyGridState,
     onOpenTitle: (TitleDto) -> Unit,
     onRemove: (TitleDto) -> Unit,
     onContinue: (HistoryEntryDto) -> Unit,
     onRetry: () -> Unit,
     onGoSearch: () -> Unit,
+    onResetLanguageFilter: () -> Unit,
 ) {
+    // [history] is already language-filtered by the caller, so "Продолжить чтение" also matches the chip.
     val latest = history.firstOrNull()
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 148.dp),
@@ -247,15 +333,69 @@ private fun LibraryGrid(
         }
         if (!loading && library.isEmpty() && error == null) {
             item(key = "library_empty", span = { GridItemSpan(maxLineSpan) }) {
-                EmptyState(
-                    icon = Icons.Rounded.MenuBook,
-                    title = "Коллекция пока пуста",
-                    message = "Находите тайтлы в поиске и добавляйте их в библиотеку — прогресс чтения всегда будет под рукой.",
-                    actionLabel = "Найти тайтлы",
-                    onAction = onGoSearch,
-                )
+                if (activeLanguage != LANGUAGE_ALL) {
+                    EmptyState(
+                        icon = Icons.Rounded.MenuBook,
+                        title = "В библиотеке пусто",
+                        message = "Среди ваших тайтлов нет подходящих под фильтр «${displayLanguage(activeLanguage)}». Сбросьте фильтр или добавьте новые тайтлы из поиска.",
+                        actionLabel = "Показать все языки",
+                        onAction = onResetLanguageFilter,
+                    )
+                } else {
+                    EmptyState(
+                        icon = Icons.Rounded.MenuBook,
+                        title = "Коллекция пока пуста",
+                        message = "Находите тайтлы в поиске и добавляйте их в библиотеку — прогресс чтения всегда будет под рукой.",
+                        actionLabel = "Найти тайтлы",
+                        onAction = onGoSearch,
+                    )
+                }
             }
         }
+    }
+}
+
+/** Compact pill chip for the library/history language filter (44dp min touch target, same look as SourceTabChip). */
+@Composable
+private fun LanguageChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = CircleShape
+    Row(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .background(
+                if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+            )
+            .then(
+                if (selected) {
+                    Modifier
+                } else {
+                    Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                }
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
     }
 }
 
@@ -384,11 +524,13 @@ private fun ContinueHero(entry: HistoryEntryDto, onClick: () -> Unit) {
 private fun HistoryList(
     history: List<HistoryEntryDto>,
     loading: Boolean,
+    activeLanguage: String,
     listState: LazyListState,
     onResume: (HistoryEntryDto) -> Unit,
     onDelete: (String) -> Unit,
     onClear: () -> Unit,
     onGoSearch: () -> Unit,
+    onResetLanguageFilter: () -> Unit,
 ) {
     if (history.isEmpty()) {
         if (loading) {
@@ -398,6 +540,15 @@ private fun HistoryList(
             ) {
                 repeat(4) { LoadingShimmer(Modifier.fillMaxWidth().height(104.dp), RoundedCornerShape(22.dp)) }
             }
+        } else if (activeLanguage != LANGUAGE_ALL) {
+            EmptyState(
+                icon = Icons.Rounded.MenuBook,
+                title = "В истории пусто",
+                message = "Среди записей истории нет тайтлов для фильтра «${displayLanguage(activeLanguage)}».",
+                actionLabel = "Показать все языки",
+                onAction = onResetLanguageFilter,
+                modifier = Modifier.padding(top = 24.dp),
+            )
         } else {
             EmptyState(
                 icon = Icons.Rounded.MenuBook,

@@ -18,7 +18,7 @@ ui.xml
 device-db.sqlite*
 source-probe*.log
 source-probe-request.txt
-gofile-upload.json
+gofile-upload*.json
 gh-login.*
 
 build-errors.txt

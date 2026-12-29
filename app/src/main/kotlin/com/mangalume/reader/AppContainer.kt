@@ -9,6 +9,7 @@ import coil3.disk.directory
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.sources.ChapterDto
@@ -50,6 +51,10 @@ class AppContainer(app: Application) {
     val facadeError: String?
     val core: CoreRepository
     val sourceRepository: SourceRepository
+    /** Shared runtime health store (owned by [sourceRepository]). */
+    val healthStore: SourceHealthStore
+    /** Deep catalog indexer driven from the Search tab and Sources screen. */
+    val catalogIndexer: CatalogIndexer
     val imageLoader: ImageLoader
     val downloadManager: DownloadManager
     val searchCoordinator: SearchCoordinator
@@ -69,8 +74,10 @@ class AppContainer(app: Application) {
         core.initSync()
 
         sourceRepository = SourceRepository(facade, prefs)
+        healthStore = sourceRepository.healthStore
+        catalogIndexer = CatalogIndexer(appScope, facade, core)
         downloadManager = DownloadManager(app, facade, appScope, json)
-        searchCoordinator = SearchCoordinator(appScope, facade, core, sourceRepository)
+        searchCoordinator = SearchCoordinator(appScope, facade, core, sourceRepository, healthStore)
 
         imageLoader = ImageLoader.Builder(app.applicationContext)
             .components {
