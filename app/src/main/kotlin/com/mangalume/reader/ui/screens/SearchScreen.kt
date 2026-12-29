@@ -1,5 +1,6 @@
 package com.mangalume.reader.ui.screens
 
+import android.content.SharedPreferences
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -34,9 +35,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -55,14 +58,18 @@ import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -115,6 +122,9 @@ import com.mangalume.reader.ui.components.SectionHeader
 import com.mangalume.reader.ui.components.TitleCard
 import com.mangalume.reader.ui.components.TitleCardShimmer
 import com.mangalume.reader.ui.theme.Ml
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 
 @Composable
 fun SearchScreen(vm: AppViewModel) {
@@ -130,14 +140,35 @@ fun SearchScreen(vm: AppViewModel) {
 
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     var saveDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var hubOpen by rememberSaveable { mutableStateOf(false) }
     var sourcesExpanded by rememberSaveable { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val gridState = rememberLazyGridState()
+
+    val prefs = vm.container.prefs
+    var recentSearches by remember { mutableStateOf(loadRecentSearches(prefs)) }
 
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
     val tagLabels = remember(tags) { buildTagLabelMap(tags) }
     val pinnedCount = remember(srcState, adult) { srcState.pinnedVisible(adult).size }
     val enabledCount = remember(srcState, adult) { srcState.enabledVisible(adult).size }
+
+    // Every search triggered from the UI records its (non-blank) query in "Мои поиски".
+    val applyFilters: (FilterDto) -> Unit = { next ->
+        recentSearches = recordRecentSearch(prefs, query)
+        vm.applySearchFilter(next)
+    }
+
+    // "Только 18+" is an exclusive toggle: activating it clears SAFE/SUGGESTIVE, deactivating removes ADULT.
+    val adultOnlyActive = "ADULT" in filter.contentRatings
+    val toggleAdultOnly: () -> Unit = {
+        val next = if (adultOnlyActive) {
+            filter.copy(contentRatings = filter.contentRatings - "ADULT")
+        } else {
+            filter.copy(contentRatings = listOf("ADULT"))
+        }
+        applyFilters(next)
+    }
 
     val quickFilters = remember(tagLabels, adult) {
         val fallback = mapOf(
@@ -149,7 +180,8 @@ fun SearchScreen(vm: AppViewModel) {
             "drama" to "Драма",
         )
         val tagChips = QUICK_TAG_IDS.map { id -> QuickFilter(label = tagLabels[id] ?: fallback[id] ?: id, tagId = id) }
-        val extra = QUICK_FILTERS.filter { it.tagId == null && (adult || !it.adultOnly) }
+        // The generic adult chip is replaced by the dedicated "Только 18+" toggle below.
+        val extra = QUICK_FILTERS.filter { it.tagId == null && !it.adultOnly }
         tagChips + extra
     }
 
@@ -184,13 +216,14 @@ fun SearchScreen(vm: AppViewModel) {
                 onQueryChange = { vm.searchQuery.value = it },
                 onSubmit = {
                     focusManager.clearFocus()
+                    recentSearches = recordRecentSearch(prefs, query)
                     vm.submitSearch()
                 },
                 onClear = {
                     focusManager.clearFocus()
                     vm.clearSearchQuery()
                 },
-                onSave = { saveDialogOpen = true },
+                onBookmarks = { hubOpen = true },
                 modifier = Modifier.weight(1f),
             )
             Box {
@@ -241,7 +274,10 @@ fun SearchScreen(vm: AppViewModel) {
                 contentColor = if (scope == SearchScope.PINNED) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                 borderColor = if (scope == SearchScope.PINNED) null else MaterialTheme.colorScheme.outlineVariant,
                 leadingIcon = if (scope == SearchScope.PINNED) Icons.Rounded.Check else null,
-                onClick = { vm.setSearchScope(SearchScope.PINNED) },
+                onClick = {
+                    recentSearches = recordRecentSearch(prefs, query)
+                    vm.setSearchScope(SearchScope.PINNED)
+                },
                 textStyle = MaterialTheme.typography.labelMedium,
             )
             Pill(
@@ -250,7 +286,10 @@ fun SearchScreen(vm: AppViewModel) {
                 contentColor = if (scope == SearchScope.ALL) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                 borderColor = if (scope == SearchScope.ALL) null else MaterialTheme.colorScheme.outlineVariant,
                 leadingIcon = if (scope == SearchScope.ALL) Icons.Rounded.Check else null,
-                onClick = { vm.setSearchScope(SearchScope.ALL) },
+                onClick = {
+                    recentSearches = recordRecentSearch(prefs, query)
+                    vm.setSearchScope(SearchScope.ALL)
+                },
                 textStyle = MaterialTheme.typography.labelMedium,
             )
         }
@@ -269,7 +308,7 @@ fun SearchScreen(vm: AppViewModel) {
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                         leadingIcon = Icons.Rounded.Check,
-                        onRemove = { vm.applySearchFilter(filter.copy(includeTags = filter.includeTags - id)) },
+                        onRemove = { applyFilters(filter.copy(includeTags = filter.includeTags - id)) },
                     )
                 }
                 if (filter.includeTags.size >= 2 && filter.tagMode != "any") {
@@ -278,7 +317,7 @@ fun SearchScreen(vm: AppViewModel) {
                             text = "Все жанры (И)",
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            onRemove = { vm.applySearchFilter(filter.copy(tagMode = "any")) },
+                            onRemove = { applyFilters(filter.copy(tagMode = "any")) },
                         )
                     }
                 } else if (filter.tagMode == "any" && filter.includeTags.size >= 2) {
@@ -287,7 +326,7 @@ fun SearchScreen(vm: AppViewModel) {
                             text = "Любой из жанров (ИЛИ)",
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            onRemove = { vm.applySearchFilter(filter.copy(tagMode = "all")) },
+                            onRemove = { applyFilters(filter.copy(tagMode = "all")) },
                         )
                     }
                 }
@@ -298,7 +337,7 @@ fun SearchScreen(vm: AppViewModel) {
                         containerColor = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                         leadingIcon = Icons.Rounded.RemoveCircleOutline,
-                        onRemove = { vm.applySearchFilter(filter.copy(excludeTags = filter.excludeTags - id)) },
+                        onRemove = { applyFilters(filter.copy(excludeTags = filter.excludeTags - id)) },
                     )
                 }
                 items(count = filter.states.size, key = { "state_${filter.states[it]}" }) { i ->
@@ -308,7 +347,7 @@ fun SearchScreen(vm: AppViewModel) {
                         text = label,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurface,
-                        onRemove = { vm.applySearchFilter(filter.copy(states = filter.states - st)) },
+                        onRemove = { applyFilters(filter.copy(states = filter.states - st)) },
                     )
                 }
                 items(count = filter.types.size, key = { "type_${filter.types[it]}" }) { i ->
@@ -318,7 +357,7 @@ fun SearchScreen(vm: AppViewModel) {
                         text = label,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurface,
-                        onRemove = { vm.applySearchFilter(filter.copy(types = filter.types - tp)) },
+                        onRemove = { applyFilters(filter.copy(types = filter.types - tp)) },
                     )
                 }
                 items(count = filter.contentRatings.size, key = { "rating_${filter.contentRatings[it]}" }) { i ->
@@ -328,7 +367,7 @@ fun SearchScreen(vm: AppViewModel) {
                         text = if (rt == "ADULT") "18+" else label,
                         containerColor = if (rt == "ADULT") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = if (rt == "ADULT") MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
-                        onRemove = { vm.applySearchFilter(filter.copy(contentRatings = filter.contentRatings - rt)) },
+                        onRemove = { applyFilters(filter.copy(contentRatings = filter.contentRatings - rt)) },
                     )
                 }
                 if (filter.yearFrom != null || filter.yearTo != null) {
@@ -342,7 +381,7 @@ fun SearchScreen(vm: AppViewModel) {
                             text = yt,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MaterialTheme.colorScheme.onSurface,
-                            onRemove = { vm.applySearchFilter(filter.copy(yearFrom = null, yearTo = null)) },
+                            onRemove = { applyFilters(filter.copy(yearFrom = null, yearTo = null)) },
                         )
                     }
                 }
@@ -353,7 +392,7 @@ fun SearchScreen(vm: AppViewModel) {
                             text = label,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MaterialTheme.colorScheme.onSurface,
-                            onRemove = { vm.applySearchFilter(filter.copy(sort = "relevance")) },
+                            onRemove = { applyFilters(filter.copy(sort = "relevance")) },
                         )
                     }
                 }
@@ -364,7 +403,7 @@ fun SearchScreen(vm: AppViewModel) {
                         contentColor = MaterialTheme.colorScheme.primary,
                         borderColor = MaterialTheme.colorScheme.outlineVariant,
                         leadingIcon = Icons.Rounded.Refresh,
-                        onClick = { vm.resetSearchFilters() },
+                        onClick = { applyFilters(FilterDto()) },
                         textStyle = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -394,9 +433,15 @@ fun SearchScreen(vm: AppViewModel) {
                                     leadingIcon = if (active) Icons.Rounded.Check else null,
                                     containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                    onClick = { vm.toggleQuickFilter(q) },
+                                    onClick = {
+                                        recentSearches = recordRecentSearch(prefs, query)
+                                        vm.toggleQuickFilter(q)
+                                    },
                                     textStyle = MaterialTheme.typography.labelLarge,
                                 )
+                            }
+                            if (adult) {
+                                AdultOnlyChip(active = adultOnlyActive, onClick = toggleAdultOnly)
                             }
                         }
                     }
@@ -436,7 +481,10 @@ fun SearchScreen(vm: AppViewModel) {
                         SavedSearchRow(
                             saved = s,
                             tagLabels = tagLabels,
-                            onApply = { vm.applySavedSearch(s) },
+                            onApply = {
+                                recentSearches = recordRecentSearch(prefs, s.query)
+                                vm.applySavedSearch(s)
+                            },
                             onDelete = { vm.deleteSavedSearch(s.id) },
                         )
                     }
@@ -450,8 +498,17 @@ fun SearchScreen(vm: AppViewModel) {
                             quick = quickFilters,
                             saved = saved,
                             selectedQuick = { q -> filter.isQuickActive(q) },
-                            onQuick = { vm.toggleQuickFilter(it) },
-                            onSaved = { vm.applySavedSearch(it) },
+                            onQuick = {
+                                recentSearches = recordRecentSearch(prefs, query)
+                                vm.toggleQuickFilter(it)
+                            },
+                            onSaved = {
+                                recentSearches = recordRecentSearch(prefs, it.query)
+                                vm.applySavedSearch(it)
+                            },
+                            showAdultOnly = adult,
+                            adultOnlyActive = adultOnlyActive,
+                            onAdultOnly = toggleAdultOnly,
                         )
                     }
                 }
@@ -509,7 +566,7 @@ fun SearchScreen(vm: AppViewModel) {
                         ZeroResultsCard(
                             state = state,
                             tagLabels = tagLabels,
-                            onRelax = { vm.applySearchFilter(it) },
+                            onRelax = { applyFilters(it) },
                             onOpenSources = { vm.openSources() },
                             onRetry = { vm.refreshSearch() },
                         )
@@ -548,7 +605,43 @@ fun SearchScreen(vm: AppViewModel) {
             onDismiss = { sheetOpen = false },
             onApply = { f ->
                 sheetOpen = false
-                vm.applySearchFilter(f)
+                applyFilters(f)
+            },
+        )
+    }
+
+    if (hubOpen) {
+        SearchHubSheet(
+            query = query,
+            filter = filter,
+            tagLabels = tagLabels,
+            saved = saved,
+            recent = recentSearches,
+            onDismiss = { hubOpen = false },
+            onSaveCurrent = {
+                hubOpen = false
+                saveDialogOpen = true
+            },
+            onApplySaved = { s ->
+                hubOpen = false
+                recentSearches = recordRecentSearch(prefs, s.query)
+                vm.applySavedSearch(s)
+            },
+            onDeleteSaved = { s -> vm.deleteSavedSearch(s.id) },
+            onApplyRecent = { text ->
+                hubOpen = false
+                focusManager.clearFocus()
+                vm.searchQuery.value = text
+                recentSearches = recordRecentSearch(prefs, text)
+                vm.submitSearch()
+            },
+            onRemoveRecent = { text ->
+                recentSearches = recentSearches.filter { it != text }
+                saveRecentSearches(prefs, recentSearches)
+            },
+            onClearRecent = {
+                recentSearches = emptyList()
+                saveRecentSearches(prefs, emptyList())
             },
         )
     }
@@ -582,7 +675,7 @@ private fun SearchField(
     onQueryChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onClear: () -> Unit,
-    onSave: () -> Unit,
+    onBookmarks: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(28.dp)
@@ -639,14 +732,14 @@ private fun SearchField(
                     }
                 }
                 Box(
-                    modifier = Modifier.size(38.dp).clip(CircleShape).clickable(onClick = onSave),
+                    modifier = Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onBookmarks),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.BookmarkBorder,
-                        contentDescription = "Сохранить поиск",
+                        imageVector = Icons.Rounded.Bookmarks,
+                        contentDescription = "Мои поиски: сохранить, сохранённые и недавние",
                         tint = Ml.Amber,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
             }
@@ -728,6 +821,9 @@ private fun DiscoverSuggestions(
     selectedQuick: (QuickFilter) -> Boolean,
     onQuick: (QuickFilter) -> Unit,
     onSaved: (SavedSearchDto) -> Unit,
+    showAdultOnly: Boolean,
+    adultOnlyActive: Boolean,
+    onAdultOnly: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (saved.isNotEmpty()) {
@@ -758,8 +854,28 @@ private fun DiscoverSuggestions(
                     textStyle = MaterialTheme.typography.labelLarge,
                 )
             }
+            if (showAdultOnly) {
+                item(key = "dquick_adult_only") {
+                    AdultOnlyChip(active = adultOnlyActive, onClick = onAdultOnly)
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun AdultOnlyChip(
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Pill(
+        text = "Только 18+",
+        leadingIcon = if (active) Icons.Rounded.Check else null,
+        containerColor = if (active) MaterialTheme.colorScheme.errorContainer else Ml.Rose.copy(alpha = 0.16f),
+        contentColor = if (active) MaterialTheme.colorScheme.onErrorContainer else Ml.Rose,
+        onClick = onClick,
+        textStyle = MaterialTheme.typography.labelLarge,
+    )
 }
 
 @Composable
@@ -1107,10 +1223,11 @@ private fun SavedSearchRow(
     tagLabels: Map<String, String>,
     onApply: () -> Unit,
     onDelete: () -> Unit,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = containerColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -1214,4 +1331,255 @@ private fun SaveSearchDialog(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(28.dp),
     )
+}
+
+// ---------------------------------------------------------------------------
+// "Мои поиски" hub: current search, saved searches and recent queries
+// ---------------------------------------------------------------------------
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchHubSheet(
+    query: String,
+    filter: FilterDto,
+    tagLabels: Map<String, String>,
+    saved: List<SavedSearchDto>,
+    recent: List<String>,
+    onDismiss: () -> Unit,
+    onSaveCurrent: () -> Unit,
+    onApplySaved: (SavedSearchDto) -> Unit,
+    onDeleteSaved: (SavedSearchDto) -> Unit,
+    onApplyRecent: (String) -> Unit,
+    onRemoveRecent: (String) -> Unit,
+    onClearRecent: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        dragHandle = {
+            Box(Modifier.padding(top = 10.dp, bottom = 2.dp)) {
+                Box(
+                    Modifier
+                        .width(42.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                )
+            }
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column {
+                Text("Мои поиски", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurface)
+                Text(
+                    text = "Текущий запрос, сохранённые поиски и недавние запросы.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // ------------------------------------------------ Current search
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        text = "ТЕКУЩИЙ ПОИСК",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        letterSpacing = 0.7.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = filter.expression(tagLabels, query.trim()),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onSaveCurrent,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Icon(Icons.Rounded.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Сохранить текущий поиск", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // ----------------------------------------------- Saved searches
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = Ml.Amber, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Сохранённые поиски",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = saved.size.toString(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (saved.isEmpty()) {
+                Text(
+                    text = "Пока ничего не сохранено. Настройте запрос и фильтры и нажмите «Сохранить текущий поиск».",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                saved.forEach { s ->
+                    key(s.id) {
+                        SavedSearchRow(
+                            saved = s,
+                            tagLabels = tagLabels,
+                            onApply = { onApplySaved(s) },
+                            onDelete = { onDeleteSaved(s) },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        )
+                    }
+                }
+            }
+
+            // ----------------------------------------------- Recent searches
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Недавние запросы",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                if (recent.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearRecent,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Очистить", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+            if (recent.isEmpty()) {
+                Text(
+                    text = "Здесь появятся запросы, которые вы искали.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                recent.forEach { text ->
+                    key("recent_$text") {
+                        RecentSearchRow(
+                            text = text,
+                            onApply = { onApplyRecent(text) },
+                            onRemove = { onRemoveRecent(text) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentSearchRow(
+    text: String,
+    onApply: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onApply)
+                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.History,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(17.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onRemove) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Убрать из недавних",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recent searches persistence (SharedPreferences "mangalume_prefs" -> "recent_searches")
+// ---------------------------------------------------------------------------
+
+private const val KEY_RECENT_SEARCHES = "recent_searches"
+private const val MAX_RECENT_SEARCHES = 12
+
+private fun loadRecentSearches(prefs: SharedPreferences): List<String> {
+    val raw = runCatching { prefs.getString(KEY_RECENT_SEARCHES, null) }.getOrNull() ?: return emptyList()
+    if (raw.isBlank()) return emptyList()
+    val decoded = runCatching {
+        Json.decodeFromString(ListSerializer(String.serializer()), raw)
+    }.getOrNull()
+    // Tolerate a legacy newline-separated value if the JSON string is damaged.
+    val items = decoded ?: raw.lines()
+    return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_RECENT_SEARCHES)
+}
+
+private fun saveRecentSearches(prefs: SharedPreferences, items: List<String>) {
+    runCatching {
+        val raw = Json.encodeToString(ListSerializer(String.serializer()), items.take(MAX_RECENT_SEARCHES))
+        prefs.edit().putString(KEY_RECENT_SEARCHES, raw).apply()
+    }
+}
+
+private fun recordRecentSearch(prefs: SharedPreferences, rawQuery: String): List<String> {
+    val clean = rawQuery.trim()
+    if (clean.isEmpty()) return loadRecentSearches(prefs)
+    val current = loadRecentSearches(prefs)
+    val updated = (listOf(clean) + current.filter { !it.equals(clean, ignoreCase = true) })
+        .take(MAX_RECENT_SEARCHES)
+    saveRecentSearches(prefs, updated)
+    return updated
 }

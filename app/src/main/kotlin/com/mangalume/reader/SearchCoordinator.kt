@@ -8,6 +8,7 @@ import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.ratingValue
 import com.mangalume.reader.data.sanitized
+import com.mangalume.reader.languageCode
 import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.sources.SourcesFacade
@@ -151,10 +152,12 @@ class SearchCoordinator(
             if (id != requestCounter) return
             val srcState = sources.state.value
             val adult = sources.adultEnabled.value
+            // Russian-first ordering (language priority, stable within each group): round-robin results
+            // then lead with RU catalogs instead of English-only sources.
             val selected: List<SourceDto> = when (scopeSel) {
                 SearchScope.PINNED -> srcState.pinnedVisible(adult)
                 SearchScope.ALL -> srcState.enabledVisible(adult)
-            }
+            }.sortedBy { if (it.languageCode() == "ru") 0 else 1 }
             val selectionMessage = when {
                 selected.isEmpty() && srcState.error != null ->
                     "Не удалось загрузить список источников: ${srcState.error}"

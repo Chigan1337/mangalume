@@ -6,6 +6,7 @@
 //! which is also what the unit/integration tests exercise on the host.
 
 pub mod api;
+pub mod features;
 pub mod filter;
 pub mod model;
 pub mod store;

@@ -1,6 +1,8 @@
 package com.mangalume.reader
 
 import android.content.SharedPreferences
+import com.mangalume.reader.data.ReaderColorMode
+import com.mangalume.reader.data.ReaderPrefKeys
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.readingOrderChapters
 import com.mangalume.reader.sources.ChapterDto
@@ -64,9 +66,15 @@ data class ReaderUiState(
     val chapterListVisible: Boolean = false,
     /** Bumped whenever the pager/list must be recreated from [currentPage] (chapter or mode change). */
     val viewEpoch: Int = 0,
+    val colorMode: ReaderColorMode = ReaderColorMode.NORMAL,
+    val brightness: Float = 1f,
+    val volumeKeys: Boolean = true,
+    val autoHideChrome: Boolean = true,
+    val keepChrome: Boolean = false,
 ) {
     val hasPrevChapter: Boolean get() = chapterIndex > 0 && chapters.size > 1
     val hasNextChapter: Boolean get() = chapterIndex < chapters.lastIndex && chapters.size > 1
+    val shouldAutoHideChrome: Boolean get() = autoHideChrome && !keepChrome
 }
 
 /**
@@ -91,6 +99,8 @@ class ReaderController(
     private val pageJobs = HashMap<Int, Job>()
     private val resolveSemaphore = Semaphore(3)
     private var request: ReaderRequest? = null
+    private var nextPrefetchJob: Job? = null
+    private var prefetchedChapterKey: String? = null
 
     // ------------------------------------------------------------ lifecycle
 
@@ -100,6 +110,9 @@ class ReaderController(
         loadToken++
         chapterJob?.cancel()
         cancelPageJobs()
+        nextPrefetchJob?.cancel()
+        nextPrefetchJob = null
+        prefetchedChapterKey = null
         rawPages = emptyList()
         val title = req.title
         val mode = resolveMode(title)
@@ -108,29 +121,33 @@ class ReaderController(
             val idx = resolveIndex(req, req.chapters)
             val chapter = req.chapters[idx]
             val startPage = if (req.startChapterKey == null || req.startChapterKey == chapter.key) req.startPage else 0
-            _state.value = ReaderUiState(
-                open = true,
-                title = title,
-                chapters = req.chapters,
-                chapterIndex = idx,
-                chapter = chapter,
-                initialPage = startPage.coerceAtLeast(0),
-                currentPage = startPage.coerceAtLeast(0),
-                pagesLoading = true,
-                pages = emptyList(),
-                mode = mode,
-                direction = direction,
+            _state.value = applyPrefs(
+                ReaderUiState(
+                    open = true,
+                    title = title,
+                    chapters = req.chapters,
+                    chapterIndex = idx,
+                    chapter = chapter,
+                    initialPage = startPage.coerceAtLeast(0),
+                    currentPage = startPage.coerceAtLeast(0),
+                    pagesLoading = true,
+                    pages = emptyList(),
+                    mode = mode,
+                    direction = direction,
+                )
             )
             loadChapterInternal(idx, startPage, savePrevious = false)
         } else {
-            _state.value = ReaderUiState(
-                open = true,
-                title = title,
-                chapters = emptyList(),
-                pagesLoading = true,
-                pages = emptyList(),
-                mode = mode,
-                direction = direction,
+            _state.value = applyPrefs(
+                ReaderUiState(
+                    open = true,
+                    title = title,
+                    chapters = emptyList(),
+                    pagesLoading = true,
+                    pages = emptyList(),
+                    mode = mode,
+                    direction = direction,
+                )
             )
             val token = loadToken
             chapterJob = scope.launch {
@@ -178,6 +195,9 @@ class ReaderController(
         loadToken++
         chapterJob?.cancel()
         cancelPageJobs()
+        nextPrefetchJob?.cancel()
+        nextPrefetchJob = null
+        prefetchedChapterKey = null
         rawPages = emptyList()
         request = null
         _state.value = ReaderUiState()
@@ -224,6 +244,9 @@ class ReaderController(
         val token = loadToken
         chapterJob?.cancel()
         cancelPageJobs()
+        nextPrefetchJob?.cancel()
+        nextPrefetchJob = null
+        prefetchedChapterKey = null
         rawPages = emptyList()
         val idx = index.coerceIn(0, chapters.lastIndex)
         val chapter = chapters[idx]
@@ -304,6 +327,7 @@ class ReaderController(
             }
             requestWindow(clamped)
             scheduleProgress(clamped)
+            maybePrefetchNextChapter(_state.value, clamped)
         }
     }
 
@@ -315,12 +339,21 @@ class ReaderController(
         if (!s.open || chapterKey == null || s.pages.isEmpty()) return
         val clamped = page.coerceIn(0, s.pages.lastIndex)
         if (s.currentPage != clamped) {
-            _state.update { if (it.open && it.chapter?.key == chapterKey) it.copy(currentPage = clamped) else it }
+            // A page turn is an explicit reading interaction: hide chrome when auto-hide is active.
+            val hideChrome = s.autoHideChrome && !s.keepChrome
+            _state.update {
+                if (it.open && it.chapter?.key == chapterKey) it.copy(
+                    currentPage = clamped,
+                    toolbarVisible = if (hideChrome) false else it.toolbarVisible,
+                ) else it
+            }
             requestWindow(clamped)
             scheduleProgress(clamped)
+            maybePrefetchNextChapter(_state.value, clamped)
         } else {
             requestWindow(clamped)
             if (progressJob?.isActive != true) scheduleProgress(clamped)
+            maybePrefetchNextChapter(s, clamped)
         }
     }
 
@@ -410,10 +443,111 @@ class ReaderController(
         onProgress(title, chapter, page, s.pages.size, page >= s.pages.lastIndex)
     }
 
+    // ------------------------------------------------------- next prefetch
+
+    /**
+     * When the reader approaches the end of a chapter, resolves the first few page URLs of the
+     * next chapter and warms them through the [prefetch] callback. Runs once per chapter
+     * transition, never touches the current chapter state and ignores every failure.
+     */
+    private fun maybePrefetchNextChapter(s: ReaderUiState, page: Int) {
+        if (!s.open || s.pages.isEmpty() || s.offline) return
+        if (page < s.pages.lastIndex - NEXT_PREFETCH_THRESHOLD) return
+        if (!s.hasNextChapter) return
+        val title = s.title ?: return
+        val next = s.chapters.getOrNull(s.chapterIndex + 1) ?: return
+        if (next.key == s.chapter?.key) return
+        if (prefetchedChapterKey == next.key) return
+        prefetchedChapterKey = next.key
+        val token = loadToken
+        nextPrefetchJob?.cancel()
+        nextPrefetchJob = scope.launch {
+            try {
+                val pages = withContext(Dispatchers.IO) { facade.pages(title.sourceId, next) }
+                if (pages.isEmpty() || token != loadToken) return@launch
+                val urls = ArrayList<String>(NEXT_PREFETCH_PAGES)
+                for (p in pages.take(NEXT_PREFETCH_PAGES)) {
+                    if (token != loadToken) return@launch
+                    val url = try {
+                        resolveSemaphore.withPermit {
+                            withContext(Dispatchers.IO) { facade.pageUrl(title.sourceId, next, p) }
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (!url.isNullOrBlank()) urls.add(url)
+                }
+                if (token != loadToken) return@launch
+                urls.forEach { url -> runCatching { prefetch(url) } }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Allow a later attempt when the next chapter is still within reach.
+                if (prefetchedChapterKey == next.key) prefetchedChapterKey = null
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- reader prefs
+
+    private fun applyPrefs(s: ReaderUiState): ReaderUiState = s.copy(
+        colorMode = ReaderColorMode.fromKey(
+            runCatching { prefs.getString(ReaderPrefKeys.COLOR_MODE, null) }.getOrNull()
+        ),
+        brightness = runCatching {
+            prefs.getFloat(ReaderPrefKeys.BRIGHTNESS, ReaderPrefKeys.BRIGHTNESS_DEFAULT)
+        }.getOrDefault(ReaderPrefKeys.BRIGHTNESS_DEFAULT)
+            .coerceIn(ReaderPrefKeys.BRIGHTNESS_MIN, 1f),
+        volumeKeys = runCatching { prefs.getBoolean(ReaderPrefKeys.VOLUME_KEYS, true) }.getOrDefault(true),
+        autoHideChrome = runCatching { prefs.getBoolean(ReaderPrefKeys.AUTO_HIDE_CHROME, true) }.getOrDefault(true),
+        keepChrome = runCatching { prefs.getBoolean(ReaderPrefKeys.KEEP_CHROME, false) }.getOrDefault(false),
+    )
+
+    /** Re-reads preference values (they may have been changed in Settings) while the reader is open. */
+    fun syncPrefs() {
+        _state.update { if (it.open) applyPrefs(it) else it }
+    }
+
+    fun setColorMode(mode: ReaderColorMode) {
+        prefs.edit().putString(ReaderPrefKeys.COLOR_MODE, mode.prefKey).apply()
+        _state.update { if (it.open) it.copy(colorMode = mode) else it }
+    }
+
+    fun setBrightness(value: Float) {
+        val clamped = value.coerceIn(ReaderPrefKeys.BRIGHTNESS_MIN, 1f)
+        prefs.edit().putFloat(ReaderPrefKeys.BRIGHTNESS, clamped).apply()
+        _state.update { if (it.open) it.copy(brightness = clamped) else it }
+    }
+
+    fun setVolumeKeys(enabled: Boolean) {
+        prefs.edit().putBoolean(ReaderPrefKeys.VOLUME_KEYS, enabled).apply()
+        _state.update { if (it.open) it.copy(volumeKeys = enabled) else it }
+    }
+
+    fun setAutoHideChrome(enabled: Boolean) {
+        prefs.edit().putBoolean(ReaderPrefKeys.AUTO_HIDE_CHROME, enabled).apply()
+        _state.update { if (it.open) it.copy(autoHideChrome = enabled) else it }
+    }
+
+    fun setKeepChrome(enabled: Boolean) {
+        prefs.edit().putBoolean(ReaderPrefKeys.KEEP_CHROME, enabled).apply()
+        _state.update { if (it.open) it.copy(keepChrome = enabled) else it }
+    }
+
     // ---------------------------------------------------------- ui controls
 
     fun toggleChrome() {
         _state.update { if (it.open) it.copy(toolbarVisible = !it.toolbarVisible) else it }
+    }
+
+    fun showChrome() {
+        _state.update { if (it.open && !it.toolbarVisible) it.copy(toolbarVisible = true) else it }
+    }
+
+    fun hideChrome() {
+        _state.update { if (it.open && it.toolbarVisible) it.copy(toolbarVisible = false) else it }
     }
 
     fun toggleChapterList() {
@@ -428,7 +562,15 @@ class ReaderController(
             .putString(modeKey(title.key), mode.name)
             .putString(dirKey(title.key), newDirection.name)
             .apply()
-        _state.update { it.copy(mode = mode, direction = newDirection, chapterListVisible = false, viewEpoch = it.viewEpoch + 1) }
+        _state.update {
+            it.copy(
+                mode = mode,
+                direction = newDirection,
+                chapterListVisible = false,
+                toolbarVisible = true,
+                viewEpoch = it.viewEpoch + 1,
+            )
+        }
     }
 
     // -------------------------------------------------------------- helpers
@@ -467,4 +609,9 @@ class ReaderController(
     private fun modeKey(titleKey: String): String = "reader_mode_$titleKey"
 
     private fun dirKey(titleKey: String): String = "reader_dir_$titleKey"
+
+    private companion object {
+        const val NEXT_PREFETCH_PAGES = 3
+        const val NEXT_PREFETCH_THRESHOLD = 2
+    }
 }

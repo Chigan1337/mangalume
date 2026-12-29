@@ -1,6 +1,11 @@
 package com.mangalume.reader.core
 
 import com.mangalume.reader.data.AddedResponse
+import com.mangalume.reader.data.AlternativesParams
+import com.mangalume.reader.data.AlternativesResponse
+import com.mangalume.reader.data.BackupExportResponse
+import com.mangalume.reader.data.BackupImportParams
+import com.mangalume.reader.data.BackupImportResult
 import com.mangalume.reader.data.CatalogSearchParams
 import com.mangalume.reader.data.CatalogSearchResponse
 import com.mangalume.reader.data.ContainsResponse
@@ -18,17 +23,32 @@ import com.mangalume.reader.data.InitParams
 import com.mangalume.reader.data.InitResponse
 import com.mangalume.reader.data.KeyParams
 import com.mangalume.reader.data.LibraryListResponse
+import com.mangalume.reader.data.LibraryMigrateParams
 import com.mangalume.reader.data.LimitParams
+import com.mangalume.reader.data.MigrateResult
 import com.mangalume.reader.data.OkResponse
+import com.mangalume.reader.data.ReadListParams
+import com.mangalume.reader.data.ReadListResponse
+import com.mangalume.reader.data.ReadMarkAllParams
+import com.mangalume.reader.data.ReadMarkDto
+import com.mangalume.reader.data.ReadSetParams
 import com.mangalume.reader.data.RemovedResponse
 import com.mangalume.reader.data.SavedItemResponse
 import com.mangalume.reader.data.SavedListResponse
 import com.mangalume.reader.data.SavedSaveParams
 import com.mangalume.reader.data.SavedSearchDto
+import com.mangalume.reader.data.SimilarParams
+import com.mangalume.reader.data.SimilarResponse
+import com.mangalume.reader.data.StatsOverview
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.TagsResponse
 import com.mangalume.reader.data.TitleParams
 import com.mangalume.reader.data.TitlesParams
+import com.mangalume.reader.data.UpdatesAckParams
+import com.mangalume.reader.data.UpdatesInboxItem
+import com.mangalume.reader.data.UpdatesListResponse
+import com.mangalume.reader.data.UpdatesSyncParams
+import com.mangalume.reader.data.UpdatesSyncResult
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.TitleDto
@@ -221,4 +241,105 @@ class CoreRepository(
         val params = json.encodeToString(IdParams.serializer(), IdParams(id))
         call("saved.delete", params, OkResponse.serializer())
     }
+
+    // ----------------------------------------------------------- reading state
+
+    suspend fun readSet(titleKey: String, chapterKey: String, read: Boolean, readAt: Long? = null): Boolean {
+        val params = json.encodeToString(
+            ReadSetParams.serializer(),
+            ReadSetParams(titleKey, chapterKey, read, readAt),
+        )
+        return call("read.set", params, OkResponse.serializer()).ok
+    }
+
+    suspend fun readList(titleKey: String? = null): List<ReadMarkDto> {
+        val params = json.encodeToString(ReadListParams.serializer(), ReadListParams(titleKey))
+        return call("read.list", params, ReadListResponse.serializer()).items
+    }
+
+    suspend fun readMarkAll(titleKey: String, chapterKeys: List<String>, read: Boolean) {
+        val params = json.encodeToString(
+            ReadMarkAllParams.serializer(),
+            ReadMarkAllParams(titleKey, chapterKeys, read),
+        )
+        call("read.markAll", params, OkResponse.serializer())
+    }
+
+    // ------------------------------------------------------- updates / snapshots
+
+    suspend fun updatesSync(title: TitleDto, chapters: List<ChapterDto>): UpdatesSyncResult {
+        val params = json.encodeToString(
+            UpdatesSyncParams.serializer(),
+            UpdatesSyncParams(title, chapters),
+        )
+        return call("updates.sync", params, UpdatesSyncResult.serializer())
+    }
+
+    suspend fun updatesList(): List<UpdatesInboxItem> =
+        call("updates.list", "{}", UpdatesListResponse.serializer()).items
+
+    suspend fun updatesAck(titleKey: String, chapterKeys: List<String>? = null) {
+        val params = json.encodeToString(
+            UpdatesAckParams.serializer(),
+            UpdatesAckParams(titleKey, chapterKeys),
+        )
+        call("updates.ack", params, OkResponse.serializer())
+    }
+
+    // --------------------------------------------- alternatives / migration
+
+    suspend fun catalogAlternatives(titleKey: String, limit: Int = 12): List<TitleDto> {
+        val params = json.encodeToString(
+            AlternativesParams.serializer(),
+            AlternativesParams(titleKey, limit),
+        )
+        return call("catalog.alternatives", params, AlternativesResponse.serializer()).items
+    }
+
+    suspend fun libraryMigrate(
+        fromKey: String,
+        toTitle: TitleDto,
+        chapter: ChapterDto? = null,
+        page: Int = 0,
+        totalPages: Int = 0,
+        finished: Boolean = false,
+    ): MigrateResult {
+        val params = json.encodeToString(
+            LibraryMigrateParams.serializer(),
+            LibraryMigrateParams(
+                fromKey = fromKey,
+                toTitle = toTitle,
+                chapter = chapter,
+                // Zero/false mean "not provided" in the typed API so an existing
+                // history row keeps its progress; Rust only overrides Some values.
+                page = page.takeIf { it > 0 },
+                totalPages = totalPages.takeIf { it > 0 },
+                finished = finished.takeIf { it },
+            ),
+        )
+        return call("library.migrate", params, MigrateResult.serializer())
+    }
+
+    // ------------------------------------------------------- similar / taste
+
+    suspend fun catalogSimilar(titleKey: String, limit: Int = 12): SimilarResponse {
+        val params = json.encodeToString(
+            SimilarParams.serializer(),
+            SimilarParams(titleKey, limit),
+        )
+        return call("catalog.similar", params, SimilarResponse.serializer())
+    }
+
+    // ---------------------------------------------------------- backup / stats
+
+    suspend fun backupExport(): BackupExportResponse =
+        call("backup.export", "{}", BackupExportResponse.serializer())
+
+    suspend fun backupImport(data: String): BackupImportResult {
+        val params = json.encodeToString(BackupImportParams.serializer(), BackupImportParams(data))
+        return call("backup.import", params, BackupImportResult.serializer())
+    }
+
+    suspend fun statsOverview(): StatsOverview =
+        call("stats.overview", "{}", StatsOverview.serializer())
 }

@@ -1,5 +1,7 @@
 package com.mangalume.reader.data
 
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.RawTagDto
 import com.mangalume.reader.sources.TitleDto
@@ -666,3 +668,58 @@ fun mergeTitle(base: TitleDto, fresh: TitleDto): TitleDto = base.copy(
     key = base.key,
     sourceId = base.sourceId,
 )
+
+// ---------------------------------------------------------------------------
+// v0.2.0 reader preferences & page color filters
+// ---------------------------------------------------------------------------
+
+/** SharedPreferences keys (file "mangalume_prefs") shared between Reader and Settings. */
+object ReaderPrefKeys {
+    const val COLOR_MODE = "reader_color_mode"
+    const val BRIGHTNESS = "reader_brightness"
+    const val VOLUME_KEYS = "reader_volume_keys"
+    const val AUTO_HIDE_CHROME = "reader_auto_hide_chrome"
+    const val KEEP_CHROME = "reader_keep_chrome"
+
+    const val BRIGHTNESS_MIN = 0.35f
+    const val BRIGHTNESS_DEFAULT = 1f
+}
+
+enum class ReaderColorMode(val prefKey: String, val label: String) {
+    NORMAL("normal", "Обычный"),
+    GRAY("gray", "Ч/Б"),
+    SEPIA("sepia", "Сепия"),
+    NIGHT("night", "Ночь");
+
+    companion object {
+        fun fromKey(key: String?): ReaderColorMode {
+            val clean = key?.trim().orEmpty()
+            return entries.firstOrNull { it.prefKey.equals(clean, ignoreCase = true) } ?: NORMAL
+        }
+    }
+}
+
+/** Compose color filter for page images; `null` keeps the original colors. */
+fun colorFilterFor(mode: ReaderColorMode): ColorFilter? {
+    val matrix = when (mode) {
+        ReaderColorMode.NORMAL -> return null
+        ReaderColorMode.GRAY -> ColorMatrix().apply { setToSaturation(0f) }
+        ReaderColorMode.SEPIA -> ColorMatrix(
+            floatArrayOf(
+                0.393f, 0.769f, 0.189f, 0f, 0f,
+                0.349f, 0.686f, 0.168f, 0f, 0f,
+                0.272f, 0.534f, 0.131f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f,
+            )
+        )
+        ReaderColorMode.NIGHT -> ColorMatrix(
+            floatArrayOf(
+                1.02f, 0.02f, 0.00f, 0f, 8f,
+                0.00f, 0.84f, 0.02f, 0f, 0f,
+                0.00f, 0.02f, 0.58f, 0f, -6f,
+                0f, 0f, 0f, 1f, 0f,
+            )
+        )
+    }
+    return ColorFilter.colorMatrix(matrix)
+}

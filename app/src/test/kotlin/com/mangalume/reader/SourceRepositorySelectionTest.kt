@@ -1,0 +1,429 @@
+package com.mangalume.reader
+
+import android.content.SharedPreferences
+import com.mangalume.reader.sources.ChapterDto
+import com.mangalume.reader.sources.FilterOptionsDto
+import com.mangalume.reader.sources.NativeFilterRequest
+import com.mangalume.reader.sources.PageDto
+import com.mangalume.reader.sources.SourceDto
+import com.mangalume.reader.sources.SourcePageResult
+import com.mangalume.reader.sources.SourcesFacade
+import com.mangalume.reader.sources.TitleDto
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Plain-JVM tests for [SourceRepository] selection behavior using in-memory [SharedPreferences] and a fake
+ * [SourcesFacade]. No Android framework code is executed and no bridge parsers are loaded.
+ */
+class SourceRepositorySelectionTest {
+
+    private fun src(
+        id: String,
+        locale: String,
+        contentType: String = "MANGA",
+        adult: Boolean = false,
+        broken: Boolean = false,
+    ) = SourceDto(
+        id = id, name = id, title = id, locale = locale, contentType = contentType,
+        isBroken = broken, isAdult = adult,
+    )
+
+    private val adultTypes = setOf("HENTAI", "DOUJINSHI", "GAME_CG", "ARTIST_CG")
+
+    private val catalog: List<SourceDto> = listOf(
+        // Russian non-adult
+        src("SEIMANGA", "ru"), src("MANGABUFF", "ru"), src("READMANGA_RU", "ru"), src("REMANGA", "ru"),
+        src("SELFMANGA", "ru", contentType = "OTHER"), src("MANGACHAN", "ru"), src("ZENMANGA", "ru"),
+        src("XCOMIC_RU", "ru"), src("TOMILOLIB", "ru"), src("WAMANGA", "ru"), src("DESUME", "ru"),
+        src("MANGABALL_RU", "ru"), src("ACOMICS", "ru", contentType = "COMICS"), src("USAGI", "ru"),
+        // Global non-adult
+        src("MANGAPILL", "en"), src("FLAMECOMICS", "en"), src("COMICK_FUN", ""), src("TOONILY", "en"),
+        src("XBATCAT", ""), src("HMANGABAT", "en"), src("ASURASCANS", "en"), src("MANGAPLUSPARSER_EN", "en"),
+        src("MANGADOTNET", "en"), src("MANGADEX", ""),
+        // 18+
+        src("MANGA18", "en", "HENTAI", adult = true), src("MANGA_DISTRICT", "en", "HENTAI", adult = true),
+        src("PORNCOMIC18", "en", "HENTAI", adult = true), src("NHENTAI", "", "HENTAI", adult = true),
+        src("HENTAIFOX", "", "HENTAI", adult = true), src("HENTAI3", "", "HENTAI", adult = true),
+        src("EXHENTAI", "", "HENTAI", adult = true), src("ALLHENTAI", "ru", "HENTAI", adult = true),
+        src("HANMAN18", "zh", "HENTAI", adult = true), src("MIHENTAI", "id", "HENTAI", adult = true),
+        // Broken parser (hidden by listSources filtering)
+        src("BROKEN_RU", "ru", broken = true),
+    )
+
+    private val expectedCurated: List<String> =
+        (SourceRepository.DEFAULT_RU_SOURCE_IDS + SourceRepository.DEFAULT_SOURCE_IDS).distinct().take(12)
+
+    private val expectedPinned = listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "MANGAPILL", "FLAMECOMICS")
+
+    private fun nonBroken(predicate: (SourceDto) -> Boolean): Set<String> =
+        catalog.filter { !it.isBroken && predicate(it) }.map { it.id }.toSet()
+
+    private fun loadedRepo(prefs: FakePrefs = FakePrefs()): Pair<SourceRepository, FakePrefs> {
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        runBlocking { repo.load() }
+        return repo to prefs
+    }
+
+    @Test
+    fun firstRunSeedsRussianFirstCuratedDefaults() = runBlocking {
+        val (repo, prefs) = loadedRepo()
+        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
+        assertEquals(12, expectedCurated.size)
+        assertEquals(12, repo.enabledCount())
+        assertEquals(6, repo.pinnedCount())
+        assertEquals(1, repo.state.value.brokenCount)
+        assertTrue(repo.state.value.sources.none { it.id == "BROKEN_RU" })
+        assertNull(repo.languageFilter.value)
+        assertEquals(expectedCurated.toSet(), prefs.getStringSet(SourceRepository.KEY_ENABLED, null))
+        assertTrue(prefs.getBoolean(SourceRepository.KEY_DEFAULTS_DONE, false))
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+        // Russian verified sources lead the curated list; global verified fill the rest.
+        assertTrue(repo.state.value.enabledIds.containsAll(SourceRepository.DEFAULT_RU_SOURCE_IDS))
+        assertTrue(repo.state.value.enabledIds.containsAll(listOf("MANGAPILL", "FLAMECOMICS")))
+        assertFalse(repo.state.value.enabledIds.contains("MANGA18"))
+        assertFalse(repo.state.value.enabledIds.contains("ALLHENTAI"))
+    }
+
+    @Test
+    fun untouchedLegacyDefaultsAreReseededOnce() = runBlocking {
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putStringSet(SourceRepository.KEY_ENABLED, SourceRepository.OLD_DEFAULT_SOURCE_IDS.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, SourceRepository.OLD_DEFAULT_SOURCE_IDS.take(6).toMutableSet())
+            .apply()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+
+        // After the one-time migration the user's own changes stick across reloads.
+        repo.setEnabled("ACOMICS", true)
+        val reloaded = SourceRepository(FakeFacade(catalog), prefs)
+        reloaded.load()
+        assertTrue("ACOMICS" in reloaded.state.value.enabledIds)
+        assertTrue("SEIMANGA" in reloaded.state.value.enabledIds)
+        assertEquals(expectedCurated.toSet() + "ACOMICS", reloaded.state.value.enabledIds)
+    }
+
+    @Test
+    fun emptyOrSubsetLegacySelectionIsReseeded() = runBlocking {
+        // Empty stored selection with defaults already marked done.
+        val prefs = FakePrefs()
+        prefs.edit().putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true).apply()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(expectedCurated.toSet(), repo.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo.state.value.pinnedIds)
+
+        // A subset of the old default ids also counts as untouched legacy state.
+        val prefs2 = FakePrefs()
+        prefs2.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putStringSet(SourceRepository.KEY_ENABLED, mutableSetOf("MANGADEX", "MANGAPILL", "COMICK_FUN"))
+            .putStringSet(SourceRepository.KEY_PINNED, mutableSetOf("MANGADEX"))
+            .apply()
+        val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
+        repo2.load()
+        assertEquals(expectedCurated.toSet(), repo2.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo2.state.value.pinnedIds)
+    }
+
+    @Test
+    fun customizedSelectionIsLeftUntouchedByMigration() = runBlocking {
+        // Manual selection (e.g. user picked a few sources or enabled everything): must not be re-seeded.
+        val manual = setOf("MANGADEX", "ACOMICS", "MANGA18", "NHENTAI")
+        val manualPinned = setOf("ACOMICS", "MANGA18")
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putStringSet(SourceRepository.KEY_ENABLED, manual.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, manualPinned.toMutableSet())
+            .apply()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(manual, repo.state.value.enabledIds)
+        assertEquals(manualPinned, repo.state.value.pinnedIds)
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_DEFAULTS_VERSION, 0))
+
+        // The "enable everything" state from the bug report contains non-legacy ids, so it is not touched either.
+        val allNonAdult = nonBroken { !it.isAdult }
+        val prefs2 = FakePrefs()
+        prefs2.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putStringSet(SourceRepository.KEY_ENABLED, allNonAdult.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, mutableSetOf("MANGADEX"))
+            .apply()
+        val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
+        repo2.load()
+        assertEquals(allNonAdult, repo2.state.value.enabledIds)
+        assertEquals(setOf("MANGADEX"), repo2.state.value.pinnedIds)
+    }
+
+    @Test
+    fun enableAllWithoutFilterKeepsOriginalSemantics() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        assertEquals(0, repo.enabledCount())
+        assertEquals(0, repo.pinnedCount())
+        repo.enableAll()
+        assertEquals(nonBroken { !it.isAdult }, repo.state.value.enabledIds)
+        assertEquals(nonBroken { !it.isAdult }.size, repo.enabledCount())
+        // No adult source gets enabled while 18+ mode is off.
+        assertTrue(repo.state.value.enabledIds.none { it in setOf("MANGA18", "NHENTAI", "ALLHENTAI", "HANMAN18") })
+    }
+
+    @Test
+    fun enableAllRespectsLanguageFilter() = runBlocking {
+        val (repo, prefs) = loadedRepo()
+        repo.disableAll()
+        repo.setLanguageFilter("ru-RU")
+        assertEquals("ru", repo.languageFilter.value)
+        assertEquals("ru", prefs.getString(SourceRepository.KEY_LANGUAGE_FILTER, null))
+        repo.enableAll()
+        val expectedRu = nonBroken { !it.isAdult && it.languageCode() == "ru" }
+        assertEquals(expectedRu, repo.state.value.enabledIds)
+        assertTrue("SEIMANGA" in repo.state.value.enabledIds)
+        assertTrue("ACOMICS" in repo.state.value.enabledIds)
+        assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
+        assertFalse("MANGAPILL" in repo.state.value.enabledIds)
+        assertFalse("COMICK_FUN" in repo.state.value.enabledIds)
+
+        // "all" clears the filter and restores the unfiltered behavior.
+        repo.setLanguageFilter("all")
+        assertNull(repo.languageFilter.value)
+        assertFalse(prefs.contains(SourceRepository.KEY_LANGUAGE_FILTER))
+        repo.enableAll()
+        assertEquals(nonBroken { !it.isAdult }, repo.state.value.enabledIds)
+    }
+
+    @Test
+    fun enableLanguageRuEnablesRussianSourcesAndPinsVerifiedDefaults() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.enableLanguage("ru-RU")
+        assertEquals("ru", repo.languageFilter.value)
+        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "ru" }, repo.state.value.enabledIds)
+        assertEquals(SourceRepository.DEFAULT_RU_SOURCE_IDS.take(6).toSet(), repo.state.value.pinnedIds)
+        assertEquals(
+            listOf("SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN"),
+            repo.state.value.pinnedIds.sortedBy { SourceRepository.DEFAULT_RU_SOURCE_IDS.indexOf(it) },
+        )
+        assertFalse("ALLHENTAI" in repo.state.value.enabledIds)
+        assertFalse("MANGAPILL" in repo.state.value.enabledIds)
+    }
+
+    @Test
+    fun enableLanguageEnEnablesEnglishAndPinsGlobalDefaults() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.enableLanguage("en")
+        assertEquals("en", repo.languageFilter.value)
+        val enIds = nonBroken { !it.isAdult && it.languageCode() == "en" }
+        assertEquals(enIds, repo.state.value.enabledIds)
+        assertEquals(
+            setOf("MANGAPILL", "FLAMECOMICS", "TOONILY", "HMANGABAT", "ASURASCANS", "MANGAPLUSPARSER_EN"),
+            repo.state.value.pinnedIds,
+        )
+        // Empty-locale global catalogs belong to "other", not to "en".
+        assertFalse("COMICK_FUN" in repo.state.value.enabledIds)
+        assertFalse("XBATCAT" in repo.state.value.enabledIds)
+
+        // Switching to Russian while 18+ is off is additive; pins switch to the Russian verified defaults.
+        repo.enableLanguage("ru")
+        assertEquals("ru", repo.languageFilter.value)
+        assertTrue(repo.state.value.enabledIds.containsAll(enIds))
+        assertTrue(repo.state.value.enabledIds.containsAll(SourceRepository.DEFAULT_RU_SOURCE_IDS))
+        assertEquals(SourceRepository.DEFAULT_RU_SOURCE_IDS.take(6).toSet(), repo.state.value.pinnedIds)
+
+        // "other" pins the verified empty-locale catalogs.
+        repo.disableAll()
+        repo.enableLanguage("other")
+        assertEquals("other", repo.languageFilter.value)
+        assertEquals(nonBroken { !it.isAdult && it.languageCode() == "other" }, repo.state.value.enabledIds)
+        assertEquals(setOf("COMICK_FUN", "XBATCAT"), repo.state.value.pinnedIds)
+    }
+
+    @Test
+    fun enableLanguageWithNoVerifiedPinsKeepsExistingPins() = runBlocking {
+        val (repo, _) = loadedRepo()
+        val pinsBefore = repo.state.value.pinnedIds
+        repo.enableLanguage("zh")
+        assertEquals("zh", repo.languageFilter.value)
+        // Only adult zh source exists in the catalog and 18+ is off -> nothing enabled, pins stay.
+        assertTrue(repo.state.value.enabledIds.containsAll(expectedCurated))
+        assertEquals(pinsBefore, repo.state.value.pinnedIds)
+    }
+
+    @Test
+    fun adultDefaultsWithoutFilterUseLegacyList() = runBlocking {
+        val (repo, _) = loadedRepo()
+        assertTrue(repo.state.value.enabledIds.none { id -> catalog.first { it.id == id }.isAdult })
+        repo.setAdultEnabled(true)
+        val adultDefaults = listOf("NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI")
+        assertTrue(repo.state.value.enabledIds.containsAll(adultDefaults))
+        assertTrue(repo.state.value.pinnedIds.containsAll(adultDefaults.take(4)))
+        assertEquals(12 + 6, repo.enabledCount())
+        assertEquals(6 + 4, repo.pinnedCount())
+    }
+
+    @Test
+    fun adultDefaultsRespectEnglishLanguageFilter() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.setLanguageFilter("en")
+        repo.setAdultEnabled(true)
+        // English verified 18+ defaults present in the test catalog.
+        val enAdultDefaults = setOf("MANGA18", "MANGA_DISTRICT", "PORNCOMIC18")
+        assertEquals(enAdultDefaults, repo.state.value.enabledIds)
+        assertEquals(enAdultDefaults, repo.state.value.pinnedIds)
+        // "other"-locale 18+ defaults (NHENTAI etc.) are not used when the filter is "en".
+        assertFalse("NHENTAI" in repo.state.value.enabledIds)
+
+        repo.enableAll()
+        assertEquals(nonBroken { (adultTypes.contains(it.contentType) || !it.isAdult) && it.languageCode() == "en" }, repo.state.value.enabledIds)
+        assertFalse("SEIMANGA" in repo.state.value.enabledIds)
+        assertFalse("NHENTAI" in repo.state.value.enabledIds)
+    }
+
+    @Test
+    fun adultDefaultsAreEmptyForRussianFilterAndEnableAllIncludesAdultRu() = runBlocking {
+        val (repo, _) = loadedRepo()
+        repo.disableAll()
+        repo.setLanguageFilter("ru")
+        repo.setAdultEnabled(true)
+        assertTrue("no verified Russian 18+ defaults should be added", repo.state.value.enabledIds.isEmpty())
+        assertEquals(0, repo.enabledCount())
+
+        repo.enableAll()
+        val allRu = nonBroken { it.languageCode() == "ru" }
+        assertEquals(allRu, repo.state.value.enabledIds)
+        assertTrue("ALLHENTAI" in repo.state.value.enabledIds)
+        assertTrue(repo.state.value.enabledIds.none { catalog.first { s -> s.id == it }.languageCode() != "ru" })
+    }
+
+    @Test
+    fun languageFilterPersistsAcrossRepositoryInstances() = runBlocking {
+        val (repo, prefs) = loadedRepo()
+        repo.setLanguageFilter("ru-RU")
+        assertEquals("ru", prefs.getString(SourceRepository.KEY_LANGUAGE_FILTER, null))
+
+        val second = SourceRepository(FakeFacade(catalog), prefs)
+        assertEquals("ru", second.languageFilter.value)
+        second.load()
+        assertEquals("ru", second.languageFilter.value)
+
+        second.setLanguageFilter("all")
+        assertNull(second.languageFilter.value)
+        assertFalse(prefs.contains(SourceRepository.KEY_LANGUAGE_FILTER))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+
+    private class FakeFacade(private val catalog: List<SourceDto>) : SourcesFacade {
+        override suspend fun listSources(): List<SourceDto> = catalog
+
+        override suspend fun popular(sourceId: String, page: Int): List<TitleDto> = emptyList()
+
+        override suspend fun latest(sourceId: String, page: Int): List<TitleDto> = emptyList()
+
+        override suspend fun search(
+            sourceId: String,
+            query: String,
+            nativeFilter: NativeFilterRequest?,
+            page: Int,
+        ): SourcePageResult = SourcePageResult()
+
+        override suspend fun details(sourceId: String, title: TitleDto): TitleDto = title
+
+        override suspend fun chapters(sourceId: String, title: TitleDto): List<ChapterDto> = emptyList()
+
+        override suspend fun pages(sourceId: String, chapter: ChapterDto): List<PageDto> = emptyList()
+
+        override suspend fun pageUrl(sourceId: String, chapter: ChapterDto, page: PageDto): String = page.url
+
+        override suspend fun filterOptions(sourceId: String): FilterOptionsDto = FilterOptionsDto()
+
+        override fun imageHttpClient(): OkHttpClient = OkHttpClient()
+
+        override fun close() = Unit
+    }
+
+    private class FakePrefs : SharedPreferences {
+        private val data = HashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = HashMap(data)
+
+        override fun getString(key: String, defValue: String?): String? = data[key] as? String ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String, defValue: Int): Int = data[key] as? Int ?: defValue
+
+        override fun getLong(key: String, defValue: Long): Long = data[key] as? Long ?: defValue
+
+        override fun getFloat(key: String, defValue: Float): Float = data[key] as? Float ?: defValue
+
+        override fun getBoolean(key: String, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+
+        override fun contains(key: String): Boolean = data.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = HashMap<String, Any?>()
+            private var clearRequested = false
+
+            override fun putString(key: String, value: String?): SharedPreferences.Editor = applyPut(key, value)
+
+            override fun putStringSet(key: String, values: MutableSet<String>?): SharedPreferences.Editor =
+                applyPut(key, values?.toSet())
+
+            override fun putInt(key: String, value: Int): SharedPreferences.Editor = applyPut(key, value)
+
+            override fun putLong(key: String, value: Long): SharedPreferences.Editor = applyPut(key, value)
+
+            override fun putFloat(key: String, value: Float): SharedPreferences.Editor = applyPut(key, value)
+
+            override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor = applyPut(key, value)
+
+            override fun remove(key: String): SharedPreferences.Editor = applyPut(key, null)
+
+            override fun clear(): SharedPreferences.Editor {
+                clearRequested = true
+                return this
+            }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearRequested) data.clear()
+                for ((key, value) in pending) {
+                    if (value == null) data.remove(key) else data[key] = value
+                }
+                pending.clear()
+                clearRequested = false
+            }
+
+            private fun applyPut(key: String, value: Any?): SharedPreferences.Editor {
+                pending[key] = value
+                return this
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+    }
+}

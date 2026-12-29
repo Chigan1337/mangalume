@@ -119,9 +119,40 @@ CREATE TABLE IF NOT EXISTS saved_searches (
 CREATE INDEX IF NOT EXISTS idx_saved_updated_at ON saved_searches(updated_at DESC);
 "#;
 
+/// v0.2.0: per-chapter read marks, library chapter snapshots and the update
+/// inbox. Append-only: never edit MIGRATION_1 or reorder entries.
+const MIGRATION_2: &str = r#"
+CREATE TABLE IF NOT EXISTS chapter_read (
+    title_key TEXT NOT NULL,
+    chapter_key TEXT NOT NULL,
+    read_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (title_key, chapter_key)
+);
+
+CREATE TABLE IF NOT EXISTS title_chapters (
+    title_key TEXT NOT NULL,
+    chapter_key TEXT NOT NULL,
+    title_json TEXT NOT NULL,
+    upload_date INTEGER NOT NULL DEFAULT 0,
+    number REAL NOT NULL DEFAULT 0,
+    snapshot_at INTEGER NOT NULL,
+    PRIMARY KEY (title_key, chapter_key)
+);
+CREATE INDEX IF NOT EXISTS idx_title_chapters_title ON title_chapters(title_key);
+
+CREATE TABLE IF NOT EXISTS update_inbox (
+    title_key TEXT NOT NULL,
+    chapter_key TEXT NOT NULL,
+    chapter_json TEXT NOT NULL,
+    detected_at INTEGER NOT NULL,
+    PRIMARY KEY (title_key, chapter_key)
+);
+CREATE INDEX IF NOT EXISTS idx_update_inbox_title ON update_inbox(title_key);
+"#;
+
 /// Append-only migration list: entry `i` upgrades `user_version` from `i` to
 /// `i + 1`. Never edit or reorder existing entries; only append new ones.
-const MIGRATIONS: &[&str] = &[MIGRATION_1];
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
 
 /// Open (creating parent directories when needed), configure and migrate the
 /// SQLite database.
@@ -203,12 +234,12 @@ fn clean_title(title: &TitleDto) -> TitleDto {
     clean
 }
 
-fn clean_title_json(title: &TitleDto) -> ApiResult<String> {
+pub(crate) fn clean_title_json(title: &TitleDto) -> ApiResult<String> {
     serde_json::to_string(&clean_title(title))
         .map_err(|e| format!("Ошибка сериализации TitleDto: {e}"))
 }
 
-fn parse_title_json(json: &str, context: &str) -> ApiResult<TitleDto> {
+pub(crate) fn parse_title_json(json: &str, context: &str) -> ApiResult<TitleDto> {
     serde_json::from_str(json)
         .map_err(|e| format!("Повреждённые данные TitleDto ({context}): {e}"))
 }

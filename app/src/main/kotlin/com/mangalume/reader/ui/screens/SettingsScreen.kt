@@ -24,16 +24,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -43,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,12 +62,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
+import com.mangalume.reader.BuildConfig
 import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.R
 import com.mangalume.reader.data.formatBytes
@@ -67,6 +80,13 @@ import com.mangalume.reader.enabledVisible
 import com.mangalume.reader.pinnedVisible
 import com.mangalume.reader.ui.components.MlTopHeader
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.update.UpdateInfo
+import com.mangalume.reader.update.UpdateManager
+import com.mangalume.reader.update.UpdateState
+import java.io.File
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
@@ -82,9 +102,93 @@ fun SettingsScreen(vm: AppViewModel) {
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
     var cacheEpoch by remember { mutableStateOf(0) }
 
+    // ------------------------------------------------------------- In-app updater
+    val context = LocalContext.current
+    val updateScope = rememberCoroutineScope()
+    val updateManager = remember(vm) {
+        UpdateManager(context.applicationContext, vm.container.facade.imageHttpClient(), vm.container.json)
+    }
+    var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
+    var installPermissionHint by remember { mutableStateOf(false) }
+
+    val runUpdateCheck: () -> Unit = {
+        updateScope.launch {
+            installPermissionHint = false
+            updateState = UpdateState.Checking
+            updateState = try {
+                updateManager.check()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                UpdateState.Error("Не удалось проверить обновления: ${t.message?.takeIf { it.isNotBlank() } ?: "неизвестная ошибка"}")
+            }
+        }
+    }
+
+    val installDownloaded: (UpdateInfo, File) -> Unit = { info, file ->
+        if (!updateManager.canInstallPackages()) {
+            updateManager.openInstallPermissionSettings()
+            installPermissionHint = true
+        } else {
+            try {
+                updateManager.install(file)
+                installPermissionHint = false
+            } catch (t: Throwable) {
+                updateState = UpdateState.Error(
+                    t.message?.takeIf { it.isNotBlank() } ?: "Не удалось запустить установщик обновления",
+                    info,
+                )
+            }
+        }
+    }
+
+    val downloadAndInstall: (UpdateInfo) -> Unit = { info ->
+        updateScope.launch {
+            installPermissionHint = false
+            updateState = UpdateState.Downloading(info, null)
+            try {
+                // UpdateManager reports progress on the main thread, so updating Compose state is safe.
+                val file = updateManager.download(info) { progress ->
+                    val current = updateState
+                    if (current is UpdateState.Downloading) {
+                        updateState = current.copy(progress = progress)
+                    }
+                }
+                if (file.isFile && file.length() > 0L) {
+                    updateState = UpdateState.Ready(info, file)
+                    installDownloaded(info, file)
+                } else {
+                    updateState = UpdateState.Error("Скачанный файл обновления повреждён. Попробуйте ещё раз.", info)
+                }
+            } catch (c: CancellationException) {
+                if (updateState is UpdateState.Downloading) updateState = UpdateState.Available(info)
+                throw c
+            } catch (t: Throwable) {
+                updateState = UpdateState.Error(
+                    t.message?.takeIf { it.isNotBlank() } ?: "Не удалось скачать обновление. Попробуйте ещё раз.",
+                    info,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(cacheEpoch) {
         cacheBytes = null
         cacheBytes = vm.imageCacheBytes()
+    }
+
+    // Silent auto-check on first composition.
+    LaunchedEffect(Unit) {
+        if (updateState is UpdateState.Idle) {
+            updateState = UpdateState.Checking
+            updateState = try {
+                updateManager.check()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                UpdateState.Error("Не удалось проверить обновления: ${t.message?.takeIf { it.isNotBlank() } ?: "неизвестная ошибка"}")
+            }
+        }
     }
 
     val adultSourceCount = remember(srcState) { srcState.sources.count { it.isAdult } }
@@ -116,6 +220,20 @@ fun SettingsScreen(vm: AppViewModel) {
                     subtitle = "Чистый чёрный фон для OLED-экранов. Интерфейс всегда тёмный.",
                     checked = amoled,
                     onCheckedChange = vm::setAmoled,
+                )
+            }
+        }
+
+        // -------------------------------------------------------- Updates
+        item(key = "settings_updates") {
+            SettingsSection(title = "Обновления", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                UpdaterCard(
+                    state = updateState,
+                    permissionHint = installPermissionHint,
+                    onCheck = runUpdateCheck,
+                    onDownload = downloadAndInstall,
+                    onInstall = { info, file -> installDownloaded(info, file) },
+                    onOpenRelease = { url -> updateManager.openReleasePage(url) },
                 )
             }
         }
@@ -228,7 +346,7 @@ fun SettingsScreen(vm: AppViewModel) {
                         }
                         Column(Modifier.padding(start = 12.dp)) {
                             Text("MangaLume", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
-                            Text("Версия 0.1.0", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Версия ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Spacer(Modifier.height(14.dp))
@@ -438,5 +556,268 @@ private fun AboutLine(text: String) {
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-app GitHub updater card
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun UpdaterCard(
+    state: UpdateState,
+    permissionHint: Boolean,
+    onCheck: () -> Unit,
+    onDownload: (UpdateInfo) -> Unit,
+    onInstall: (UpdateInfo, File) -> Unit,
+    onOpenRelease: (String) -> Unit,
+) {
+    val busy = state is UpdateState.Checking || state is UpdateState.Downloading
+    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SettingIcon(Icons.Rounded.SystemUpdate, Ml.Mint)
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(
+                    text = "Установлена версия ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Обновления загружаются с GitHub и устанавливаются через системный установщик.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        when (state) {
+            is UpdateState.Idle -> Unit
+            is UpdateState.Checking -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Проверяю GitHub…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            is UpdateState.UpToDate -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Ml.Mint, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "У вас последняя версия",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+            is UpdateState.Available -> {
+                val info = state.info
+                val sizeLine = if (info.sizeBytes > 0L) " · ${formatBytes(info.sizeBytes)}" else ""
+                Text(
+                    text = "Доступна версия ${info.version}$sizeLine",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Ml.Mint,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (info.notes.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = info.notes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = { onDownload(info) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Скачать и установить", style = MaterialTheme.typography.labelLarge)
+                }
+                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(44.dp)) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Открыть релиз")
+                }
+            }
+            is UpdateState.Downloading -> {
+                val progress = state.progress
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (progress != null) {
+                        "Скачивание ${(progress.coerceIn(0f, 1f) * 100f).roundToInt()}%"
+                    } else {
+                        "Скачивание…"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            is UpdateState.Ready -> {
+                val info = state.info
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.DownloadDone, contentDescription = null, tint = Ml.Mint, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Версия ${info.version} загружена · ${formatBytes(state.file.length())}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { onInstall(info, state.file) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Text("Установить", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(44.dp)) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Открыть релиз")
+                }
+            }
+            is UpdateState.Error -> {
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 1.dp).size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val info = state.info
+                if (info != null) {
+                    if (info.apkUrl.isNotBlank()) {
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { onDownload(info) },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(18.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Скачать и установить", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    if (info.notes.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = info.notes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onCheck,
+                        modifier = Modifier.height(48.dp),
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Повторить")
+                    }
+                    if (info != null) {
+                        Spacer(Modifier.width(4.dp))
+                        TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(48.dp)) {
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Открыть релиз")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (permissionHint) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Ml.Amber.copy(alpha = 0.14f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = Ml.Amber,
+                        modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Разрешите установку из этого приложения и нажмите «Установить».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Ml.AmberSoft,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = onCheck,
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(18.dp),
+        ) {
+            if (state is UpdateState.Checking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text("Проверить обновления", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        }
     }
 }

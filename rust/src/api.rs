@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::features;
 use crate::filter::{evaluate_item, resolve_filter};
 use crate::model::null_default;
 use crate::model::{ChapterDto, EvaluationDto, FilterDto, SavedSearchDto, TitleDto};
@@ -204,6 +205,86 @@ fn dispatch_with_conn(conn: &mut Connection, method: &str, params_json: &str) ->
             store::history_clear(conn)?;
             to_json(&AckData { ok: true })
         }
+        "read.set" => {
+            let p: ReadSetParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            require_non_empty(&p.chapter_key, "chapterKey")?;
+            features::read_set(conn, &p.title_key, &p.chapter_key, p.read, p.read_at)?;
+            to_json(&AckData { ok: true })
+        }
+        "read.list" => {
+            let p: ReadListParams = parse_params(params_json)?;
+            let items = features::read_list(conn, p.title_key.as_deref())?;
+            to_json(&ItemsData { items })
+        }
+        "read.markAll" => {
+            let p: ReadMarkAllParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            features::read_mark_all(conn, &p.title_key, &p.chapter_keys, p.read, p.read_at)?;
+            to_json(&AckData { ok: true })
+        }
+        "updates.sync" => {
+            let p: UpdatesSyncParams = parse_params(params_json)?;
+            require_non_empty(&p.title.key, "title.key")?;
+            let outcome = features::updates_sync(conn, &p.title, &p.chapters, p.baseline)?;
+            to_json(&outcome)
+        }
+        "updates.list" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let items = features::updates_list(conn)?;
+            to_json(&ItemsData { items })
+        }
+        "updates.ack" => {
+            let p: UpdatesAckParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            features::updates_ack(conn, &p.title_key, p.chapter_keys.as_deref())?;
+            to_json(&AckData { ok: true })
+        }
+        "catalog.alternatives" => {
+            let p: AlternativesParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            let items = features::catalog_alternatives(conn, &p.title_key, p.limit.unwrap_or(12))?;
+            to_json(&ItemsData { items })
+        }
+        "library.migrate" => {
+            let p: LibraryMigrateParams = parse_params(params_json)?;
+            require_non_empty(&p.from_key, "fromKey")?;
+            require_non_empty(&p.to_title.key, "toTitle.key")?;
+            let moved_history = features::library_migrate(
+                conn,
+                &p.from_key,
+                &p.to_title,
+                p.chapter.as_ref(),
+                p.page,
+                p.total_pages,
+                p.finished,
+            )?;
+            to_json(&MigrateData {
+                ok: true,
+                moved_history,
+            })
+        }
+        "catalog.similar" => {
+            let p: SimilarParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            let outcome = features::catalog_similar(conn, &p.title_key, p.limit.unwrap_or(12))?;
+            to_json(&outcome)
+        }
+        "backup.export" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let (data, exported_at) = features::backup_export(conn)?;
+            to_json(&BackupExportData { data, exported_at })
+        }
+        "backup.import" => {
+            let p: BackupImportParams = parse_params(params_json)?;
+            let outcome = features::backup_import(conn, &p.data)?;
+            to_json(&outcome)
+        }
+        "stats.overview" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let overview = features::stats_overview(conn)?;
+            to_json(&overview)
+        }
         "catalog.index" => {
             let p: CatalogIndexParams = parse_params(params_json)?;
             let indexed = store::index_titles(conn, &p.titles)?;
@@ -380,6 +461,101 @@ struct SavedSaveParams {
     filter: FilterDto,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ReadSetParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    chapter_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    read: bool,
+    #[serde(default)]
+    read_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ReadListParams {
+    #[serde(default)]
+    title_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ReadMarkAllParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    chapter_keys: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    read: bool,
+    #[serde(default)]
+    read_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct UpdatesSyncParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title: TitleDto,
+    #[serde(default, deserialize_with = "null_default")]
+    chapters: Vec<ChapterDto>,
+    #[serde(default, deserialize_with = "null_default")]
+    baseline: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct UpdatesAckParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default)]
+    chapter_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AlternativesParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LibraryMigrateParams {
+    #[serde(default, deserialize_with = "null_default")]
+    from_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    to_title: TitleDto,
+    #[serde(default)]
+    chapter: Option<ChapterDto>,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(default)]
+    total_pages: Option<i64>,
+    #[serde(default)]
+    finished: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SimilarParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct BackupImportParams {
+    #[serde(default, deserialize_with = "null_default")]
+    data: String,
+}
+
 // ---------------------------------------------------------------------------
 // Response payloads (field order matches docs/CONTRACTS.md)
 // ---------------------------------------------------------------------------
@@ -442,4 +618,18 @@ struct SearchData {
 #[derive(Serialize)]
 struct SavedItemData {
     item: SavedSearchDto,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrateData {
+    ok: bool,
+    moved_history: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupExportData {
+    data: String,
+    exported_at: i64,
 }

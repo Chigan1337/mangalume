@@ -369,7 +369,12 @@ fun FilterSheet(
                         shape = RoundedCornerShape(18.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp),
                     ) {
-                        Text("Применить", fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(
+                            text = if (!previewLoading && preview != null) "Применить · $preview" else "Применить",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

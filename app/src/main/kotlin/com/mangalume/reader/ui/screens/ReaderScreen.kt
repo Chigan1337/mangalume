@@ -13,9 +13,15 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -39,9 +45,9 @@ import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -54,21 +60,25 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,11 +87,21 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,16 +120,23 @@ import com.mangalume.reader.ReaderController
 import com.mangalume.reader.ReaderMode
 import com.mangalume.reader.ReaderUiState
 import com.mangalume.reader.ReadingDirection
+import com.mangalume.reader.data.ReaderColorMode
+import com.mangalume.reader.data.ReaderPrefKeys
 import com.mangalume.reader.data.chapterDisplayTitle
+import com.mangalume.reader.data.colorFilterFor
 import com.mangalume.reader.data.formatChapterNumber
 import com.mangalume.reader.data.formatDate
 import com.mangalume.reader.data.pluralChapters
+import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.LocalAppImageLoader
+import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -117,6 +144,9 @@ fun ReaderScreen(vm: AppViewModel, activity: ComponentActivity) {
     val state by vm.readerState.collectAsStateWithLifecycle()
     val controller = vm.reader
     val scope = rememberCoroutineScope()
+
+    // Preferences may have been changed in Settings since the last reader session.
+    LaunchedEffect(Unit) { controller.syncPrefs() }
 
     // Keep the screen on while reading. System bars are hidden only together with the chrome
     // (never on first entry), so Android's one-time full-screen tutorial never covers the page.
@@ -214,6 +244,12 @@ private fun ReaderStage(
         null
     }
 
+    // Shared zoom for the current page: 1x..4x, offsets clamped to the scaled bounds.
+    val zoom = remember { ZoomState() }
+    val pageColorFilter = remember(state.colorMode) { colorFilterFor(state.colorMode) }
+    var sheetOpen by remember { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+
     // Report the page under the reader's focus to the controller (progress + URL prefetch window).
     LaunchedEffect(pagerState, listState) {
         if (pagerState != null) {
@@ -226,34 +262,91 @@ private fun ReaderStage(
     }
 
     val currentPage = state.currentPage.coerceIn(0, lastIndex.coerceAtLeast(0))
-    val atEnd = currentPage >= lastIndex
-    var modeMenuOpen by remember { mutableStateOf(false) }
+    // Reset zoom whenever the visible page changes (page turn, chapter or mode change).
+    LaunchedEffect(currentPage, state.viewEpoch) { zoom.reset() }
 
-    Box(Modifier.fillMaxSize().background(Ml.ReaderBlack)) {
+    // Auto-hide chrome: 3 seconds without interaction while reading; suspended under sheets/overlays.
+    val autoHide = state.shouldAutoHideChrome
+    LaunchedEffect(state.toolbarVisible, state.currentPage, state.viewEpoch, autoHide, sheetOpen, state.chapterListVisible) {
+        if (state.toolbarVisible && autoHide && !sheetOpen && !state.chapterListVisible) {
+            delay(3000L)
+            controller.hideChrome()
+        }
+    }
+
+    // Hardware keys need window focus on the reader root; re-request it after overlays close.
+    LaunchedEffect(state.viewEpoch, state.mode, sheetOpen, state.chapterListVisible) {
+        if (!sheetOpen && !state.chapterListVisible) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    fun handleVolumeKey(event: KeyEvent): Boolean {
+        if (!state.volumeKeys) return false
+        val code = event.key
+        if (code != Key.VolumeDown && code != Key.VolumeUp) return false
+        if (event.type == KeyEventType.KeyUp) return true
+        if (event.type != KeyEventType.KeyDown) return false
+        if (event.nativeKeyEvent.repeatCount > 0) return true
+        if (pages.isEmpty()) return true
+        val forward = code == Key.VolumeDown
+        if (pagerState != null) {
+            val current = pagerState.currentPage.coerceIn(0, pages.lastIndex)
+            val target = (current + if (forward) 1 else -1).coerceIn(0, pages.lastIndex)
+            if (target != current) {
+                scope.launch { pagerState.animateScrollToPage(target) }
+            }
+        } else if (listState != null) {
+            val viewport = listState.layoutInfo.viewportSize.height
+            val distance = (if (viewport > 0) viewport.toFloat() else 1600f) * 0.85f
+            scope.launch {
+                listState.animateScrollBy(if (forward) distance else -distance)
+            }
+        }
+        return true
+    }
+
+    val atEnd = currentPage >= lastIndex
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Ml.ReaderBlack)
+            .focusRequester(focusRequester)
+            .onPreviewKeyEvent { event -> handleVolumeKey(event) }
+            .focusable()
+    ) {
         // Pages with tap zones: left / right thirds turn pages (mirrored for RTL), center toggles chrome.
+        // Double tap toggles 1x <-> 2.5x zoom around the screen center.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(state.mode, state.direction, pages.size) {
-                    detectTapGestures { offset ->
-                        val width = size.width.toFloat()
-                        val x = offset.x
-                        if (pagerState != null) {
-                            when {
-                                x < width / 3f -> {
-                                    val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
-                                    if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                .pointerInput(state.mode, state.direction, pages.size, state.viewEpoch) {
+                    detectTapGestures(
+                        onDoubleTap = { zoom.toggle() },
+                        onTap = { offset ->
+                            val width = size.width.toFloat()
+                            val x = offset.x
+                            if (zoom.scale > 1.5f) {
+                                // Zoomed in: page-turn zones are disabled, only the middle toggles chrome.
+                                if (x >= width / 3f && x <= width * 2f / 3f) controller.toggleChrome()
+                            } else if (pagerState != null) {
+                                when {
+                                    x < width / 3f -> {
+                                        val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
+                                        if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                                    }
+                                    x > width * 2f / 3f -> {
+                                        val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
+                                        if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
+                                    }
+                                    else -> controller.toggleChrome()
                                 }
-                                x > width * 2f / 3f -> {
-                                    val target = if (state.direction == ReadingDirection.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
-                                    if (target in pages.indices) scope.launch { pagerState.animateScrollToPage(target) }
-                                }
-                                else -> controller.toggleChrome()
+                            } else {
+                                controller.toggleChrome()
                             }
-                        } else {
-                            controller.toggleChrome()
-                        }
-                    }
+                        },
+                    )
                 }
         ) {
             when {
@@ -269,6 +362,8 @@ private fun ReaderStage(
                             view = pages.getOrNull(page) ?: PageState.Loading,
                             pageNumber = page + 1,
                             onRetry = { controller.retryPage(page) },
+                            zoom = zoom,
+                            colorFilter = pageColorFilter,
                         )
                     }
                 }
@@ -283,32 +378,57 @@ private fun ReaderStage(
                             view = pages.getOrNull(page) ?: PageState.Loading,
                             pageNumber = page + 1,
                             onRetry = { controller.retryPage(page) },
+                            zoom = zoom,
+                            colorFilter = pageColorFilter,
                         )
                     }
                 }
                 listState != null -> {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 64.dp),
+                    // Webtoon: zoom applies to the visible viewport (so content stays centered on what
+                    // the reader sees). Gesture scrolling pauses while zoomed; pan moves the zoomed page.
+                    val webtoonZoomed = zoom.zoomed
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zoomGestures(zoom)
+                            .graphicsLayer {
+                                scaleX = zoom.scale
+                                scaleY = zoom.scale
+                                translationX = zoom.offset.x
+                                translationY = zoom.offset.y
+                            }
                     ) {
-                        items(count = pages.size, key = { it }) { index ->
-                            WebtoonPage(
-                                view = pages.getOrNull(index) ?: PageState.Loading,
-                                pageNumber = index + 1,
-                                onRetry = { controller.retryPage(index) },
-                            )
-                        }
-                        item(key = "webtoon_end") {
-                            WebtoonEndCard(
-                                hasNext = state.hasNextChapter,
-                                onNext = { controller.nextChapter() },
-                                onExit = onExit,
-                            )
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 64.dp),
+                            userScrollEnabled = !webtoonZoomed,
+                        ) {
+                            items(count = pages.size, key = { it }) { index ->
+                                WebtoonPage(
+                                    view = pages.getOrNull(index) ?: PageState.Loading,
+                                    pageNumber = index + 1,
+                                    onRetry = { controller.retryPage(index) },
+                                    colorFilter = pageColorFilter,
+                                )
+                            }
+                            item(key = "webtoon_end") {
+                                WebtoonEndCard(
+                                    hasNext = state.hasNextChapter,
+                                    onNext = { controller.nextChapter() },
+                                    onExit = onExit,
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Brightness overlay: dims the page layer only, below the chrome and without intercepting touches.
+        val dimAlpha = ((1f - state.brightness) * 0.70f).coerceIn(0f, 0.70f)
+        if (dimAlpha > 0.001f) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimAlpha)))
         }
 
         // ------------------------------------------------------------ Top chrome
@@ -321,16 +441,8 @@ private fun ReaderStage(
             ReaderTopBar(
                 state = state,
                 onBack = onExit,
-                modeMenuOpen = modeMenuOpen,
-                onModeMenuChange = { modeMenuOpen = it },
-                onSelectMode = { mode, dir ->
-                    modeMenuOpen = false
-                    controller.setReadingMode(mode, dir)
-                },
-                onOpenChapters = {
-                    modeMenuOpen = false
-                    controller.toggleChapterList()
-                },
+                onOpenChapters = { controller.toggleChapterList() },
+                onOpenSettings = { sheetOpen = true },
             )
         }
 
@@ -373,6 +485,14 @@ private fun ReaderStage(
             }
         }
     }
+
+    if (sheetOpen) {
+        ReaderSettingsSheet(
+            state = state,
+            controller = controller,
+            onDismiss = { sheetOpen = false },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,10 +503,8 @@ private fun ReaderStage(
 private fun ReaderTopBar(
     state: ReaderUiState,
     onBack: () -> Unit,
-    modeMenuOpen: Boolean,
-    onModeMenuChange: (Boolean) -> Unit,
-    onSelectMode: (ReaderMode, ReadingDirection?) -> Unit,
     onOpenChapters: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -439,78 +557,196 @@ private fun ReaderTopBar(
                 size = 42.dp,
             )
             Spacer(Modifier.width(4.dp))
-            Box {
-                CircleIconButton(
-                    icon = Icons.Rounded.Tune,
-                    contentDescription = "Режим чтения",
-                    onClick = { onModeMenuChange(true) },
-                    containerColor = Color.White.copy(alpha = 0.12f),
-                    tint = Color.White,
-                    size = 42.dp,
+            CircleIconButton(
+                icon = Icons.Rounded.Tune,
+                contentDescription = "Настройки чтения",
+                onClick = onOpenSettings,
+                containerColor = Color.White.copy(alpha = 0.12f),
+                tint = Color.White,
+                size = 42.dp,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader settings sheet
+// ---------------------------------------------------------------------------
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderSettingsSheet(
+    state: ReaderUiState,
+    controller: ReaderController,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Настройки чтения",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
                 )
-                DropdownMenu(
-                    expanded = modeMenuOpen,
-                    onDismissRequest = { onModeMenuChange(false) },
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    val paged = state.mode == ReaderMode.PAGED
-                    ModeMenuItem(
-                        title = "Страницы →",
-                        subtitle = "Слева направо",
-                        selected = paged && state.direction == ReadingDirection.LTR,
-                        onClick = { onSelectMode(ReaderMode.PAGED, ReadingDirection.LTR) },
-                    )
-                    ModeMenuItem(
-                        title = "Страницы ←",
-                        subtitle = "Справа налево (манга)",
-                        selected = paged && state.direction == ReadingDirection.RTL,
-                        onClick = { onSelectMode(ReaderMode.PAGED, ReadingDirection.RTL) },
-                    )
-                    ModeMenuItem(
-                        title = "Вертикально",
-                        subtitle = "По одной странице",
-                        selected = state.mode == ReaderMode.VERTICAL,
-                        onClick = { onSelectMode(ReaderMode.VERTICAL, null) },
-                    )
-                    ModeMenuItem(
-                        title = "Вебтун",
-                        subtitle = "Непрерывная лента",
-                        selected = state.mode == ReaderMode.WEBTOON,
-                        onClick = { onSelectMode(ReaderMode.WEBTOON, null) },
-                    )
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("Список глав") },
-                        onClick = onOpenChapters,
-                        leadingIcon = { Icon(Icons.Rounded.MenuBook, contentDescription = null) },
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
+            Spacer(Modifier.height(16.dp))
+
+            // Brightness
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Яркость",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${(state.brightness * 100f).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Slider(
+                value = state.brightness.coerceIn(ReaderPrefKeys.BRIGHTNESS_MIN, 1f),
+                onValueChange = { controller.setBrightness(it) },
+                valueRange = ReaderPrefKeys.BRIGHTNESS_MIN..1f,
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Цвет страниц",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            ChipFlow {
+                ReaderColorMode.entries.forEach { mode ->
+                    ReaderChoiceChip(
+                        label = mode.label,
+                        selected = state.colorMode == mode,
+                        onClick = { controller.setColorMode(mode) },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "Режим чтения",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            ChipFlow {
+                ReaderChoiceChip(
+                    label = "Постранично LTR",
+                    selected = state.mode == ReaderMode.PAGED && state.direction == ReadingDirection.LTR,
+                    onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.LTR) },
+                )
+                ReaderChoiceChip(
+                    label = "Постранично RTL",
+                    selected = state.mode == ReaderMode.PAGED && state.direction == ReadingDirection.RTL,
+                    onClick = { controller.setReadingMode(ReaderMode.PAGED, ReadingDirection.RTL) },
+                )
+                ReaderChoiceChip(
+                    label = "Вертикально",
+                    selected = state.mode == ReaderMode.VERTICAL,
+                    onClick = { controller.setReadingMode(ReaderMode.VERTICAL, null) },
+                )
+                ReaderChoiceChip(
+                    label = "Вебтун",
+                    selected = state.mode == ReaderMode.WEBTOON,
+                    onClick = { controller.setReadingMode(ReaderMode.WEBTOON, null) },
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            ReaderSwitchRow(
+                title = "Кнопки громкости",
+                subtitle = "Громкость вниз — следующая страница, вверх — предыдущая",
+                checked = state.volumeKeys,
+                onCheckedChange = { controller.setVolumeKeys(it) },
+            )
+            ReaderSwitchRow(
+                title = "Автоскрытие интерфейса",
+                subtitle = "Скрывать панели через 3 секунды и при перелистывании",
+                checked = state.autoHideChrome && !state.keepChrome,
+                onCheckedChange = { enabled ->
+                    controller.setAutoHideChrome(enabled)
+                    if (enabled) controller.setKeepChrome(false)
+                },
+            )
+            ReaderSwitchRow(
+                title = "Не скрывать интерфейс",
+                subtitle = "Оставлять панели на экране во время чтения",
+                checked = state.keepChrome,
+                onCheckedChange = { controller.setKeepChrome(it) },
+            )
         }
     }
 }
 
 @Composable
-private fun ModeMenuItem(
+private fun ReaderChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Pill(
+        text = label,
+        onClick = onClick,
+        containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        borderColor = if (selected) MaterialTheme.colorScheme.primary else null,
+        textStyle = MaterialTheme.typography.labelMedium,
+    )
+}
+
+@Composable
+private fun ReaderSwitchRow(
     title: String,
     subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
 ) {
-    val trailing: (@Composable () -> Unit)? = if (selected) {
-        { Icon(Icons.Rounded.Check, contentDescription = "Выбрано", tint = MaterialTheme.colorScheme.primary) }
-    } else {
-        null
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
-    DropdownMenuItem(
-        text = {
-            Column {
-                Text(title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        },
-        onClick = onClick,
-        trailingIcon = trailing,
-    )
 }
 
 @Composable
@@ -698,11 +934,112 @@ private fun WebtoonEndCard(hasNext: Boolean, onNext: () -> Unit, onExit: () -> U
 }
 
 // ---------------------------------------------------------------------------
+// Zoom
+// ---------------------------------------------------------------------------
+
+@Stable
+private class ZoomState {
+    var scale by mutableFloatStateOf(1f)
+    var offset by mutableStateOf(Offset.Zero)
+
+    /** Only flips when crossing the zoomed threshold, so page composables don't recompose per frame. */
+    val zoomed: Boolean by derivedStateOf { scale > 1.01f }
+
+    fun reset() {
+        scale = 1f
+        offset = Offset.Zero
+    }
+
+    fun toggle() {
+        if (scale > 1.05f) {
+            reset()
+        } else {
+            scale = 2.5f
+            offset = Offset.Zero
+        }
+    }
+}
+
+/**
+ * Pinch-to-zoom + pan that cooperates with surrounding scrollables: at 1x a single-finger drag is
+ * left unconsumed so pagers/lists keep scrolling; once zoomed (or when a pinch starts) the gesture
+ * is consumed and pans the scaled image inside its bounds.
+ */
+private fun Modifier.zoomGestures(zoom: ZoomState): Modifier = pointerInput(zoom) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var handling = zoom.scale > 1.01f
+        var finished = false
+        while (!finished) {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.count { it.pressed }
+            if (pressed == 0) {
+                finished = true
+                continue
+            }
+            val zoomChange = event.calculateZoom()
+            val panChange = event.calculatePan()
+            // A pinch always wins over surrounding scrollables so zoom can start from 1x.
+            if (!handling && pressed > 1 && abs(1f - zoomChange) > 0.001f) {
+                handling = true
+            }
+            if (!handling && event.changes.any { it.isConsumed }) {
+                // A surrounding pager/list claimed this single-finger gesture before zoom started.
+                finished = true
+                continue
+            }
+            if (handling) {
+                val newScale = (zoom.scale * zoomChange).coerceIn(1f, 4f)
+                val maxX = size.width * (newScale - 1f) / 2f
+                val maxY = size.height * (newScale - 1f) / 2f
+                zoom.scale = newScale
+                if (newScale <= 1.001f) {
+                    zoom.offset = Offset.Zero
+                } else {
+                    zoom.offset = Offset(
+                        x = (zoom.offset.x + panChange.x).coerceIn(-maxX, maxX),
+                        y = (zoom.offset.y + panChange.y).coerceIn(-maxY, maxY),
+                    )
+                }
+                event.changes.forEach { change -> if (change.position != change.previousPosition) change.consume() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomablePageBox(
+    zoom: ZoomState,
+    modifier: Modifier = Modifier,
+    contentAlignment: Alignment = Alignment.Center,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .zoomGestures(zoom)
+            .graphicsLayer {
+                scaleX = zoom.scale
+                scaleY = zoom.scale
+                translationX = zoom.offset.x
+                translationY = zoom.offset.y
+            },
+        contentAlignment = contentAlignment,
+        content = content,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Pages
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun PagedViewerPage(view: PageState, pageNumber: Int, onRetry: () -> Unit) {
+private fun PagedViewerPage(
+    view: PageState,
+    pageNumber: Int,
+    onRetry: () -> Unit,
+    zoom: ZoomState,
+    colorFilter: ColorFilter?,
+) {
     Box(
         modifier = Modifier.fillMaxSize().background(Ml.ReaderBlack),
         contentAlignment = Alignment.Center,
@@ -722,6 +1059,8 @@ private fun PagedViewerPage(view: PageState, pageNumber: Int, onRetry: () -> Uni
             is PageState.Ready -> PagedReaderImage(
                 view = view,
                 onRetry = onRetry,
+                zoom = zoom,
+                colorFilter = colorFilter,
             )
         }
     }
@@ -730,12 +1069,14 @@ private fun PagedViewerPage(view: PageState, pageNumber: Int, onRetry: () -> Uni
 /**
  * Paged image with aspect-aware fitting: regular pages are fitted to the screen, while very tall
  * strips (common in webtoons published as "manga") switch to fit-width and scroll vertically
- * instead of shrinking into an unreadable thumbnail.
+ * instead of shrinking into an unreadable thumbnail. Both support pinch/double-tap zoom.
  */
 @Composable
 private fun PagedReaderImage(
     view: PageState.Ready,
     onRetry: () -> Unit,
+    zoom: ZoomState,
+    colorFilter: ColorFilter?,
 ) {
     val context = LocalPlatformContext.current
     val loader = LocalAppImageLoader.current
@@ -752,6 +1093,7 @@ private fun PagedReaderImage(
     }
     val tall = ratio?.let { it > 0f && it < 0.62f } == true
     val scroll = rememberScrollState()
+    val zoomedIn = zoom.zoomed
     Box(Modifier.fillMaxSize().background(Ml.ReaderBlack), contentAlignment = Alignment.Center) {
         when {
             model == null -> Text(
@@ -768,8 +1110,9 @@ private fun PagedReaderImage(
                 },
                 modifier = Modifier.fillMaxWidth().padding(24.dp),
             )
-            tall -> Box(
-                modifier = Modifier.fillMaxSize().verticalScroll(scroll),
+            tall -> ZoomablePageBox(
+                zoom = zoom,
+                modifier = Modifier.fillMaxSize().verticalScroll(scroll, enabled = !zoomedIn),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 AsyncImage(
@@ -777,30 +1120,42 @@ private fun PagedReaderImage(
                     contentDescription = "Страница",
                     imageLoader = loader,
                     contentScale = ContentScale.FillWidth,
+                    colorFilter = colorFilter,
                     modifier = Modifier.fillMaxWidth().aspectRatio(ratio ?: 0.5f),
                     onError = { failed = true },
                 )
             }
-            else -> AsyncImage(
-                model = model,
-                contentDescription = "Страница",
-                imageLoader = loader,
-                contentScale = ContentScale.Fit,
+            else -> ZoomablePageBox(
+                zoom = zoom,
                 modifier = Modifier.fillMaxSize(),
-                onSuccess = { success ->
-                    val size = success.painter.intrinsicSize
-                    if (size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
-                        ratio = size.width / size.height
-                    }
-                },
-                onError = { failed = true },
-            )
+            ) {
+                AsyncImage(
+                    model = model,
+                    contentDescription = "Страница",
+                    imageLoader = loader,
+                    contentScale = ContentScale.Fit,
+                    colorFilter = colorFilter,
+                    modifier = Modifier.fillMaxSize(),
+                    onSuccess = { success ->
+                        val size = success.painter.intrinsicSize
+                        if (size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
+                            ratio = size.width / size.height
+                        }
+                    },
+                    onError = { failed = true },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun WebtoonPage(view: PageState, pageNumber: Int, onRetry: () -> Unit) {
+private fun WebtoonPage(
+    view: PageState,
+    pageNumber: Int,
+    onRetry: () -> Unit,
+    colorFilter: ColorFilter?,
+) {
     when (view) {
         PageState.Loading -> Box(
             modifier = Modifier.fillMaxWidth().aspectRatio(0.68f).background(Color(0xFF0B0A12)),
@@ -832,6 +1187,7 @@ private fun WebtoonPage(view: PageState, pageNumber: Int, onRetry: () -> Unit) {
             contentScale = ContentScale.FillWidth,
             webtoon = true,
             onRetry = onRetry,
+            colorFilter = colorFilter,
         )
     }
 }
@@ -843,6 +1199,7 @@ private fun ReaderImage(
     webtoon: Boolean,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit,
+    colorFilter: ColorFilter?,
 ) {
     val context = LocalPlatformContext.current
     val loader = LocalAppImageLoader.current
@@ -892,6 +1249,7 @@ private fun ReaderImage(
                 contentDescription = "Страница",
                 imageLoader = loader,
                 contentScale = contentScale,
+                colorFilter = colorFilter,
                 modifier = imageModifier,
                 onSuccess = { success ->
                     if (webtoon) {

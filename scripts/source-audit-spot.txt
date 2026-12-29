@@ -1,0 +1,20 @@
+# Sources re-probed by SourceAuditTest.auditSpotCheck (one parser id per line).
+# Used to retest flaky sources without running the full catalogue audit.
+MANGADEX
+COMICK_FUN
+MANGAPILL
+FLAMECOMICS
+TOONILY
+XBATCAT
+HMANGABAT
+ASURASCANS
+MANGAPLUSPARSER_EN
+MANGADOTNET
+SEIMANGA
+READMANGA_RU
+REMANGA
+MANGABUFF
+SELFMANGA
+MANGACHAN
+MANGALIB
+HENCHAN

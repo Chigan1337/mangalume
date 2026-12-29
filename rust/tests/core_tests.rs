@@ -108,7 +108,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 1, "expected migration 1 to be applied");
+        assert_eq!(version, 2, "expected migrations 1 and 2 to be applied");
         let schema_objects = |kind_filter: &str| -> Vec<String> {
             let sql = format!("SELECT name FROM sqlite_master WHERE type IN ({kind_filter})");
             let mut stmt = conn.prepare(&sql).unwrap();
@@ -151,7 +151,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
     params["dbPath"] = json!(t.db_path);
     let conn = rusqlite::Connection::open(&t.db_path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 }
 
 #[test]

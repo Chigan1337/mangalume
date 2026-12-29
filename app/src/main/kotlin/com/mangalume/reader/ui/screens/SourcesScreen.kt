@@ -6,6 +6,7 @@ import com.mangalume.reader.visibleSources
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,12 +21,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Hub
@@ -34,6 +37,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -60,9 +64,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
+import com.mangalume.reader.SELECTABLE_LANGUAGES
 import com.mangalume.reader.data.contentTypeLabel
-import com.mangalume.reader.enabledVisible
-import com.mangalume.reader.pinnedVisible
+import com.mangalume.reader.languageCode
+import com.mangalume.reader.languageLabel
 import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.EmptyState
@@ -74,34 +79,74 @@ import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
 import java.util.Locale
 
+private const val SOURCE_TAB_ALL = 0
+private const val SOURCE_TAB_ENABLED = 1
+private const val SOURCE_TAB_PINNED = 2
+
+/** Human-readable source title; never repeats the parser id as the main label when a title exists. */
+private fun sourceDisplayTitle(source: SourceDto): String =
+    source.title.trim().ifBlank { source.name.trim().ifBlank { source.id } }
+
 @Composable
 fun SourcesScreen(vm: AppViewModel) {
     val state by vm.sourcesState.collectAsStateWithLifecycle()
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
+    val activeLanguage by vm.languageFilter.collectAsStateWithLifecycle()
     var search by rememberSaveable { mutableStateOf("") }
+    var tab by rememberSaveable { mutableStateOf(SOURCE_TAB_ALL) }
+    var confirmDisableAll by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val focusManager = LocalFocusManager.current
 
-    val visible = remember(state, adult) { state.visibleSources(adult) }
-    val enabledCount = remember(state, adult) { state.enabledVisible(adult).size }
-    val pinnedCount = remember(state, adult) { state.pinnedVisible(adult).size }
-    val filtered = remember(visible, search) {
+    val allVisible = remember(state, adult) { state.visibleSources(adult) }
+    val languages = remember(allVisible) {
+        SELECTABLE_LANGUAGES.filter { code -> allVisible.any { it.languageCode() == code } }
+    }
+    val visible = remember(allVisible, activeLanguage) {
+        if (activeLanguage == null) allVisible else allVisible.filter { it.languageCode() == activeLanguage }
+    }
+    val enabledCount = remember(visible, state.enabledIds) { visible.count { it.id in state.enabledIds } }
+    val pinnedCount = remember(visible, state.enabledIds, state.pinnedIds) {
+        visible.count { it.id in state.pinnedIds && it.id in state.enabledIds }
+    }
+    val totalEnabledCount = remember(allVisible, state.enabledIds) { allVisible.count { it.id in state.enabledIds } }
+    val totalPinnedCount = remember(allVisible, state.enabledIds, state.pinnedIds) {
+        allVisible.count { it.id in state.pinnedIds && it.id in state.enabledIds }
+    }
+    val filtered = remember(visible, search, tab, state.enabledIds, state.pinnedIds) {
         val q = search.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty()) visible
-        else visible.filter { s ->
-            s.name.lowercase(Locale.ROOT).contains(q) ||
-                s.title.lowercase(Locale.ROOT).contains(q) ||
-                s.id.lowercase(Locale.ROOT).contains(q) ||
-                s.locale.lowercase(Locale.ROOT).contains(q) ||
-                s.contentType.lowercase(Locale.ROOT).contains(q)
+        val searched = if (q.isEmpty()) {
+            visible
+        } else {
+            visible.filter { s ->
+                s.name.lowercase(Locale.ROOT).contains(q) ||
+                    s.title.lowercase(Locale.ROOT).contains(q) ||
+                    s.id.lowercase(Locale.ROOT).contains(q) ||
+                    s.locale.lowercase(Locale.ROOT).contains(q) ||
+                    s.contentType.lowercase(Locale.ROOT).contains(q)
+            }
         }
+        val byTab = when (tab) {
+            SOURCE_TAB_ENABLED -> searched.filter { it.id in state.enabledIds }
+            SOURCE_TAB_PINNED -> searched.filter { it.id in state.pinnedIds && it.id in state.enabledIds }
+            else -> searched
+        }
+        // Useful sources first: pinned, then enabled, then the rest — stable alphabetically by title.
+        byTab.sortedWith(
+            compareBy<SourceDto> { if (it.id in state.pinnedIds) 0 else 1 }
+                .thenBy { if (it.id in state.enabledIds) 0 else 1 }
+                .thenBy { sourceDisplayTitle(it).lowercase(Locale.ROOT) }
+                .thenBy { it.id.lowercase(Locale.ROOT) }
+        )
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         MlTopHeader(
             title = "Источники",
             subtitle = when {
-                state.loaded -> "$enabledCount включено · $pinnedCount закреплено"
+                state.loaded && activeLanguage != null ->
+                    "$totalEnabledCount включено · ${languageLabel(activeLanguage ?: "")}: $enabledCount из ${visible.size}"
+                state.loaded -> "$totalEnabledCount включено · $totalPinnedCount закреплено"
                 state.loading -> "Загружаю каталог парсеров…"
                 else -> "Каталог источников недоступен"
             },
@@ -187,6 +232,58 @@ fun SourcesScreen(vm: AppViewModel) {
                     },
                 )
 
+                // Language filter: scopes the list and the "enable all" action below
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SourceTabChip(
+                        label = "Все языки",
+                        selected = activeLanguage == null,
+                        onClick = { vm.setLanguageFilter(null) },
+                    )
+                    languages.forEach { code ->
+                        val count = remember(allVisible, code) { allVisible.count { it.languageCode() == code } }
+                        SourceTabChip(
+                            label = "${languageLabel(code)} ($count)",
+                            selected = activeLanguage == code,
+                            onClick = { vm.setLanguageFilter(code) },
+                        )
+                    }
+                }
+
+                // Filter tabs: counts follow the visible (18+-filtered and language-filtered) list
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SourceTabChip(
+                        label = "Все (${visible.size})",
+                        selected = tab == SOURCE_TAB_ALL,
+                        onClick = { tab = SOURCE_TAB_ALL },
+                    )
+                    SourceTabChip(
+                        label = "Включённые ($enabledCount)",
+                        selected = tab == SOURCE_TAB_ENABLED,
+                        onClick = { tab = SOURCE_TAB_ENABLED },
+                    )
+                    SourceTabChip(
+                        label = "Закреплённые ($pinnedCount)",
+                        selected = tab == SOURCE_TAB_PINNED,
+                        onClick = { tab = SOURCE_TAB_PINNED },
+                    )
+                }
+
                 // Bulk actions
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 10.dp),
@@ -194,11 +291,14 @@ fun SourcesScreen(vm: AppViewModel) {
                 ) {
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                         Pill(
-                            text = "Включить все",
+                            text = if (activeLanguage != null) "Включить: ${languageLabel(activeLanguage ?: "")}" else "Включить все",
                             leadingIcon = Icons.Rounded.CheckCircle,
                             containerColor = MaterialTheme.colorScheme.primaryContainer,
                             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            onClick = vm::enableAllSources,
+                            onClick = {
+                                val lang = activeLanguage
+                                if (lang != null) vm.enableLanguage(lang) else vm.enableAllSources()
+                            },
                             textStyle = MaterialTheme.typography.labelLarge,
                         )
                     }
@@ -208,7 +308,7 @@ fun SourcesScreen(vm: AppViewModel) {
                             leadingIcon = Icons.Rounded.Close,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MaterialTheme.colorScheme.onSurface,
-                            onClick = vm::disableAllSources,
+                            onClick = { confirmDisableAll = true },
                             textStyle = MaterialTheme.typography.labelLarge,
                         )
                     }
@@ -259,13 +359,35 @@ fun SourcesScreen(vm: AppViewModel) {
                         }
                     }
                     if (filtered.isEmpty() && state.sources.isNotEmpty()) {
+                        val hasSearch = search.isNotBlank()
+                        val canReset = hasSearch || tab != SOURCE_TAB_ALL || activeLanguage != null
                         item(key = "sources_no_match") {
                             EmptyState(
                                 icon = Icons.Rounded.SearchOff,
                                 title = "Ничего не найдено",
-                                message = "По запросу «${search.trim()}» источников нет. Измените запрос или сбросьте поиск.",
-                                actionLabel = "Сбросить поиск",
-                                onAction = { search = "" },
+                                message = when {
+                                    hasSearch && tab == SOURCE_TAB_ENABLED ->
+                                        "По запросу «${search.trim()}» нет включённых источников. Измените запрос или сбросьте фильтры."
+                                    hasSearch && tab == SOURCE_TAB_PINNED ->
+                                        "По запросу «${search.trim()}» нет закреплённых источников. Измените запрос или сбросьте фильтры."
+                                    hasSearch ->
+                                        "По запросу «${search.trim()}» источников нет. Измените запрос или сбросьте поиск."
+                                    tab == SOURCE_TAB_ENABLED ->
+                                        "Нет включённых источников. Включите нужные переключателем или нажмите «Включить все»."
+                                    tab == SOURCE_TAB_PINNED ->
+                                        "Нет закреплённых источников. Закрепите нужные звёздочкой — они будут первыми в списке и в быстром поиске."
+                                    else -> "В этой категории пока пусто."
+                                },
+                                actionLabel = if (canReset) "Сбросить фильтры" else null,
+                                onAction = if (canReset) {
+                                    {
+                                        search = ""
+                                        tab = SOURCE_TAB_ALL
+                                        vm.setLanguageFilter(null)
+                                    }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
@@ -305,6 +427,51 @@ fun SourcesScreen(vm: AppViewModel) {
             }
         }
     }
+
+    if (confirmDisableAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDisableAll = false },
+            title = { Text("Выключить все источники?") },
+            text = {
+                Text(
+                    "Все источники будут выключены, а закрепления сброшены. " +
+                        "Поиск и обновления не будут работать, пока вы снова не включите источники."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDisableAll = false
+                        vm.disableAllSources()
+                    }
+                ) {
+                    Text("Выключить", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisableAll = false }) { Text("Отмена") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(28.dp),
+        )
+    }
+}
+
+@Composable
+private fun SourceTabChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Pill(
+        text = label,
+        containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        borderColor = if (selected) null else MaterialTheme.colorScheme.outlineVariant,
+        leadingIcon = if (selected) Icons.Rounded.Check else null,
+        onClick = onClick,
+        textStyle = MaterialTheme.typography.labelMedium,
+    )
 }
 
 @Composable
@@ -315,6 +482,7 @@ private fun SourceRow(
     onEnabledChange: (Boolean) -> Unit,
     onPinToggle: () -> Unit,
 ) {
+    val title = sourceDisplayTitle(source)
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -325,7 +493,7 @@ private fun SourceRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MonogramAvatar(
-                text = source.name.ifBlank { source.title },
+                text = title,
                 seed = source.id,
                 modifier = Modifier.size(46.dp),
                 shape = RoundedCornerShape(15.dp),
@@ -334,7 +502,7 @@ private fun SourceRow(
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = source.name.ifBlank { source.title },
+                        text = title,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,

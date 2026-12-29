@@ -10,20 +10,26 @@ import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.QuickFilter
 import com.mangalume.reader.data.SavedSearchDto
 import com.mangalume.reader.data.TagInfo
+import com.mangalume.reader.data.UpdatesInboxItem
 import com.mangalume.reader.data.chapterDisplayTitle
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.mergeTitle
+import com.mangalume.reader.data.normalizeTag
 import com.mangalume.reader.data.readingOrderChapters
 import com.mangalume.reader.data.sanitized
+import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.toggleQuick
 import com.mangalume.reader.sources.ChapterDto
+import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.sources.SourcesFacade
 import com.mangalume.reader.sources.TitleDto
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -66,6 +72,13 @@ data class TitleUiState(
     val detailsError: String? = null,
     val chaptersError: String? = null,
     val loadedOnce: Boolean = false,
+    val readChapterKeys: Set<String> = emptySet(),
+    val similar: List<TitleDto> = emptyList(),
+    val similarLoading: Boolean = false,
+    val alternatives: List<TitleDto> = emptyList(),
+    val alternativesLoading: Boolean = false,
+    val alternativesSearched: Boolean = false,
+    val migratingKey: String? = null,
 )
 
 enum class UpdateSourceStatus { QUEUED, LOADING, DONE, EMPTY, ERROR }
@@ -87,6 +100,11 @@ data class UpdatesState(
     val error: String? = null,
     val loadedAt: Long = 0L,
     val signature: String = "",
+    val inbox: List<UpdatesInboxItem> = emptyList(),
+    val inboxLoading: Boolean = false,
+    val inboxError: String? = null,
+    val inboxChecked: Int = 0,
+    val inboxTotal: Int = 0,
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -105,6 +123,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val adultEnabled: StateFlow<Boolean> = sources.adultEnabled
     val defaultScopeAll: StateFlow<Boolean> = sources.defaultScopeAll
     val sourcesState: StateFlow<SourcesUiState> = sources.state
+    val languageFilter: StateFlow<String?> = sources.languageFilter
 
     // ------------------------------------------------------------ navigation
     val backStack = MutableStateFlow<List<Screen>>(listOf(Screen.Tab(MainTab.LIBRARY)))
@@ -157,6 +176,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private var titleJob: Job? = null
     private var updatesJob: Job? = null
+    private var inboxJob: Job? = null
     private var progressErrorShown = false
 
     init {
@@ -254,9 +274,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addToLibrary(title: TitleDto, silent: Boolean = false) {
         library.value = listOf(title) + library.value.filter { it.key != title.key }
+        updates.update { it.copy(signature = "") }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.libraryAdd(title) }
+                indexTitlesQuietly(title)
                 if (!silent) emit("Добавлено в библиотеку")
             } catch (c: CancellationException) {
                 throw c
@@ -270,6 +292,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun removeFromLibrary(title: TitleDto, offerUndo: Boolean = true) {
         val prev = library.value
         library.value = prev.filter { it.key != title.key }
+        updates.update { it.copy(signature = "") }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.libraryRemove(title.key) }
@@ -282,6 +305,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 library.value = prev
                 emit("Не удалось удалить: ${t.friendlyMessage()}")
             }
+        }
+    }
+
+    /** Best-effort catalog index upsert; never lets indexing failures break user flows. */
+    private suspend fun indexTitlesQuietly(vararg titles: TitleDto) {
+        val clean = titles.filter { it.key.isNotBlank() }
+        if (clean.isEmpty()) return
+        try {
+            withContext(Dispatchers.IO) { core.catalogIndex(clean) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
         }
     }
 
@@ -317,6 +352,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             updatedAt = now,
         )
         history.value = listOf(entry) + history.value.filter { it.title.key != title.key }
+        if (finished) {
+            // Reaching the last page persists the read mark immediately (optimistic UI below).
+            titleState.update { st ->
+                if (st.key == title.key) st.copy(readChapterKeys = st.readChapterKeys + chapter.key) else st
+            }
+        }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.historyUpdate(title, chapter, page, totalPages, finished, now) }
@@ -327,6 +368,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (!progressErrorShown) {
                     progressErrorShown = true
                     emit("Не удалось сохранить прогресс: ${t.friendlyMessage()}")
+                }
+            }
+            if (finished) {
+                try {
+                    withContext(Dispatchers.IO) { core.readSet(title.key, chapter.key, true) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -525,6 +574,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onSourcesChanged()
     }
 
+    /** Filters the Sources screen and scopes "Включить все" to a single language; null = all languages. */
+    fun setLanguageFilter(code: String?) {
+        sources.setLanguageFilter(code)
+    }
+
+    /** Selects a language, enables all its sources and pins verified defaults for it. */
+    fun enableLanguage(code: String) {
+        sources.enableLanguage(code)
+        onSourcesChanged()
+    }
+
     fun disableAllSources() {
         sources.disableAll()
         onSourcesChanged()
@@ -561,12 +621,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!enabled) {
             // Stop any in-flight feed that could still publish adult titles, and leave adult-only screens.
             updatesJob?.cancel()
+            inboxJob?.cancel()
             val top = backStack.value.lastOrNull()
             val adultDetailOpen = (top is Screen.Title && (top.title.isAdultContent() || titleState.value.title?.isAdultContent() == true)) ||
                 (top is Screen.Reader && titleState.value.title?.isAdultContent() == true)
             if (adultDetailOpen) {
                 backStack.value = listOf(Screen.Tab(MainTab.LIBRARY))
                 titleState.value = TitleUiState()
+            } else {
+                titleState.update { st ->
+                    st.copy(
+                        similar = st.similar.filter { !it.isAdultContent() && !sources.isAdultSource(it.sourceId) },
+                        alternatives = st.alternatives.filter { !it.isAdultContent() && !sources.isAdultSource(it.sourceId) },
+                    )
+                }
             }
             container.clearImageCache()
         }
@@ -579,6 +647,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 errorCount = 0,
                 signature = "",
                 loadedAt = 0L,
+                inbox = filterInboxItems(st.inbox, adult = false),
+                inboxLoading = false,
+                inboxError = null,
+                inboxChecked = 0,
+                inboxTotal = 0,
             )
         }
         emit(if (enabled) "Источники 18+ включены" else "Контент 18+ скрыт")
@@ -593,7 +666,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val pinned = visible.filter { it.id in s.pinnedIds }
         val rest = visible.filter { it.id !in s.pinnedIds }
         val selected = (pinned + rest).take(MAX_UPDATE_SOURCES)
-        val sig = selected.joinToString("|") { it.id } + "#" + adult + "#" + s.sources.size
+        // Library keys are part of the signature so adding/removing a title triggers a fresh inbox check.
+        val librarySig = library.value.joinToString(",") { it.key }
+        val sig = selected.joinToString("|") { it.id } + "#" + adult + "#" + s.sources.size + "#" + librarySig
         return selected to sig
     }
 
@@ -611,9 +686,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadUpdates() {
         updatesJob?.cancel()
+        inboxJob?.cancel()
         updatesJob = viewModelScope.launch {
             withTimeoutOrNull(15_000L) { sources.state.first { it.loaded || it.error != null } }
             val (selected, sig) = updateSelection()
+            val prevInbox = updates.value.inbox
             if (selected.isEmpty()) {
                 val err = sources.state.value.error
                 updates.value = UpdatesState(
@@ -626,6 +703,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     else "Нет включённых источников. Включите источники в разделе «Источники».",
                     loadedAt = System.currentTimeMillis(),
                     signature = sig,
+                    inbox = prevInbox,
+                    inboxLoading = false,
+                    inboxError = null,
                 )
                 return@launch
             }
@@ -635,6 +715,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 loadedOnce = true,
                 perSource = selected.map { UpdatesSourceState(it.id, it.name.ifBlank { it.id }, UpdateSourceStatus.QUEUED) },
                 signature = sig,
+                inbox = prevInbox,
+                inboxLoading = true,
+                inboxError = null,
+                inboxChecked = 0,
+                inboxTotal = 0,
             )
             val results = ConcurrentHashMap<String, List<TitleDto>>()
 
@@ -657,41 +742,194 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             coroutineScope {
-                val semaphore = Semaphore(4)
-                for (src in selected) {
-                    launch {
-                        semaphore.withPermit {
-                            updates.update { st ->
-                                st.copy(perSource = st.perSource.map { if (it.sourceId == src.id) it.copy(status = UpdateSourceStatus.LOADING) else it })
-                            }
-                            try {
-                                val raw = withContext(Dispatchers.IO) { facade.latest(src.id, 0) }
-                                val filtered = if (adult) raw else raw.filter { !it.isAdultContent() }
-                                results[src.id] = filtered
+                // 1) Latest feed from the selected sources (max 4 concurrent).
+                launch {
+                    val semaphore = Semaphore(4)
+                    for (src in selected) {
+                        launch {
+                            semaphore.withPermit {
                                 updates.update { st ->
-                                    st.copy(perSource = st.perSource.map {
-                                        if (it.sourceId == src.id) it.copy(
-                                            status = if (filtered.isEmpty()) UpdateSourceStatus.EMPTY else UpdateSourceStatus.DONE,
-                                            count = filtered.size,
-                                            error = null,
-                                        ) else it
-                                    })
+                                    st.copy(perSource = st.perSource.map { if (it.sourceId == src.id) it.copy(status = UpdateSourceStatus.LOADING) else it })
                                 }
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (t: Throwable) {
-                                updates.update { st ->
-                                    st.copy(perSource = st.perSource.map {
-                                        if (it.sourceId == src.id) it.copy(status = UpdateSourceStatus.ERROR, error = t.friendlyMessage()) else it
-                                    })
+                                try {
+                                    val raw = withContext(Dispatchers.IO) { facade.latest(src.id, 0) }
+                                    val filtered = if (adult) raw else raw.filter { !it.isAdultContent() }
+                                    results[src.id] = filtered
+                                    updates.update { st ->
+                                        st.copy(perSource = st.perSource.map {
+                                            if (it.sourceId == src.id) it.copy(
+                                                status = if (filtered.isEmpty()) UpdateSourceStatus.EMPTY else UpdateSourceStatus.DONE,
+                                                count = filtered.size,
+                                                error = null,
+                                            ) else it
+                                        })
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (t: Throwable) {
+                                    updates.update { st ->
+                                        st.copy(perSource = st.perSource.map {
+                                            if (it.sourceId == src.id) it.copy(status = UpdateSourceStatus.ERROR, error = t.friendlyMessage()) else it
+                                        })
+                                    }
                                 }
+                                publish(loading = true)
                             }
-                            publish(loading = true)
+                        }
+                    }
+                    // Runs after all feed source jobs above have completed (structured concurrency).
+                    publish(loading = false, loadedAt = System.currentTimeMillis())
+                }
+                // 2) Library inbox: snapshot chapters for a bounded set of library titles, in parallel.
+                launch {
+                    try {
+                        syncLibraryInbox()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        updates.update { st ->
+                            st.copy(
+                                inboxLoading = false,
+                                inboxError = "Не удалось проверить библиотеку: ${t.friendlyMessage()}",
+                            )
                         }
                     }
                 }
             }
-            publish(loading = false, loadedAt = System.currentTimeMillis())
+        }
+    }
+
+    /** Retry hook for the inbox card; refreshes only the library inbox without reloading the feed. */
+    fun refreshLibraryInbox() {
+        if (inboxJob?.isActive == true || updates.value.inboxLoading) return
+        if (!sources.state.value.loaded) {
+            loadUpdates()
+            return
+        }
+        inboxJob = viewModelScope.launch {
+            try {
+                syncLibraryInbox()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                updates.update { st ->
+                    st.copy(inboxLoading = false, inboxError = "Не удалось проверить библиотеку: ${t.friendlyMessage()}")
+                }
+            }
+        }
+    }
+
+    /** Acknowledges all new chapters of one library title and removes it from the inbox. */
+    fun ackInboxItem(titleKey: String) {
+        val prev = updates.value.inbox
+        if (prev.none { it.title.key == titleKey }) return
+        updates.update { st -> st.copy(inbox = st.inbox.filterNot { it.title.key == titleKey }) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { core.updatesAck(titleKey) }
+                val fresh = try {
+                    withContext(Dispatchers.IO) { core.updatesList() }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    null
+                }
+                if (fresh != null) {
+                    updates.update { st -> st.copy(inbox = filterInboxItems(fresh, adultEnabled.value)) }
+                }
+                emit("Отмечено")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                updates.update { st -> st.copy(inbox = prev) }
+                emit("Не удалось отметить: ${t.friendlyMessage()}")
+            }
+        }
+    }
+
+    private fun filterInboxItems(items: List<UpdatesInboxItem>, adult: Boolean): List<UpdatesInboxItem> = items.filter { item ->
+        val title = item.title
+        title.key.isNotBlank() && item.newChapters.isNotEmpty() &&
+            (adult || (!title.isAdultContent() && !sources.isAdultSource(title.sourceId)))
+    }
+
+    /**
+     * Snapshots chapters for up to [MAX_INBOX_TITLES] visible library titles (3 at a time, overall
+     * budget [INBOX_BUDGET_MS]) and records newly appeared chapters in the core inbox. The first
+     * sync of a title is a silent baseline; source failures skip only that title.
+     */
+    private suspend fun syncLibraryInbox() {
+        val adult = adultEnabled.value
+        val snapshot = library.value
+            .filter { adult || (!it.isAdultContent() && !sources.isAdultSource(it.sourceId)) }
+            .distinctBy { it.key }
+            .take(MAX_INBOX_TITLES)
+        updates.update {
+            it.copy(inboxLoading = true, inboxError = null, inboxChecked = 0, inboxTotal = snapshot.size)
+        }
+        if (snapshot.isEmpty()) {
+            val listed = try {
+                withContext(Dispatchers.IO) { core.updatesList() }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                null
+            }
+            updates.update { st ->
+                st.copy(
+                    inbox = if (listed != null) filterInboxItems(listed, adultEnabled.value) else st.inbox,
+                    inboxLoading = false,
+                    inboxError = if (listed == null) "Не удалось получить список обновлений" else null,
+                    inboxChecked = 0,
+                    inboxTotal = 0,
+                )
+            }
+            return
+        }
+        val checked = AtomicInteger(0)
+        val timedOut = withTimeoutOrNull(INBOX_BUDGET_MS) {
+            coroutineScope {
+                val semaphore = Semaphore(3)
+                for (title in snapshot) {
+                    launch {
+                        semaphore.withPermit {
+                            try {
+                                val raw = withContext(Dispatchers.IO) { facade.chapters(title.sourceId, title) }
+                                withContext(Dispatchers.IO) { core.updatesSync(title, readingOrderChapters(raw)) }
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (_: Throwable) {
+                                // One broken source must never abort the whole inbox check.
+                            } finally {
+                                val done = checked.incrementAndGet()
+                                updates.update { st -> st.copy(inboxChecked = done.coerceAtMost(snapshot.size)) }
+                            }
+                        }
+                    }
+                }
+            }
+        } == null
+        val listed = try {
+            withContext(Dispatchers.IO) { core.updatesList() }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
+        val allowAdult = adultEnabled.value
+        updates.update { st ->
+            val checkedCount = if (timedOut) checked.get().coerceAtMost(snapshot.size) else snapshot.size
+            st.copy(
+                inbox = if (listed != null) filterInboxItems(listed, allowAdult) else st.inbox,
+                inboxLoading = false,
+                inboxError = when {
+                    timedOut -> "Проверка заняла слишком много времени — часть тайтлов не проверена"
+                    listed == null -> "Не удалось получить список обновлений"
+                    else -> null
+                },
+                inboxChecked = checkedCount,
+                inboxTotal = snapshot.size,
+            )
         }
     }
 
@@ -720,8 +958,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             detailsError = null,
             chaptersError = null,
             loadedOnce = false,
+            readChapterKeys = cached?.readChapterKeys.orEmpty(),
+            similar = emptyList(),
+            similarLoading = true,
+            alternatives = emptyList(),
+            alternativesLoading = false,
+            alternativesSearched = false,
+            migratingKey = null,
         )
         titleJob = viewModelScope.launch {
+            val resolvedTitle = CompletableDeferred<TitleDto>()
             coroutineScope {
                 launch {
                     try {
@@ -739,12 +985,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             } catch (_: Throwable) {
                             }
                         }
+                        resolvedTitle.complete(merged)
                     } catch (c: CancellationException) {
+                        resolvedTitle.cancel(c)
                         throw c
                     } catch (t: Throwable) {
                         titleState.update {
                             if (it.key == base.key) it.copy(detailsLoading = false, detailsError = t.friendlyMessage()) else it
                         }
+                        resolvedTitle.complete(base)
                     }
                 }
                 launch {
@@ -762,9 +1011,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                launch {
+                    // Read marks; a finished history entry from older builds also counts as read.
+                    try {
+                        val marks = withContext(Dispatchers.IO) { core.readList(base.key) }
+                        val keys = LinkedHashSet<String>()
+                        marks.forEach { mark -> if (mark.chapterKey.isNotBlank()) keys.add(mark.chapterKey) }
+                        history.value.firstOrNull { it.title.key == base.key && it.finished }?.let { entry -> keys.add(entry.chapter.key) }
+                        titleState.update {
+                            if (it.key == base.key) it.copy(readChapterKeys = keys) else it
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                    }
+                }
+                launch {
+                    // Similar titles: seed the catalog with the resolved title first, then ask the core.
+                    try {
+                        val seed = resolvedTitle.await()
+                        indexTitlesQuietly(seed)
+                        val response = withContext(Dispatchers.IO) { core.catalogSimilar(base.key, 12) }
+                        val allowAdult = adultEnabled.value
+                        val items = response.items
+                            .filter { it.key != base.key && (allowAdult || (!it.isAdultContent() && !sources.isAdultSource(it.sourceId))) }
+                            .distinctBy { it.key }
+                        titleState.update {
+                            if (it.key == base.key) it.copy(similar = items, similarLoading = false) else it
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        titleState.update {
+                            if (it.key == base.key) it.copy(similarLoading = false) else it
+                        }
+                    }
+                }
             }
             titleState.update {
-                if (it.key == base.key) it.copy(loadedOnce = true, detailsLoading = false, chaptersLoading = false) else it
+                if (it.key == base.key) it.copy(loadedOnce = true, detailsLoading = false, chaptersLoading = false, similarLoading = false) else it
             }
         }
     }
@@ -772,6 +1057,205 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryTitle() {
         val t = titleState.value.title ?: return
         loadTitle(t)
+    }
+
+    // ------------------------------------------------------------- read marks
+
+    fun toggleChapterRead(title: TitleDto, chapter: ChapterDto, read: Boolean) {
+        val key = title.key
+        titleState.update { st ->
+            if (st.key != key) st
+            else st.copy(readChapterKeys = if (read) st.readChapterKeys + chapter.key else st.readChapterKeys - chapter.key)
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { core.readSet(key, chapter.key, read) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                titleState.update { st ->
+                    if (st.key != key) st
+                    else st.copy(readChapterKeys = if (read) st.readChapterKeys - chapter.key else st.readChapterKeys + chapter.key)
+                }
+                emit("Не удалось сохранить отметку: ${t.friendlyMessage()}")
+            }
+        }
+    }
+
+    fun markAllChaptersRead(title: TitleDto, chapters: List<ChapterDto>, read: Boolean) {
+        if (chapters.isEmpty()) return
+        val key = title.key
+        val chapterKeys = chapters.map { it.key }.distinct()
+        val previous = titleState.value.readChapterKeys.takeIf { titleState.value.key == key }
+        titleState.update { st ->
+            if (st.key != key) st
+            else st.copy(
+                readChapterKeys = if (read) st.readChapterKeys + chapterKeys else st.readChapterKeys - chapterKeys.toSet(),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { core.readMarkAll(key, chapterKeys, read) }
+                emit(if (read) "Все главы отмечены прочитанными" else "Отметки о прочтении сняты")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                if (previous != null) {
+                    titleState.update { st -> if (st.key == key) st.copy(readChapterKeys = previous) else st }
+                }
+                emit("Не удалось обновить отметки: ${t.friendlyMessage()}")
+            }
+        }
+    }
+
+    // --------------------------------------------- alternatives / migration
+
+    /** Looks for the same title on other enabled sources (pinned first, up to 6) and in the local catalog. */
+    fun findAlternatives() {
+        val st = titleState.value
+        val current = st.title ?: return
+        if (st.alternativesLoading) return
+        titleState.update {
+            if (it.key == current.key) it.copy(alternativesLoading = true, alternativesSearched = true) else it
+        }
+        viewModelScope.launch {
+            try {
+                indexTitlesQuietly(current)
+                val catalogAlts = try {
+                    withContext(Dispatchers.IO) { core.catalogAlternatives(current.key, 8) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                val srcState = sources.state.value
+                val adult = adultEnabled.value
+                // Never suggest 18+ lookalikes for a safe title, even when 18+ mode is enabled.
+                val allowAdultAlts = adult && (current.isAdultContent() || sources.isAdultSource(current.sourceId))
+                val visible = srcState.enabledVisible(adult).filter { it.id != current.sourceId }
+                val pinned = visible.filter { it.id in srcState.pinnedIds }
+                val rest = visible.filter { it.id !in srcState.pinnedIds }
+                val selected = (pinned + rest).take(MAX_ALTERNATIVE_SOURCES)
+                val query = current.title.trim()
+                val found = ConcurrentHashMap<String, List<TitleDto>>()
+                if (query.isNotBlank() && selected.isNotEmpty()) {
+                    withTimeoutOrNull(12_000L) {
+                        coroutineScope {
+                            val semaphore = Semaphore(3)
+                            for (src in selected) {
+                                launch {
+                                    semaphore.withPermit {
+                                        val result = try {
+                                            withContext(Dispatchers.IO) {
+                                                facade.search(
+                                                    src.id,
+                                                    query,
+                                                    NativeFilterRequest(query = query, sort = "relevance"),
+                                                    0,
+                                                )
+                                            }
+                                        } catch (c: CancellationException) {
+                                            throw c
+                                        } catch (_: Throwable) {
+                                            null
+                                        }
+                                        if (result != null) {
+                                            val titles = result.titles.filter { t ->
+                                                t.key != current.key && t.sourceId != current.sourceId &&
+                                                    (allowAdultAlts || (!t.isAdultContent() && !src.isAdult)) &&
+                                                    isRelevantAlternativeTitle(query, t.title)
+                                            }
+                                            if (titles.isNotEmpty()) found[src.id] = titles
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                val merged = ArrayList<TitleDto>()
+                val seen = HashSet<String>()
+                seen.add(current.key)
+                val normalizedQuery = normalizeTag(query)
+                val searchHits = selected.flatMap { found[it.id].orEmpty() }
+                // Exact normalized-title matches first, then the rest of the search hits (max 8).
+                val orderedHits = if (normalizedQuery.isEmpty()) {
+                    searchHits
+                } else {
+                    val (exact, other) = searchHits.partition { normalizeTag(it.title) == normalizedQuery }
+                    exact + other
+                }
+                for (t in orderedHits) {
+                    if (merged.size >= MAX_SEARCH_ALTERNATIVES) break
+                    if (t.sourceId == current.sourceId) continue
+                    if (seen.add(t.key)) merged.add(t)
+                }
+                for (t in catalogAlts) {
+                    if (merged.size >= MAX_TOTAL_ALTERNATIVES) break
+                    if (t.sourceId == current.sourceId) continue
+                    if (!allowAdultAlts && (t.isAdultContent() || sources.isAdultSource(t.sourceId))) continue
+                    if (seen.add(t.key)) merged.add(t)
+                }
+                titleState.update { s ->
+                    if (s.key == current.key) s.copy(alternatives = merged, alternativesLoading = false, alternativesSearched = true) else s
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                titleState.update { s ->
+                    if (s.key == current.key) s.copy(alternativesLoading = false, alternativesSearched = true) else s
+                }
+            }
+        }
+    }
+
+    /** Moves library/history/progress from the current title to [alt] and navigates to it. */
+    fun migrateTitle(alt: TitleDto) {
+        val st = titleState.value
+        val current = st.title ?: return
+        if (st.migratingKey != null || alt.key == current.key) return
+        titleState.update { if (it.key == current.key) it.copy(migratingKey = alt.key) else it }
+        viewModelScope.launch {
+            try {
+                indexTitlesQuietly(current, alt)
+                val entry = history.value.firstOrNull { it.title.key == current.key }
+                withContext(Dispatchers.IO) {
+                    core.libraryMigrate(
+                        fromKey = current.key,
+                        toTitle = alt,
+                        chapter = entry?.chapter,
+                        page = entry?.page ?: 0,
+                        totalPages = entry?.totalPages ?: 0,
+                        finished = entry?.finished ?: false,
+                    )
+                }
+                // Mirror the core migration locally: the title moves in library/history, old entries disappear.
+                // The core always upserts the new title into the library, so do the same locally.
+                val hadCurrentInLibrary = library.value.any { it.key == current.key }
+                library.value = (
+                    if (hadCurrentInLibrary) library.value.map { if (it.key == current.key) alt else it }
+                    else listOf(alt) + library.value
+                    ).distinctBy { it.key }
+                history.value = history.value
+                    .map { if (it.title.key == current.key) it.copy(title = alt) else it }
+                    .distinctBy { it.title.key }
+                val stack = backStack.value
+                val top = stack.lastOrNull()
+                val fromTab = (top as? Screen.Title)?.fromTab ?: MainTab.LIBRARY
+                backStack.value = if (top is Screen.Title) {
+                    stack.dropLast(1) + Screen.Title(alt, fromTab)
+                } else {
+                    stack + Screen.Title(alt, fromTab)
+                }
+                loadTitle(alt)
+                emit("Тайтл перенесён на источник ${alt.sourceLabel()}")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                titleState.update { if (it.key == current.key) it.copy(migratingKey = null) else it }
+                emit("Не удалось перенести тайтл: ${t.friendlyMessage()}")
+            }
+        }
     }
 
     // ------------------------------------------------------------------ reader
@@ -902,5 +1386,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val MAX_UPDATE_SOURCES = 8
         private const val UPDATE_FRESH_MS = 10 * 60_000L
+        private const val MAX_INBOX_TITLES = 12
+        private const val INBOX_BUDGET_MS = 35_000L
+        private const val MAX_ALTERNATIVE_SOURCES = 6
+        private const val MAX_SEARCH_ALTERNATIVES = 8
+        private const val MAX_TOTAL_ALTERNATIVES = 16
     }
+}
+
+private val ALT_WORD_REGEX = Regex("[^\\p{L}\\p{N}]+")
+private val ALT_STOP_WORDS = setOf(
+    "the", "and", "of", "a", "an", "to", "in", "on", "for", "with", "no", "wa", "ga",
+    "в", "и", "во", "на", "с", "со", "по", "для", "не", "из", "от", "до",
+)
+
+/** Loose title relevance for source alternatives: exact/normalized containment or strong token overlap. */
+private fun isRelevantAlternativeTitle(query: String, candidate: String): Boolean {
+    val q = normalizeTag(query)
+    val c = normalizeTag(candidate)
+    if (q.isEmpty() || c.isEmpty()) return false
+    if (q == c || c.contains(q) || q.contains(c)) return true
+    fun tokens(text: String): Set<String> = text.lowercase(java.util.Locale.ROOT)
+        .split(ALT_WORD_REGEX)
+        .filter { it.length >= 3 && it !in ALT_STOP_WORDS }
+        .toSet()
+    val qTokens = tokens(query)
+    val cTokens = tokens(candidate)
+    if (qTokens.isEmpty() || cTokens.isEmpty()) return false
+    val common = qTokens.count { it in cTokens }
+    if (common == 0) return false
+    val coverage = common.toFloat() / qTokens.size.toFloat()
+    val overlap = common.toFloat() / minOf(qTokens.size, cTokens.size).toFloat()
+    return coverage >= 0.75f || (common >= 2 && overlap >= 0.6f)
 }

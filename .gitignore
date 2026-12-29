@@ -22,3 +22,5 @@ gofile-upload.json
 gh-login.*
 
 build-errors.txt
+
+.github/

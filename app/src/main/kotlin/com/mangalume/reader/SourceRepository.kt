@@ -37,6 +37,59 @@ fun SourcesUiState.pinnedVisible(adultEnabled: Boolean): List<SourceDto> =
 fun SourcesUiState.isAdultSource(sourceId: String): Boolean =
     sources.firstOrNull { it.id == sourceId }?.isAdult == true
 
+// -------------------------------------------------------------------------------------------------
+// Language model (pure helpers; no Android dependencies, covered by SourceLanguageTest)
+// -------------------------------------------------------------------------------------------------
+
+/** Bucket for parser locales that are empty or not one of the selectable language codes. */
+const val LANGUAGE_OTHER: String = "other"
+
+/** Ordered language filter codes offered by the UI. "other" covers empty/unknown locales (and mixed catalogs). */
+val SELECTABLE_LANGUAGES: List<String> = listOf(
+    "ru", "en", "ja", "ko", "zh", "es", "pt", "fr", "id", "tr", "ar", LANGUAGE_OTHER,
+)
+
+private val LANGUAGE_LABELS: Map<String, String> = mapOf(
+    "ru" to "Русский",
+    "en" to "English",
+    "ja" to "日本語",
+    "ko" to "한국어",
+    "zh" to "中文",
+    "es" to "Español",
+    "pt" to "Português",
+    "fr" to "Français",
+    "id" to "Indonesia",
+    "tr" to "Türkçe",
+    "ar" to "العربية",
+    LANGUAGE_OTHER to "Другие",
+)
+
+/**
+ * Base language bucket of a raw parser locale: "ru-RU" -> "ru", "pt-BR" -> "pt", "zh-Hans" -> "zh".
+ * Empty/blank locales and bases outside [SELECTABLE_LANGUAGES] (e.g. "uk", "vi", "und") become [LANGUAGE_OTHER],
+ * so the result is always one of [SELECTABLE_LANGUAGES] and compares directly with the language filter.
+ */
+fun languageCodeOf(rawLocale: String?): String {
+    val raw = rawLocale?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (raw.isEmpty()) return LANGUAGE_OTHER
+    val base = raw.substringBefore('-').substringBefore('_').trim()
+    if (base.isEmpty()) return LANGUAGE_OTHER
+    return if (base in SELECTABLE_LANGUAGES && base != LANGUAGE_OTHER) base else LANGUAGE_OTHER
+}
+
+/** Language bucket of this source, always one of [SELECTABLE_LANGUAGES]. */
+fun SourceDto.languageCode(): String = languageCodeOf(locale)
+
+/** Human-readable label for a language code; raw locales like "ru-RU" are normalized first, unknown -> "Другие". */
+fun languageLabel(code: String): String = LANGUAGE_LABELS[languageCodeOf(code)] ?: LANGUAGE_LABELS.getValue(LANGUAGE_OTHER)
+
+/** Normalizes a persisted/UI language filter: null, blank or "all" -> null (all languages), otherwise a selectable code. */
+fun normalizeLanguageFilter(raw: String?): String? {
+    val trimmed = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (trimmed.isEmpty() || trimmed == "all") return null
+    return languageCodeOf(trimmed)
+}
+
 /**
  * Local source preferences + the catalog of available parsers from the bridge.
  * Broken parsers are hidden. Adult sources are hidden until the user opts in.
@@ -55,6 +108,13 @@ class SourceRepository(
     val amoled = MutableStateFlow(prefs.getBoolean(KEY_AMOLED, false))
     val defaultScopeAll = MutableStateFlow(prefs.getBoolean(KEY_DEFAULT_SCOPE, false))
 
+    /**
+     * Selected language scope: null = all languages, otherwise one of [SELECTABLE_LANGUAGES]
+     * ("ru" = Russian only, "en" = English only, ..., "other" = sources with empty/unknown locale).
+     * Persisted under [KEY_LANGUAGE_FILTER]; "Включить все" ([enableAll]) and [enableLanguage] respect it.
+     */
+    val languageFilter = MutableStateFlow(normalizeLanguageFilter(prefs.getString(KEY_LANGUAGE_FILTER, null)))
+
     suspend fun load() {
         loadMutex.withLock {
             val current = _state.value
@@ -69,14 +129,33 @@ class SourceRepository(
                 var enabled = prefs.getStringSet(KEY_ENABLED, emptySet()).orEmpty().filter { it in validIds }.toSet()
                 var pinned = prefs.getStringSet(KEY_PINNED, emptySet()).orEmpty().filter { it in enabled }.toSet()
                 val defaultsDone = prefs.getBoolean(KEY_DEFAULTS_DONE, false)
+                val defaultsVersion = prefs.getInt(KEY_DEFAULTS_VERSION, 0)
                 if (!defaultsDone) {
                     if (enabled.isEmpty()) {
                         val curated = curatedDefaults(nonBroken)
                         enabled = curated.map { it.id }.toSet()
-                        pinned = curated.take(MAX_DEFAULT_PINNED).map { it.id }.toSet()
+                        pinned = pinnedDefaults(curated).map { it.id }.toSet()
                         persistIds(enabled, pinned)
                     }
-                    prefs.edit().putBoolean(KEY_DEFAULTS_DONE, true).apply()
+                    prefs.edit()
+                        .putBoolean(KEY_DEFAULTS_DONE, true)
+                        .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
+                        .apply()
+                } else if (defaultsVersion < DEFAULTS_VERSION) {
+                    // One-time v0.2.0 migration: re-seed curated defaults only when the stored selection is still
+                    // untouched legacy state (empty, or consisting solely of the old English-first default ids).
+                    // Any other enabled set is a manual choice and is left untouched.
+                    val legacyIds = OLD_DEFAULT_SOURCE_IDS.toSet()
+                    val untouchedLegacy = enabled.isEmpty() || enabled.all { it in legacyIds }
+                    if (untouchedLegacy) {
+                        val curated = curatedDefaults(nonBroken)
+                        if (curated.isNotEmpty()) {
+                            enabled = curated.map { it.id }.toSet()
+                            pinned = pinnedDefaults(curated).map { it.id }.toSet()
+                            persistIds(enabled, pinned)
+                        }
+                    }
+                    prefs.edit().putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION).apply()
                 }
                 _state.update {
                     it.copy(
@@ -115,20 +194,43 @@ class SourceRepository(
         amoled.value = enabled
     }
 
+    /**
+     * Normalizes and persists the language filter: null, blank or "all" selects all languages; anything else is
+     * mapped through [languageCodeOf] ("ru-RU" -> "ru", unknown -> "other"). Does not change the enabled set by itself;
+     * combine with [enableAll] / [enableLanguage] to bulk-enable sources of the selected language.
+     */
+    fun setLanguageFilter(code: String?) {
+        val normalized = normalizeLanguageFilter(code)
+        prefs.edit().putString(KEY_LANGUAGE_FILTER, normalized).apply()
+        languageFilter.value = normalized
+    }
+
     fun setAdultEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ADULT, enabled).apply()
         adultEnabled.value = enabled
         if (enabled) ensureAdultDefaults()
     }
 
-    /** Adds a verified set of 18+ sources once, the first time adult mode becomes active. */
+    /**
+     * Adds a verified set of 18+ sources once, the first time adult mode becomes active.
+     * With a language filter set, only 18+ defaults for that language are considered (no verified Russian 18+
+     * source exists in the audit, so "ru" adds none); with no filter the original [DEFAULT_ADULT_IDS] list is used.
+     */
     private fun ensureAdultDefaults() {
         if (!adultEnabled.value) return
         val s = _state.value
         if (!s.loaded) return
         val hasAdultEnabled = s.enabledIds.any { id -> s.sources.firstOrNull { it.id == id }?.isAdult == true }
         if (hasAdultEnabled) return
-        val defaults = DEFAULT_ADULT_IDS.mapNotNull { id ->
+        val lang = languageFilter.value
+        val candidateIds = if (lang == null) {
+            DEFAULT_ADULT_IDS
+        } else {
+            DEFAULT_ADULT_IDS_BY_LANGUAGE[lang] ?: DEFAULT_ADULT_IDS.filter { id ->
+                s.sources.firstOrNull { it.id == id }?.languageCode() == lang
+            }
+        }
+        val defaults = candidateIds.mapNotNull { id ->
             s.sources.firstOrNull { it.id == id && it.isAdult && !it.isBroken }
         }
         if (defaults.isEmpty()) return
@@ -159,15 +261,51 @@ class SourceRepository(
         _state.update { it.copy(pinnedIds = newPinned) }
     }
 
-    /** Enables all non-broken non-adult sources, plus adult ones only when 18+ is enabled. */
+    /**
+     * Enables all non-broken non-adult sources, plus adult ones only when 18+ is enabled.
+     * When [languageFilter] is set, only sources of that language are targeted (with no filter this is the original
+     * "enable everything" behavior). With 18+ off the targets are added to the current selection; with 18+ on the
+     * selection becomes exactly the targets, as before.
+     */
     fun enableAll() {
         val s = _state.value
+        val lang = languageFilter.value
         val targets = s.sources
-            .filter { adultEnabled.value || !it.isAdult }
+            .filter { (adultEnabled.value || !it.isAdult) && (lang == null || it.languageCode() == lang) }
             .map { it.id }
             .toSet()
         val newEnabled = if (adultEnabled.value) targets else s.enabledIds + targets
         val newPinned = s.pinnedIds.intersect(newEnabled)
+        persistIds(newEnabled, newPinned)
+        _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }
+    }
+
+    /**
+     * One-tap setup for a language: sets [languageFilter] to [code], enables every matching non-broken source
+     * (adult ones only when 18+ mode is on) and pins the verified defaults for that language when there are any.
+     * Switching languages is additive while 18+ is off, so sources enabled earlier are kept; with 18+ on the
+     * selection becomes exactly the matching sources (same rule as [enableAll]).
+     */
+    fun enableLanguage(code: String) {
+        val lang = normalizeLanguageFilter(code)
+        setLanguageFilter(lang)
+        val s = _state.value
+        if (!s.loaded) return
+        val targets = s.sources
+            .filter { (lang == null || it.languageCode() == lang) && (adultEnabled.value || !it.isAdult) }
+            .map { it.id }
+            .toSet()
+        val newEnabled = if (adultEnabled.value) targets else s.enabledIds + targets
+        val verifiedPins = if (lang == null) {
+            emptyList()
+        } else {
+            verifiedDefaultsForLanguage(lang, s.sources).filter { it in newEnabled }
+        }
+        val newPinned = if (verifiedPins.isNotEmpty()) {
+            verifiedPins.take(MAX_DEFAULT_PINNED).toSet()
+        } else {
+            s.pinnedIds.intersect(newEnabled)
+        }
         persistIds(newEnabled, newPinned)
         _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }
     }
@@ -202,22 +340,45 @@ class SourceRepository(
         return if (PRIORITY_KEYWORDS.any { hay.contains(it) }) 0 else 1
     }
 
+    /**
+     * First-run selection, Russian-first: verified Russian sources ([DEFAULT_RU_SOURCE_IDS]) come first, then the
+     * verified global catalogs ([DEFAULT_SOURCE_IDS]) fill the remaining slots up to [MAX_DEFAULT_ENABLED].
+     */
     private fun curatedDefaults(sources: List<SourceDto>): List<SourceDto> {
         val nonAdult = sources.filter { !it.isAdult }
         if (nonAdult.isEmpty()) return emptyList()
-        // First choice: sources verified live against the bundled parser revision (fast, large catalogs).
         val byId = nonAdult.associateBy { it.id }
-        val verified = DEFAULT_SOURCE_IDS.mapNotNull { byId[it] }
+        val ruVerified = DEFAULT_RU_SOURCE_IDS.mapNotNull { byId[it] }
+        val globalVerified = DEFAULT_SOURCE_IDS.mapNotNull { byId[it] }
+        val verified = (ruVerified + globalVerified).distinctBy { it.id }
         if (verified.size >= 4) return verified.take(MAX_DEFAULT_ENABLED)
-        val preferred = nonAdult.filter { isPreferredLocale(it.locale) }
+        // Fallback for an unexpected parser revision: Russian-reading sources first, then priority keywords.
+        val preferred = nonAdult.filter { it.languageCode() == "ru" || isPreferredLocale(it.locale) }
         val pool = if (preferred.isNotEmpty()) preferred else nonAdult
-        return pool.sortedWith(
+        val fallback = pool.sortedWith(
             compareBy<SourceDto>(
+                { if (it.languageCode() == "ru") 0 else 1 },
                 { priorityScore(it) },
-                { if (it.locale.lowercase(Locale.ROOT).startsWith("ru")) 0 else 1 },
                 { it.name.lowercase(Locale.ROOT) },
             )
         ).take(MAX_DEFAULT_ENABLED)
+        return (ruVerified + globalVerified + fallback).distinctBy { it.id }.take(MAX_DEFAULT_ENABLED)
+    }
+
+    /** Curated pin mix ([DEFAULT_PINNED_IDS]), padded from the curated selection up to [MAX_DEFAULT_PINNED]. */
+    private fun pinnedDefaults(curated: List<SourceDto>): List<SourceDto> {
+        val byId = curated.associateBy { it.id }
+        val explicit = DEFAULT_PINNED_IDS.mapNotNull { byId[it] }
+        return (explicit + curated).distinctBy { it.id }.take(MAX_DEFAULT_PINNED)
+    }
+
+    /** Verified default ids for a language filter: the Russian list for "ru", the global list filtered by locale otherwise. */
+    private fun verifiedDefaultsForLanguage(lang: String, sources: List<SourceDto>): List<String> = when (lang) {
+        "ru" -> DEFAULT_RU_SOURCE_IDS
+        else -> DEFAULT_SOURCE_IDS.filter { id ->
+            val src = sources.firstOrNull { it.id == id }
+            src != null && !src.isAdult && !src.isBroken && src.languageCode() == lang
+        }
     }
 
     companion object {
@@ -228,26 +389,76 @@ class SourceRepository(
         const val KEY_PINNED = "pinned_source_ids"
         const val KEY_DEFAULTS_DONE = "default_sources_done"
         const val KEY_DEFAULT_SCOPE = "default_scope_all"
+        const val KEY_LANGUAGE_FILTER = "source_language_filter"
+        const val KEY_DEFAULTS_VERSION = "defaults_version"
 
+        private const val DEFAULTS_VERSION = 2
         private const val MAX_DEFAULT_ENABLED = 12
         private const val MAX_DEFAULT_PINNED = 6
 
-        /** Verified live on the bundled parser revision; order is also the pin order. */
-        private val DEFAULT_SOURCE_IDS = listOf(
+        /**
+         * Verified Russian-reading sources (host audit of the bundled parser revision, see docs/SOURCE_AUDIT.md).
+         * Order = priority; all of them were OK in the catalogue probe and in the Russian deep check.
+         *  - SEIMANGA: popular/latest/search "магия"/"любовь"/details/pages all OK.
+         *  - MANGABUFF: all operations OK, fast (60 titles on the first page).
+         *  - READMANGA_RU: lists/search/details OK; page image CDN returned 404 from the audit host (device check).
+         *  - REMANGA: all operations OK.
+         *  - SELFMANGA: lists/search/details OK; occasionally slow (timed out once when re-probed concurrently).
+         *  - MANGACHAN: lists/search/details OK; the site returned transient 502 on some runs.
+         *  - ZENMANGA (InkStory), XCOMIC_RU, TOMILOLIB, WAMANGA: all operations OK.
+         */
+        internal val DEFAULT_RU_SOURCE_IDS = listOf(
+            "SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "SELFMANGA", "MANGACHAN",
+            "ZENMANGA", "XCOMIC_RU", "TOMILOLIB", "WAMANGA",
+        )
+
+        /**
+         * Verified non-adult global catalogs, ordered. The first entries fill the first-run selection after the
+         * Russian ones (MANGAPILL + FLAMECOMICS make the 12-slot curated default) and are also the global pin pool.
+         */
+        internal val DEFAULT_SOURCE_IDS = listOf(
+            "MANGAPILL", "FLAMECOMICS", "COMICK_FUN", "TOONILY", "XBATCAT", "HMANGABAT",
+            "ASURASCANS", "MANGAPLUSPARSER_EN", "MANGAHERE", "MANGADOTNET",
+        )
+
+        /** First-run pin mix: 4 top Russian sources + 2 top global catalogs. */
+        private val DEFAULT_PINNED_IDS = listOf(
+            "SEIMANGA", "MANGABUFF", "READMANGA_RU", "REMANGA", "MANGAPILL", "FLAMECOMICS",
+        )
+
+        /**
+         * English-first default set shipped before v0.2.0. Used only by the one-time re-seed migration, which
+         * replaces it when the stored selection is empty or still consists solely of these ids.
+         */
+        internal val OLD_DEFAULT_SOURCE_IDS = listOf(
             "MANGADEX", "COMICK_FUN", "MANGAPILL", "FLAMECOMICS", "MANGABUFF", "MANGACHAN",
             "TOONILY", "SELFMANGA", "XBATCAT", "HMANGABAT",
         )
 
-        /** 18+ defaults, enabled and pinned only after the user turns adult mode on. */
-        private val DEFAULT_ADULT_IDS = listOf(
+        /** 18+ defaults used when no language filter is selected (unchanged list; all verified OK in the audit). */
+        internal val DEFAULT_ADULT_IDS = listOf(
             "NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI",
+        )
+
+        /**
+         * Verified 18+ defaults per language filter. Languages not listed fall back to filtering [DEFAULT_ADULT_IDS]
+         * by locale. "ru" is intentionally empty: no Russian-language 18+ source passed the audit (HENCHAN only
+         * answers search queries, ALLHENTAI returns 404, MANGAZAVR/NUDEMOON fail TLS/DNS on the audit host).
+         */
+        internal val DEFAULT_ADULT_IDS_BY_LANGUAGE = mapOf(
+            "en" to listOf("MANGA18", "MANGA_DISTRICT", "PORNCOMIC18", "HENTAI20", "HENTAINEXUS", "HENTAI3ZCC"),
+            "other" to listOf("NHENTAI", "HENTAIFOX", "HENTAI3", "EXHENTAI"),
+            "zh" to listOf("HANMAN18"),
+            "id" to listOf("MIHENTAI", "LIANSCANS", "YURILAB", "KANZENIN"),
+            "pt" to listOf("HENTAITOKYO"),
+            "ru" to emptyList(),
         )
 
         private val PRIORITY_KEYWORDS = listOf(
             "mangadex", "comick", "mangapill", "mangafire", "mangalib", "remanga",
             "readmanga", "mangabuff", "mangareader", "mangakakalot", "mangahere",
             "mangahub", "mangatown", "acomics", "mintmanga", "selfmanga", "usagi",
-            "mangachan", "mangapoisk", "mangalover",
+            "mangachan", "mangapoisk", "mangalover", "seimanga",
         )
     }
 }

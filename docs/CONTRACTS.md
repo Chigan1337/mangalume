@@ -173,3 +173,24 @@ Implementation class: `com.mangalume.reader.sources.KotatsuSourcesFacade(context
 - Sources screen: real list from `listSources()`, search/filter, enable/disable persisted locally (SharedPreferences), "Включить все" action, 18+ sources hidden until enabled, per-source health/last error when available.
 - Downloads screen: at least queue UI for current chapter downloads? If full download manager is not ready, show a working offline-cache/state screen with local downloads directory and clear message. Do not fake data.
 - Errors from sources must be shown non-blockingly (snackbar/banners), never crash. No hardcoded demo catalog data in release flows.
+
+## 4. v0.2.0 additive core methods
+
+Migration #2 appends tables `chapter_read(title_key, chapter_key, read_at)`, `title_chapters(title_key, chapter_key, title_json, upload_date, number, snapshot_at)` and `update_inbox(title_key, chapter_key, chapter_json, detected_at)`. Existing methods are unchanged.
+
+| method | params | data |
+|---|---|---|
+| `read.set` | `{"titleKey":"...","chapterKey":"...","read":true,"readAt"?:1767000000000}` | `{"ok":true}`; `read=false` deletes the row; `read=true` upserts (`readAt<=0`/absent = now) |
+| `read.list` | `{"titleKey"?: "..."}` | `{"items":[{"titleKey":"...","chapterKey":"...","readAt":0}]}` ordered titleKey, chapterKey; absent/blank titleKey = all |
+| `read.markAll` | `{"titleKey":"...","chapterKeys":["..."],"read":true,"readAt"?:0}` | `{"ok":true}` |
+| `updates.sync` | `{"title":TitleDto,"chapters":[ChapterDto],"baseline"?:false}` | `{"isBaseline":bool,"newChapters":[ChapterDto],"total":N}`; first sync or `baseline=true` replaces snapshot and clears inbox; otherwise new keys are diffed, inbox-deduped and returned in input order |
+| `updates.list` | `{}` | `{"items":[{"title":TitleDto,"newChapters":[ChapterDto],"checkedAt":0}]}`; only library titles with inbox rows, checkedAt = max snapshot_at, sorted checkedAt desc; prunes inbox/snapshot rows of titles no longer in library |
+| `updates.ack` | `{"titleKey":"...","chapterKeys"?:["..."]}` | `{"ok":true}`; absent chapterKeys clears the whole title inbox |
+| `catalog.alternatives` | `{"titleKey":"...","limit"?:12}` | `{"items":[TitleDto]}`; other indexed keys matching by normalized title equality, shared normalized alt title, or shared author + title-token Jaccard >= 0.6; ranked title match, alt-title match, token score, rating desc |
+| `library.migrate` | `{"fromKey":"...","toTitle":TitleDto,"chapter"?:ChapterDto,"page"?:int,"totalPages"?:int,"finished"?:bool}` | `{"ok":true,"movedHistory":bool}`; one transaction: upserts toTitle, moves/remaps history (default chapter `key = toTitle.sourceId + ":" + oldChapter.id`, sourceId = toTitle.sourceId, progress overrides only when provided, readAt = now), removes fromKey from library/history; files untouched |
+| `catalog.similar` | `{"titleKey":"...","limit"?:12}` | `{"items":[TitleDto],"reasonTags":["tagId"]}`; IDF-weighted shared canonical tags over indexed series + 0.25 same-primary-author bonus, deduped per normalized title choosing the highest score, limit clamped 1..50, top 6 reason tags by summed contribution; unknown seed returns empty lists |
+| `backup.export` | `{}` | `{"data":"<compact JSON string>","exportedAt":0}`; `data` = `{"schema":1,"exportedAt":0,"library":[TitleDto],"history":[HistoryEntryDto],"saved":[SavedSearchDto],"read":[ReadMarkDto]}`; no catalog index/downloads/cookies |
+| `backup.import` | `{"data":"<json string>"}` | `{"library":N,"history":N,"saved":N,"read":N}`; parses/validates schema==1 before one transaction that replaces library, history, saved_searches, title_chapters, update_inbox, chapter_read (catalog `series` and FTS stay); errors roll back |
+| `stats.overview` | `{}` | `{"libraryCount":0,"historyCount":0,"chaptersRead":0,"finishedChapters":0,"savedSearches":0,"topTags":[{"id":"...","count":0}],"topSources":[{"sourceId":"...","count":0}]}`; `chaptersRead` counts all `chapter_read` rows, `finishedChapters` = history finished, topTags/topSources = top 8 of library titles |
+
+Kotlin models live in `data/CoreFeatureModels.kt`; `CoreRepository.libraryMigrate` omits page/totalPages/finished when they are the typed defaults (`0`/`0`/`false`) so existing progress is preserved unless non-default overrides are passed.

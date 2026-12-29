@@ -225,7 +225,6 @@ private fun LibraryGrid(
             item(key = "library_header", span = { GridItemSpan(maxLineSpan) }) {
                 SectionHeader(
                     title = if (latest != null) "Мои тайтлы" else "Коллекция",
-                    subtitle = "${library.size} ${pluralTitles(library.size)}",
                 )
             }
             items(
@@ -342,6 +341,7 @@ private fun ContinueHero(entry: HistoryEntryDto, onClick: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
                 color = Ml.Amber,
                 trackColor = Color.White.copy(alpha = 0.18f),
+                drawStopIndicator = {},
             )
             Spacer(Modifier.height(6.dp))
             Text(
@@ -487,6 +487,7 @@ private fun HistoryRow(
                     modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    drawStopIndicator = {},
                 )
                 Spacer(Modifier.height(5.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
