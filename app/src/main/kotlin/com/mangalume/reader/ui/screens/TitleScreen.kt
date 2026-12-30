@@ -156,7 +156,8 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     ) {
         // ----------------------------------------------------------- Header
         item(key = "title_header") {
-            Box(Modifier.fillMaxWidth().heightIn(min = 400.dp)) {
+            // 360dp (was 400dp): the backdrop stays cinematic while actions and chapters sit higher.
+            Box(Modifier.fillMaxWidth().heightIn(min = 360.dp)) {
                 Box(Modifier.matchParentSize()) {
                     CoverImage(
                         url = current.bestCoverUrl(),
@@ -300,9 +301,10 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                             }
                         },
                         enabled = chapters.isNotEmpty() && !ui.chaptersLoading,
-                        modifier = Modifier.weight(1.25f).height(54.dp),
+                        // 1.1 : 1 (was 1.25 : 1) so the longer «В библиотеке» label never ellipsizes on narrow screens.
+                        modifier = Modifier.weight(1.1f).height(54.dp),
                         shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
                     ) {
                         if (ui.chaptersLoading && chapters.isEmpty()) {
                             CircularProgressIndicator(
@@ -330,7 +332,7 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                         onClick = { vm.toggleLibrary(current) },
                         modifier = Modifier.weight(1f).height(54.dp),
                         shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = if (inLibrary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = if (inLibrary) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -339,9 +341,9 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                         Icon(
                             imageVector = if (inLibrary) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = if (inLibrary) "В библиотеке" else "В библиотеку",
                             style = MaterialTheme.typography.labelLarge,
@@ -441,6 +443,10 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
         val description = current.description?.trim().orEmpty()
         if (description.isNotEmpty()) {
             item(key = "title_description") {
+                // «Читать далее» appears only when the 4-line clamp really hides text (the old
+                // `length > 160` guess showed it for descriptions that already fit and hid it for
+                // narrow screens where < 160 chars still overflowed).
+                var descOverflowing by remember(title.key) { mutableStateOf(false) }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 16.dp)) {
                     Text("Описание", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
                     Spacer(Modifier.height(6.dp))
@@ -450,9 +456,12 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = if (descExpanded) Int.MAX_VALUE else 4,
                         overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { layout ->
+                            if (!descExpanded) descOverflowing = layout.hasVisualOverflow
+                        },
                         modifier = Modifier.animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
                     )
-                    if (description.length > 160) {
+                    if (descExpanded || descOverflowing) {
                         TextButton(
                             onClick = { descExpanded = !descExpanded },
                             contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
@@ -670,7 +679,7 @@ private fun TitleShelvesBlock(
             )
             if (!inLibrary) {
                 Text(
-                    text = "тайтл добавится в библиотеку",
+                    text = "· первый выбор добавит в библиотеку",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -680,10 +689,12 @@ private fun TitleShelvesBlock(
             }
         }
         ChipFlow {
+            // 44dp chips: shelf toggles are primary actions on this screen and used to be only 30dp tall.
             categories.forEach { category ->
                 val selected = category.id in assignedIds
                 Pill(
                     text = category.name,
+                    modifier = Modifier.heightIn(min = 44.dp),
                     containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                     borderColor = if (selected) null else MaterialTheme.colorScheme.outlineVariant,
@@ -695,6 +706,7 @@ private fun TitleShelvesBlock(
             }
             Pill(
                 text = "Новая полка",
+                modifier = Modifier.heightIn(min = 44.dp),
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.primary,
                 borderColor = MaterialTheme.colorScheme.outlineVariant,
@@ -928,7 +940,7 @@ private fun AlternativeRow(
                     enabled = enabled,
                     shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.height(40.dp),
+                    modifier = Modifier.height(44.dp),
                 ) {
                     if (migrating) {
                         CircularProgressIndicator(

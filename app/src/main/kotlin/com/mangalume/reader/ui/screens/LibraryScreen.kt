@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -71,7 +72,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -81,7 +81,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.DownloadStatus
@@ -89,14 +88,12 @@ import com.mangalume.reader.MainTab
 import com.mangalume.reader.data.CategoryDto
 import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.TagInfo
-import com.mangalume.reader.data.bestCoverUrl
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.chapterDisplayTitle
 import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.historyProgress
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.pluralRecords
-import com.mangalume.reader.data.pluralTitles
 import com.mangalume.reader.data.relativeDate
 import com.mangalume.reader.data.thumbCoverUrl
 import com.mangalume.reader.lang.LANGUAGE_ALL
@@ -104,6 +101,11 @@ import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.lang.displayLanguage
 import com.mangalume.reader.lang.titleLanguageBucket
 import com.mangalume.reader.sources.TitleDto
+import com.mangalume.reader.ui.LIBRARY_SHELF_MANAGER_LABEL
+import com.mangalume.reader.ui.LibraryControlStrip
+import com.mangalume.reader.ui.LibraryLanguageChip
+import com.mangalume.reader.ui.LibraryQuickFilterChip
+import com.mangalume.reader.ui.LibraryShelfChip
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.CoverImage
 import com.mangalume.reader.ui.components.EmptyState
@@ -112,10 +114,15 @@ import com.mangalume.reader.ui.components.LoadingShimmer
 import com.mangalume.reader.ui.components.MlSegmented
 import com.mangalume.reader.ui.components.MlTopHeader
 import com.mangalume.reader.ui.components.Pill
-import com.mangalume.reader.ui.components.SectionHeader
 import com.mangalume.reader.ui.components.TitleCard
 import com.mangalume.reader.ui.components.TitleCardShimmer
+import com.mangalume.reader.ui.historySortPillText
+import com.mangalume.reader.ui.libraryControlStrip
+import com.mangalume.reader.ui.libraryHeaderSubtitle
+import com.mangalume.reader.ui.librarySortPillText
+import com.mangalume.reader.ui.shouldShowContinueHero
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.ui.toggleLibraryFilter
 
 /** Display order of the library/history language chips (only codes present in the visible data are shown). */
 private val LANGUAGE_FILTER_ORDER = listOf(
@@ -264,17 +271,44 @@ fun LibraryScreen(vm: AppViewModel) {
         selectedCategoryId = null
     }
 
+    // ------------------------------------------------- Compact top area (Library v0.8.x)
+    // Header (subtitle only when it adds information) → tabs → search field → ONE chip strip.
+    // The «Продолжить чтение» card lives in the grid and is hidden while any narrowing is active.
+    val languageFilter = activeLanguage.takeIf { it != LANGUAGE_ALL }
+    val headerSubtitle = libraryHeaderSubtitle(
+        languageFilterLabel = languageFilter?.let { displayLanguage(it) },
+        libraryCount = library.size,
+        historyCount = history.size,
+    )
+    val showContinueHero = shouldShowContinueHero(
+        hasHistory = history.isNotEmpty(),
+        libraryCount = visibleLibrary.size,
+        query = query,
+        shelfSelected = activeCategoryId != null,
+        quickFilter = activeFilter,
+        sort = activeLibrarySort,
+        languageFiltered = languageFilter != null,
+    )
+    val controlStrip = libraryControlStrip(
+        categories = if (subTab == 0) categories else emptyList(),
+        shelfCounts = shelfCounts,
+        activeCategoryId = activeCategoryId,
+        hasDownloaded = subTab == 0 && hasDownloaded,
+        hasNewChapters = subTab == 0 && hasNewChapters,
+        activeFilter = if (subTab == 0) activeFilter else LibraryFilter.ALL,
+        availableLanguages = if (showLanguageChips) availableLanguages else emptyList(),
+        activeLanguageCode = languageFilter,
+        languageLabel = { displayLanguage(it) },
+        showShelfManager = subTab == 0 && (library.isNotEmpty() || categories.isNotEmpty()),
+        showSort = if (subTab == 0) shelfLibrary.isNotEmpty() else history.isNotEmpty(),
+    )
+
     LaunchedEffect(Unit) { vm.onLibraryTabEnter() }
 
     Column(Modifier.fillMaxSize()) {
         MlTopHeader(
             title = "Библиотека",
-            subtitle = when {
-                activeLanguage != LANGUAGE_ALL && library.isEmpty() && history.isEmpty() ->
-                    "Фильтр «${displayLanguage(activeLanguage)}»: пока пусто"
-                library.isEmpty() && history.isEmpty() -> "Ваша коллекция и прогресс чтения"
-                else -> "${library.size} ${pluralTitles(library.size)} · ${history.size} ${pluralRecords(history.size)} в истории"
-            },
+            subtitle = headerSubtitle,
             actions = {
                 CircleIconButton(Icons.Rounded.Hub, "Источники", onClick = vm::openSources)
                 CircleIconButton(Icons.Rounded.Settings, "Настройки", onClick = vm::openSettings)
@@ -286,129 +320,56 @@ fun LibraryScreen(vm: AppViewModel) {
             onSelect = { subTab = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = 20.dp)
+                .padding(top = 2.dp, bottom = 6.dp),
         )
         LibrarySearchField(
             value = query,
             onValueChange = { query = it.take(80) },
             placeholder = if (subTab == 0) "Поиск по библиотеке…" else "Поиск по истории…",
-            modifier = Modifier.padding(horizontal = 20.dp).padding(top = 2.dp, bottom = 6.dp),
+            modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 4.dp),
         )
-        if (showLanguageChips) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LibraryChip(
-                    label = "Все",
-                    selected = activeLanguage == LANGUAGE_ALL,
-                    onClick = { selectLanguageFilter(LANGUAGE_ALL) },
-                )
-                availableLanguages.forEach { code ->
-                    LibraryChip(
-                        label = displayLanguage(code),
-                        selected = activeLanguage == code,
-                        onClick = { selectLanguageFilter(code) },
-                    )
-                }
+        // Single chip strip for both tabs: shelves (+ manager), quick filters and language chips
+        // scroll horizontally; the sort pill stays pinned at the end. A selected quick-filter chip
+        // toggles back to «Все» on a second tap.
+        if (!controlStrip.isEmpty) {
+            val sortLabel = if (subTab == 0) librarySortLabel(activeLibrarySort) else historySortLabel(historySort)
+            val sortPillText = if (subTab == 0) librarySortPillText(activeLibrarySort) else historySortPillText(historySort)
+            val sortOptions = if (subTab == 0) {
+                librarySortOptions.map { librarySortLabel(it) }
+            } else {
+                HISTORY_SORT_OPTIONS.map { historySortLabel(it) }
             }
-        }
-        // Shelf chips («полки»): only on «Мои тайтлы», shown while the library or at least one shelf exists.
-        if (subTab == 0 && (library.isNotEmpty() || categories.isNotEmpty())) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LibraryChip(
-                    label = "Все",
-                    selected = activeCategoryId == null,
-                    onClick = { selectedCategoryId = null },
-                )
-                categories.forEach { category ->
-                    val count = shelfCounts[category.id] ?: 0
-                    LibraryChip(
-                        label = if (count > 0) "${category.name} · $count" else category.name,
-                        selected = activeCategoryId == category.id,
-                        onClick = { selectedCategoryId = category.id },
-                    )
-                }
-                Pill(
-                    text = "Управление",
-                    leadingIcon = Icons.Rounded.Tune,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                    onClick = { showShelfManager = true },
-                    textStyle = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                )
+            val sortSelectedIndex = if (subTab == 0) {
+                librarySortOptions.indexOf(activeLibrarySort).coerceAtLeast(0)
+            } else {
+                HISTORY_SORT_OPTIONS.indexOf(historySort).coerceAtLeast(0)
             }
-        }
-        // Tab-specific quick filters + sort menu (hidden while the tab's base list is empty).
-        if ((subTab == 0 && shelfLibrary.isNotEmpty()) || (subTab == 1 && history.isNotEmpty())) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (subTab == 0) {
-                    Row(
-                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LibraryChip(
-                            label = "Все",
-                            selected = activeFilter == LibraryFilter.ALL,
-                            onClick = { libraryFilter = LibraryFilter.ALL },
-                        )
-                        if (hasDownloaded) {
-                            LibraryChip(
-                                label = "Скачано",
-                                selected = activeFilter == LibraryFilter.DOWNLOADED,
-                                onClick = { libraryFilter = LibraryFilter.DOWNLOADED },
-                            )
-                        }
-                        if (hasNewChapters) {
-                            LibraryChip(
-                                label = "Есть новые главы",
-                                selected = activeFilter == LibraryFilter.NEW_CHAPTERS,
-                                onClick = { libraryFilter = LibraryFilter.NEW_CHAPTERS },
-                            )
-                        }
+            LibraryControlStripRow(
+                strip = controlStrip,
+                onShelfClick = { chip -> selectedCategoryId = chip.id },
+                onQuickFilterClick = { chip -> libraryFilter = toggleLibraryFilter(activeFilter, chip.filter) },
+                onLanguageClick = { chip -> selectLanguageFilter(chip.code ?: LANGUAGE_ALL) },
+                onManageShelves = { showShelfManager = true },
+                sortLabel = sortLabel,
+                sortPillText = sortPillText,
+                sortOptions = sortOptions,
+                sortSelectedIndex = sortSelectedIndex,
+                onSortSelect = { index ->
+                    if (subTab == 0) {
+                        librarySortOptions.getOrNull(index)?.let { librarySort = it }
+                    } else {
+                        HISTORY_SORT_OPTIONS.getOrNull(index)?.let { historySort = it }
                     }
-                    SortMenuPill(
-                        label = librarySortLabel(activeLibrarySort),
-                        options = librarySortOptions.map { librarySortLabel(it) },
-                        selectedIndex = librarySortOptions.indexOf(activeLibrarySort).coerceAtLeast(0),
-                        onSelect = { idx -> librarySortOptions.getOrNull(idx)?.let { librarySort = it } },
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                    SortMenuPill(
-                        label = historySortLabel(historySort),
-                        options = HISTORY_SORT_OPTIONS.map { historySortLabel(it) },
-                        selectedIndex = HISTORY_SORT_OPTIONS.indexOf(historySort).coerceAtLeast(0),
-                        onSelect = { idx -> HISTORY_SORT_OPTIONS.getOrNull(idx)?.let { historySort = it } },
-                    )
-                }
-            }
+                },
+            )
         }
         Box(Modifier.fillMaxSize()) {
             if (subTab == 0) {
                 LibraryGrid(
                     library = visibleLibrary,
-                    history = history,
+                    latestHistory = history.firstOrNull(),
+                    showContinueHero = showContinueHero,
                     aliasIndex = aliasIndex,
                     loading = loading,
                     error = error,
@@ -477,7 +438,8 @@ fun LibraryScreen(vm: AppViewModel) {
 @Composable
 private fun LibraryGrid(
     library: List<TitleDto>,
-    history: List<HistoryEntryDto>,
+    latestHistory: HistoryEntryDto?,
+    showContinueHero: Boolean,
     aliasIndex: Map<String, TagInfo>,
     loading: Boolean,
     error: String?,
@@ -496,20 +458,19 @@ private fun LibraryGrid(
     onGoSearch: () -> Unit,
     onResetLanguageFilter: () -> Unit,
 ) {
-    // [library] is the final search/filter/sorted list; [history] is language-filtered by the caller,
-    // so "Продолжить чтение" stays pinned to the latest read entry while searching.
-    val latest = history.firstOrNull()
+    // No section header above the cards: the grid follows the single control strip directly, so the
+    // first row of covers starts right under the compact «Продолжить чтение» card.
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 148.dp),
         state = gridState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 28.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (latest != null) {
+        if (showContinueHero && latestHistory != null) {
             item(key = "continue_hero", span = { GridItemSpan(maxLineSpan) }) {
-                ContinueHero(entry = latest, onClick = { onContinue(latest) })
+                ContinueCard(entry = latestHistory, onClick = { onContinue(latestHistory) })
             }
         }
         if (error != null && library.isEmpty()) {
@@ -522,11 +483,6 @@ private fun LibraryGrid(
             }
         }
         if (library.isNotEmpty()) {
-            item(key = "library_header", span = { GridItemSpan(maxLineSpan) }) {
-                SectionHeader(
-                    title = if (latest != null) "Мои тайтлы" else "Коллекция",
-                )
-            }
             items(
                 items = library,
                 key = { "lib_${it.key}" },
@@ -701,40 +657,130 @@ private fun LibrarySearchField(
     )
 }
 
-/** Pill showing the current sort order; opens a single-choice dropdown menu on tap. */
+/**
+ * Single horizontally scrollable chip row above the Library content: shelves (when any) + «Управление»,
+ * quick filters and language chips scroll on the left; the sort pill stays pinned on the right.
+ */
+@Composable
+private fun LibraryControlStripRow(
+    strip: LibraryControlStrip,
+    onShelfClick: (LibraryShelfChip) -> Unit,
+    onQuickFilterClick: (LibraryQuickFilterChip) -> Unit,
+    onLanguageClick: (LibraryLanguageChip) -> Unit,
+    onManageShelves: () -> Unit,
+    sortLabel: String,
+    sortPillText: String?,
+    sortOptions: List<String>,
+    sortSelectedIndex: Int,
+    onSortSelect: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(top = 2.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            strip.shelfChips.forEach { chip ->
+                LibraryChip(
+                    label = chip.label,
+                    selected = chip.selected,
+                    onClick = { onShelfClick(chip) },
+                )
+            }
+            if (strip.showShelfManager) {
+                Pill(
+                    text = LIBRARY_SHELF_MANAGER_LABEL,
+                    leadingIcon = Icons.Rounded.Tune,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                    onClick = onManageShelves,
+                    textStyle = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                )
+            }
+            strip.quickFilterChips.forEach { chip ->
+                LibraryChip(
+                    label = chip.label,
+                    selected = chip.selected,
+                    onClick = { onQuickFilterClick(chip) },
+                )
+            }
+            strip.languageChips.forEach { chip ->
+                LibraryChip(
+                    label = chip.label,
+                    selected = chip.selected,
+                    onClick = { onLanguageClick(chip) },
+                )
+            }
+        }
+        if (strip.showSort) {
+            SortMenuPill(
+                label = sortLabel,
+                compactText = sortPillText,
+                options = sortOptions,
+                selectedIndex = sortSelectedIndex,
+                onSelect = onSortSelect,
+            )
+        }
+    }
+}
+
+/**
+ * Compact sort pill: icon-only while the default order is active (keeps the chip strip roomy),
+ * icon + current order when a non-default sort is selected. Opens a single-choice dropdown menu.
+ */
 @Composable
 private fun SortMenuPill(
     label: String,
+    compactText: String?,
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val shape = CircleShape
+    val active = compactText != null
+    val container = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+    val contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val iconTint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
     Box {
         Row(
             modifier = Modifier
-                .heightIn(min = 44.dp)
+                .height(44.dp)
+                .widthIn(min = 44.dp)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .background(container)
+                .then(
+                    if (active) Modifier else Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                )
                 .clickable(role = Role.Button) { expanded = true }
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = if (active) 12.dp else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.Center,
         ) {
             Icon(
                 imageVector = Icons.Rounded.Sort,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp),
+                contentDescription = "Сортировка: $label",
+                tint = iconTint,
+                modifier = Modifier.size(if (active) 16.dp else 19.dp),
             )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-            )
+            if (compactText != null) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = compactText,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = contentColor,
+                    maxLines = 1,
+                )
+            }
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEachIndexed { index, option ->
@@ -760,124 +806,93 @@ private fun SortMenuPill(
     }
 }
 
+/**
+ * Compact single-row «Продолжить чтение» card (~64dp): cover thumb, title, chapter + progress line,
+ * thin progress bar and a round play badge. The whole card is the single click target (no nested
+ * clickable, so TalkBack exposes one action); tapping it opens the reader exactly as before.
+ */
 @Composable
-private fun ContinueHero(entry: HistoryEntryDto, onClick: () -> Unit) {
+private fun ContinueCard(entry: HistoryEntryDto, onClick: () -> Unit) {
     val title = entry.title
-    val shape = RoundedCornerShape(28.dp)
+    val shape = RoundedCornerShape(22.dp)
     val progress = historyProgress(entry)
-    Box(
+    val progressText = when {
+        entry.finished -> "дочитана"
+        entry.totalPages > 0 -> "${entry.page + 1} из ${entry.totalPages} · ${(progress * 100).toInt()}%"
+        else -> "Прогресс сохранён"
+    }
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 200.dp)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .clickable(onClickLabel = "Продолжить чтение", onClick = onClick)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        MaterialTheme.colorScheme.surfaceContainerLow,
+                    )
+                )
+            )
+            .border(1.dp, Ml.Lavender.copy(alpha = 0.22f), shape)
+            .clickable(onClickLabel = "Продолжить чтение", role = Role.Button, onClick = onClick)
+            .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         CoverImage(
-            url = title.bestCoverUrl(),
+            url = title.thumbCoverUrl(),
             title = title.title,
-            modifier = Modifier.matchParentSize(),
-            shape = shape,
+            modifier = Modifier.width(38.dp).height(52.dp),
+            shape = RoundedCornerShape(12.dp),
         )
-        Box(
-            Modifier
-                .matchParentSize()
-                .background(
-                    Brush.horizontalGradient(
-                        listOf(
-                            Color(0xFF0B0A12).copy(alpha = 0.96f),
-                            Color(0xFF0B0A12).copy(alpha = 0.84f),
-                            Color(0xFF0B0A12).copy(alpha = 0.30f),
-                        )
-                    )
-                )
-        )
-        Box(
-            Modifier
-                .matchParentSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color(0xFF0B0A12).copy(alpha = 0.55f))
-                    )
-                )
-        )
-        Column(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxWidth(0.80f)
-                .padding(18.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(Ml.Amber))
-                Text(
-                    text = "ПРОДОЛЖИТЬ ЧТЕНИЕ",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Ml.Amber,
-                    letterSpacing = 1.1.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
+        Column(Modifier.weight(1f)) {
             Text(
                 text = title.title,
-                style = MaterialTheme.typography.headlineSmall,
-                color = Color.White,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = chapterDisplayTitle(entry.chapter),
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.72f),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
-                color = Ml.Amber,
-                trackColor = Color.White.copy(alpha = 0.18f),
-                drawStopIndicator = {},
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = when {
-                    entry.finished -> "Глава дочитана"
-                    entry.totalPages > 0 -> "Страница ${entry.page + 1} из ${entry.totalPages} · ${(progress * 100).toInt()}%"
-                    else -> "Прогресс сохранён"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.66f),
-            )
-            Spacer(Modifier.height(12.dp))
-            // Visual call-to-action only: the whole hero card above is the single click target
-            // (no nested clickable, so TalkBack exposes one action instead of two).
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Ml.Lavender)
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = Ml.OnLavender,
-                    modifier = Modifier.size(18.dp),
+            Spacer(Modifier.height(1.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = chapterDisplayTitle(entry.chapter),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "Продолжить",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = Ml.OnLavender,
-                    fontWeight = FontWeight.Bold,
+                    text = progressText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (entry.finished) Ml.Mint else Ml.AmberSoft,
+                    maxLines = 1,
                 )
             }
+            Spacer(Modifier.height(5.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = Ml.Amber,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                drawStopIndicator = {},
+            )
+        }
+        // Visual call-to-action only: the whole card above is the single click target.
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Ml.Lavender),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = null,
+                tint = Ml.OnLavender,
+                modifier = Modifier.size(22.dp),
+            )
         }
     }
 }

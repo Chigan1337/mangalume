@@ -13,7 +13,7 @@ import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.lang.LANGUAGE_ALL
 import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.lang.searchLanguageLabel
-import com.mangalume.reader.lang.sourceMatchesLanguage
+import com.mangalume.reader.lang.selectLanguageSources
 import com.mangalume.reader.lang.titlesMatchingLanguage
 import com.mangalume.reader.languageCode
 import com.mangalume.reader.sources.NativeFilterRequest
@@ -93,6 +93,10 @@ data class SearchState(
     val skippedUnhealthy: Int = 0,
     /** True when the overall search budget elapsed before every attempted source was checked. */
     val budgetExceeded: Boolean = false,
+    /** True when no source matched the requested search language, so all selected sources were searched. */
+    val languageFallback: Boolean = false,
+    /** True when PINNED had no visible sources and the search fell back to ALL. */
+    val scopeFallback: Boolean = false,
 ) {
     val isZeroResult: Boolean get() = finished && items.isEmpty()
 }
@@ -102,6 +106,90 @@ internal data class SourceSelection(
     val attempted: List<SourceDto>,
     val skipped: Int,
 )
+
+/** Result of resolving the requested scope against the currently visible sources. */
+internal data class ScopeSourceSelection(
+    val effectiveScope: SearchScope,
+    val sources: List<SourceDto>,
+    val scopeFallback: Boolean,
+)
+
+/**
+ * Resolves the visible source pool for [selectedScope]. PINNED keeps working normally whenever at least one
+ * pinned source is visible; when PINNED is empty while ALL has visible enabled sources (for example after the
+ * user disabled every non-adult source and the remaining 18+ sources are unpinned), the search falls back to
+ * ALL instead of reporting "no pinned sources" and showing nothing.
+ */
+internal fun resolveScopeSources(
+    selectedScope: SearchScope,
+    pinnedVisible: List<SourceDto>,
+    allVisible: List<SourceDto>,
+): ScopeSourceSelection = when {
+    selectedScope == SearchScope.PINNED && pinnedVisible.isEmpty() && allVisible.isNotEmpty() ->
+        ScopeSourceSelection(SearchScope.ALL, allVisible, scopeFallback = true)
+    selectedScope == SearchScope.PINNED ->
+        ScopeSourceSelection(SearchScope.PINNED, pinnedVisible, scopeFallback = false)
+    else ->
+        ScopeSourceSelection(SearchScope.ALL, allVisible, scopeFallback = false)
+}
+
+/**
+ * Builds the user-facing selection notice for one search, or null when nothing needs explaining.
+ * Pure so the fallback wording and priorities stay unit-tested independently of the coroutine fan-out.
+ */
+internal fun searchSelectionMessage(
+    sourceLoadError: String?,
+    selectedScope: SearchScope,
+    scopeFallback: Boolean,
+    poolSize: Int,
+    languageFallback: Boolean,
+    wantedLanguage: String,
+    languageSkipped: Int,
+    attemptedEmpty: Boolean,
+    skipped: Int,
+    skippedNotHealthy: Int,
+    skippedByCap: Int,
+    maxAll: Int = SearchCoordinator.MAX_ALL_SOURCES_PER_SEARCH,
+): String? {
+    val languageLabel = searchLanguageLabel(wantedLanguage)
+    return when {
+        poolSize == 0 && sourceLoadError != null ->
+            "Не удалось загрузить список источников: $sourceLoadError"
+        poolSize == 0 && selectedScope == SearchScope.PINNED ->
+            "Нет закреплённых источников. Закрепите источники в разделе «Источники» или выберите «Все проверенные»."
+        poolSize == 0 ->
+            "Нет включённых источников. Включите источники в разделе «Источники»."
+        attemptedEmpty -> buildString {
+            append("Нет доступных источников: $skipped пропущено (кулдаун после ошибок). Сбросьте здоровье в разделе «Источники» или включите проверенные.")
+            if (languageFallback) {
+                append(" Язык «$languageLabel»: подходящих источников нет — рассматривались все выбранные источники.")
+            }
+        }
+        languageFallback || scopeFallback || skipped > 0 || languageSkipped > 0 -> buildString {
+            if (languageFallback) {
+                if (scopeFallback) {
+                    append("Язык «$languageLabel»: подходящих источников нет — ищу по всем проверенным источникам ($poolSize). ")
+                } else {
+                    append("Язык «$languageLabel»: подходящих источников нет — ищу по всем выбранным источникам ($poolSize). ")
+                }
+            } else if (scopeFallback) {
+                append("Закреплённых источников нет — ищу по всем проверенным источникам ($poolSize). ")
+            }
+            if (skipped > 0) {
+                append("Пропущено проблемных источников: $skipped")
+                val reasons = ArrayList<String>()
+                if (skippedNotHealthy > 0) reasons.add("кулдаун/не проверены: $skippedNotHealthy")
+                if (skippedByCap > 0) reasons.add("сверх лимита $maxAll за поиск: $skippedByCap")
+                if (reasons.isNotEmpty()) append(" (${reasons.joinToString(", ")})")
+                append(". ")
+            }
+            if (languageSkipped > 0) {
+                append("Язык «$languageLabel»: не участвуют источники других языков: $languageSkipped.")
+            }
+        }.trim()
+        else -> null
+    }
+}
 
 /**
  * Fan-out timing policy for one live search. Pure data so the wave/budget math is unit-testable:
@@ -388,28 +476,38 @@ class SearchCoordinator(
             val localeOf: (String) -> String? = { sourceId ->
                 srcState.sources.firstOrNull { it.id == sourceId }?.locale
             }
-            // Content-language separation: strict mode keeps only sources of the chosen language;
-            // non-strict keeps that language + ambiguous multi-language sources (never other single languages).
+            // Scope selection: PINNED with no visible pinned sources falls back to ALL when enabled sources exist
+            // (e.g. after disabling every non-adult source while the remaining 18+ sources are unpinned).
+            val scopeSelection = resolveScopeSources(
+                selectedScope = scopeSel,
+                pinnedVisible = srcState.pinnedVisible(adult),
+                allVisible = srcState.enabledVisible(adult),
+            )
+            val effectiveScope = scopeSelection.effectiveScope
+            val scopeFallback = scopeSelection.scopeFallback
+            val rawBeforeLanguage: List<SourceDto> = scopeSelection.sources
+            // Content-language separation: strict mode keeps only sources of the chosen language; non-strict
+            // keeps that language + ambiguous multi-language sources (never other single languages). When the
+            // selected pool has sources but none matches the wanted language (e.g. only 18+ English/other gallery
+            // sources are enabled while the search language is strict Russian), gracefully search all of them
+            // and relax the title-language filter for this run (effectiveLanguage = "all").
+            val languageSelection = selectLanguageSources(rawBeforeLanguage, wantedLanguage, strictLanguage)
+            val effectiveLanguage = languageSelection.effectiveLanguage
+            val languageFallback = languageSelection.fallback
+            val rawSelected = languageSelection.selected
+            val languageSkipped = languageSelection.skippedByLanguage
             // Recompute from the raw catalog with the real source locales (not from the cold-start pre-filter,
             // which could not know that a Latin-only title belongs to a source of the wanted language).
-            baseCatalog = if (wantedLanguage == LANGUAGE_ALL) {
+            baseCatalog = if (effectiveLanguage == LANGUAGE_ALL) {
                 rawCatalog
             } else {
-                titlesMatchingLanguage(rawCatalog, localeOf, wantedLanguage, strictLanguage)
+                titlesMatchingLanguage(rawCatalog, localeOf, effectiveLanguage, strictLanguage)
             }
-            val rawBeforeLanguage: List<SourceDto> = when (scopeSel) {
-                SearchScope.PINNED -> srcState.pinnedVisible(adult)
-                SearchScope.ALL -> srcState.enabledVisible(adult)
-            }
-            val rawSelected = rawBeforeLanguage.filter {
-                sourceMatchesLanguage(it.locale, wantedLanguage, strictLanguage)
-            }
-            val languageSkipped = rawBeforeLanguage.size - rawSelected.size
             val now = System.currentTimeMillis()
             val selection = selectSourcesForSearch(
                 candidates = rawSelected,
                 pinnedIds = srcState.pinnedIds,
-                scope = scopeSel,
+                scope = effectiveScope,
                 isSearchable = { healthStore.isSearchable(it, now) },
             )
             val attempted = selection.attempted
@@ -420,35 +518,22 @@ class SearchCoordinator(
             val skippedNotHealthy = rawSelected.count { !healthStore.isSearchable(it.id, now) }
             val skippedByCap = (skipped - skippedNotHealthy).coerceAtLeast(0)
 
-            val languageLabel = searchLanguageLabel(wantedLanguage)
-            val selectionMessage = when {
-                rawBeforeLanguage.isEmpty() && srcState.error != null ->
-                    "Не удалось загрузить список источников: ${srcState.error}"
-                rawBeforeLanguage.isEmpty() && scopeSel == SearchScope.PINNED ->
-                    "Нет закреплённых источников. Закрепите источники в разделе «Источники» или выберите «Все проверенные»."
-                rawBeforeLanguage.isEmpty() ->
-                    "Нет включённых источников. Включите источники в разделе «Источники»."
-                rawSelected.isEmpty() ->
-                    "Нет источников на языке «$languageLabel» в выбранной области. Включите источники этого языка в разделе «Источники» или смените язык поиска в настройках."
-                attempted.isEmpty() ->
-                    "Нет доступных источников: $skipped пропущено (кулдаун после ошибок). Сбросьте здоровье в разделе «Источники» или включите проверенные."
-                skipped > 0 || languageSkipped > 0 -> buildString {
-                    if (skipped > 0) {
-                        append("Пропущено проблемных источников: $skipped")
-                        val reasons = ArrayList<String>()
-                        if (skippedNotHealthy > 0) reasons.add("кулдаун/не проверены: $skippedNotHealthy")
-                        if (skippedByCap > 0) reasons.add("сверх лимита $MAX_ALL_SOURCES_PER_SEARCH за поиск: $skippedByCap")
-                        if (reasons.isNotEmpty()) append(" (${reasons.joinToString(", ")})")
-                        append(". ")
-                    }
-                    if (languageSkipped > 0) {
-                        append("Язык «$languageLabel»: не участвуют источники других языков: $languageSkipped.")
-                    }
-                }.trim()
-                else -> null
-            }
+            val selectionMessage = searchSelectionMessage(
+                sourceLoadError = srcState.error,
+                selectedScope = scopeSel,
+                scopeFallback = scopeFallback,
+                poolSize = rawBeforeLanguage.size,
+                languageFallback = languageFallback,
+                wantedLanguage = wantedLanguage,
+                languageSkipped = languageSkipped,
+                attemptedEmpty = attempted.isEmpty(),
+                skipped = skipped,
+                skippedNotHealthy = skippedNotHealthy,
+                skippedByCap = skippedByCap,
+            )
             _state.update { s ->
                 if (s.requestId != id) s else s.copy(
+                    scope = effectiveScope,
                     perSource = attempted.map { SourceSearchState(it.id, it.name.ifBlank { it.id }) },
                     totalSelected = attempted.size,
                     skippedUnhealthy = skipped,
@@ -457,6 +542,8 @@ class SearchCoordinator(
                     catalogCount = baseCatalog.size,
                     cachedCount = baseCatalog.size,
                     fromCache = baseCatalog.isNotEmpty(),
+                    languageFallback = languageFallback,
+                    scopeFallback = scopeFallback,
                 )
             }
             if (attempted.isEmpty()) {
@@ -480,7 +567,7 @@ class SearchCoordinator(
             val hasQuery = query.isNotBlank()
             val constrained = filter.isConstrained()
             val discover = !hasQuery && !constrained
-            val policy = searchFanOutPolicy(scopeSel, discover)
+            val policy = searchFanOutPolicy(effectiveScope, discover)
             val maxPages = policy.maxPages
             val sourceTimeoutMs = policy.perSourceTimeoutMs
             val workerCount = minOf(policy.concurrency, attempted.size)

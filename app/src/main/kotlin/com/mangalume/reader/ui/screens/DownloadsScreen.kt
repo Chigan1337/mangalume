@@ -209,7 +209,8 @@ private fun DownloadActiveCard(
                     text = task.titleName,
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    // Two lines like the finished card: long titles used to be cut after one line.
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(

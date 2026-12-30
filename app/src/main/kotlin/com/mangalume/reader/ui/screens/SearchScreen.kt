@@ -653,10 +653,19 @@ fun SearchScreen(vm: AppViewModel) {
                 val message = state.message
                 if (message != null) {
                     item(key = "state_message", span = { GridItemSpan(maxLineSpan) }) {
+                        val languageFallbackAction = state.languageFallback && state.totalSelected > 0
                         MessageCard(
                             text = message,
-                            actionLabel = if (state.totalSelected == 0) "Открыть источники" else null,
-                            onAction = if (state.totalSelected == 0) ({ vm.openSources() }) else null,
+                            actionLabel = when {
+                                languageFallbackAction -> "Искать на всех языках"
+                                state.totalSelected == 0 -> "Открыть источники"
+                                else -> null
+                            },
+                            onAction = when {
+                                languageFallbackAction -> ({ vm.searchAllLanguages() })
+                                state.totalSelected == 0 -> ({ vm.openSources() })
+                                else -> null
+                            },
                         )
                     }
                 }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -110,6 +112,7 @@ import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.buildTagLabelMap
 import com.mangalume.reader.data.pluralTitles
+import com.mangalume.reader.ui.aiQueryChipDisplays
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.MlTopHeader
@@ -576,37 +579,29 @@ private fun AiHeroCard(
             )
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // The top bar already says «ИИ-поиск», so the hero leads with the action instead of repeating it.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(50.dp)
-                        .clip(RoundedCornerShape(17.dp))
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Brush.linearGradient(listOf(Ml.LavenderDeep, MaterialTheme.colorScheme.primaryContainer))),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "ИИ-поиск",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Pill(
-                            text = "ИИ-агент",
-                            containerColor = Ml.Mint.copy(alpha = 0.15f),
-                            contentColor = Ml.Mint,
-                            textStyle = MaterialTheme.typography.labelSmall,
-                        )
-                    }
                     Text(
-                        text = "Опишите сюжет словами — ИИ вспомнит похожие произведения и найдёт их в каталоге, источниках и в сети",
+                        text = "Опишите сюжет",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "ИИ вспомнит похожие произведения и найдёт их в каталоге, онлайн-источниках и в сети",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),
@@ -640,16 +635,18 @@ private fun AiHeroCard(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                 )
                             }
-                            Box(Modifier.fillMaxWidth().padding(end = 26.dp)) { inner() }
+                            // end = 40dp keeps the first line clear of the 40dp clear-field button.
+                            Box(Modifier.fillMaxWidth().padding(end = 40.dp)) { inner() }
                         }
                     },
                 )
                 if (query.isNotEmpty()) {
+                    // 40dp touch target (was 30dp) for the clear-field button.
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .size(30.dp)
+                            .padding(4.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.08f))
                             .clickable(role = Role.Button) { onQueryChange("") },
@@ -659,27 +656,34 @@ private fun AiHeroCard(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Очистить поле",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
             }
 
-            // Example prompt chips: tap fills the field.
+            // Example prompt chips: one horizontally scrollable row (was a 5-row wrap) so the
+            // «Найти с ИИ» button stays above the fold on small screens; tap fills the field.
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "Примеры запросов",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                ChipFlow {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     AI_EXAMPLE_PROMPTS.forEachIndexed { index, example ->
                         val featured = index == 0
                         Pill(
                             text = example.label,
-                            modifier = Modifier.semantics {
-                                contentDescription = "Пример запроса: ${example.label} — ${example.prompt}"
-                            },
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .semantics {
+                                    contentDescription = "Пример запроса: ${example.label} — ${example.prompt}"
+                                },
                             leadingIcon = if (featured) Icons.Rounded.AutoAwesome else Icons.Rounded.TipsAndUpdates,
                             containerColor = if (featured) Ml.Lavender.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.08f),
                             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -1066,8 +1070,11 @@ private fun AiPlanChips(
 ) {
     val candidates = remember(plan.titleCandidates) { aiTitleCandidateDisplays(plan.titleCandidates) }
     val keywords = remember(plan.plotKeywords, plan.queries) { plotKeywordChips(plan.plotKeywords, plan.queries) }
+    // Model queries are cleaned, clipped and capped so a plan with 5+ long queries stays compact.
+    val queryChips = remember(plan.queries) { aiQueryChipDisplays(plan.queries) }
+    var showAllQueries by remember(plan.queries) { mutableStateOf(false) }
     val hasTags = plan.includeTags.isNotEmpty() || plan.excludeTags.isNotEmpty()
-    val hasPhrases = showQueries && (plan.queries.isNotEmpty() || keywords.isNotEmpty())
+    val hasPhrases = showQueries && (queryChips.labels.isNotEmpty() || keywords.isNotEmpty())
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (candidates.isNotEmpty()) {
             AiTitleCandidatesBlock(candidates)
@@ -1110,12 +1117,24 @@ private fun AiPlanChips(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 ChipFlow {
-                    plan.queries.forEach { q ->
+                    val shownQueries = if (showAllQueries) queryChips.labels else queryChips.visible
+                    shownQueries.forEach { q ->
                         Pill(
                             text = "«$q»",
                             leadingIcon = Icons.Rounded.Search,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MaterialTheme.colorScheme.onSurface,
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    if (queryChips.hiddenCount > 0) {
+                        // Collapsed by default: «+ ещё N» reveals the remaining model queries inline.
+                        Pill(
+                            text = if (showAllQueries) "Свернуть" else "+ ещё ${queryChips.hiddenCount}",
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                            borderColor = MaterialTheme.colorScheme.outlineVariant,
+                            onClick = { showAllQueries = !showAllQueries },
                             textStyle = MaterialTheme.typography.labelSmall,
                         )
                     }
@@ -1300,30 +1319,32 @@ private fun AiSummaryCard(
                         onClick = onSearchMore,
                         modifier = Modifier.weight(1f).height(46.dp),
                         shape = RoundedCornerShape(16.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = "Искать ещё",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     OutlinedButton(
                         onClick = onEditQuery,
                         modifier = Modifier.weight(1f).height(46.dp),
                         shape = RoundedCornerShape(16.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = "Изменить запрос",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1630,21 +1651,33 @@ private fun AiEmptyState(
                     onClick = onSearchMore,
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) {
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Искать ещё", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Искать ещё",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OutlinedButton(
                     onClick = onEditQuery,
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Изменить запрос", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Изменить запрос",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -1749,22 +1782,33 @@ private fun AiErrorCard(
                     onClick = onRetry,
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Повторить", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Повторить",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (needsSettings) {
                     OutlinedButton(
                         onClick = onOpenSettings,
                         modifier = Modifier.weight(1f).height(46.dp),
                         shape = RoundedCornerShape(16.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Настроить ИИ", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Настроить ИИ",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

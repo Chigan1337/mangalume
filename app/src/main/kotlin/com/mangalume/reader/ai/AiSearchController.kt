@@ -13,8 +13,9 @@ import com.mangalume.reader.enabledVisible
 import com.mangalume.reader.isTimeoutFailure
 import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.lang.LanguageVerdict
+import com.mangalume.reader.lang.effectiveSearchLanguageForSources
 import com.mangalume.reader.lang.languageVerdict
-import com.mangalume.reader.lang.sourceMatchesLanguage
+import com.mangalume.reader.lang.selectLanguageSources
 import com.mangalume.reader.lang.titlesMatchingLanguage
 import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
 import com.mangalume.reader.ratings.hasAverageAcrossSources
@@ -855,7 +856,11 @@ class AiSearchController(
         val languageKeys = if (srcState.loaded) {
             val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
             val strict = LanguagePreferences.searchSettings(prefs).strict
-            titlesMatchingLanguage(titles, localeOf, language, strict).map { it.key }.toSet()
+            // Graceful fallback shared with regular search: when no visible enabled source matches the wanted
+            // language (e.g. only 18+ English/other sources while search language is strict Russian), keep the
+            // catalog matches instead of dropping every Latin/foreign title.
+            val effective = effectiveSearchLanguageForSources(srcState.enabledVisible(adultAllowed), language, strict)
+            titlesMatchingLanguage(titles, localeOf, effective, strict).map { it.key }.toSet()
         } else {
             titlesMatchingLanguageWhenLocalesUnknown(titles, language).map { it.key }.toSet()
         }
@@ -884,8 +889,9 @@ class AiSearchController(
         val srcState = sources.state.value
         if (!srcState.loaded || srcState.error != null) return emptyList()
         val strict = LanguagePreferences.searchSettings(prefs).strict
+        val languageSources = selectLanguageSources(srcState.enabledVisible(adultAllowed), language, strict).selected
         val selected = selectSourcesForSearch(
-            candidates = srcState.enabledVisible(adultAllowed).filter { sourceMatchesLanguage(it.locale, language, strict) },
+            candidates = languageSources,
             pinnedIds = srcState.pinnedIds,
             scope = SearchScope.ALL,
             isSearchable = { healthStore.isSearchable(it) },
@@ -1127,7 +1133,10 @@ class AiSearchController(
         val filtered = if (srcState.loaded) {
             val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
             val strict = LanguagePreferences.searchSettings(prefs).strict
-            titlesMatchingLanguage(titles, localeOf, language, strict)
+            // Same graceful fallback as regular search: relax the title-language filter only when no visible
+            // enabled source matches the wanted language; normal users keep strict separation unchanged.
+            val effective = effectiveSearchLanguageForSources(srcState.enabledVisible(adultAllowed), language, strict)
+            titlesMatchingLanguage(titles, localeOf, effective, strict)
         } else {
             titlesMatchingLanguageWhenLocalesUnknown(titles, language)
         }
@@ -1153,8 +1162,7 @@ class AiSearchController(
             return 0
         }
         val strict = LanguagePreferences.searchSettings(prefs).strict
-        val languageSources = srcState.enabledVisible(adultAllowed)
-            .filter { sourceMatchesLanguage(it.locale, language, strict) }
+        val languageSources = selectLanguageSources(srcState.enabledVisible(adultAllowed), language, strict).selected
         val selection = selectSourcesForSearch(
             candidates = languageSources,
             pinnedIds = srcState.pinnedIds,
@@ -1257,8 +1265,9 @@ class AiSearchController(
         val srcState = sources.state.value
         if (!srcState.loaded || srcState.error != null) return emptyList()
         val strict = LanguagePreferences.searchSettings(prefs).strict
+        val languageSources = selectLanguageSources(srcState.enabledVisible(adultAllowed), language, strict).selected
         val selected = selectSourcesForSearch(
-            candidates = srcState.enabledVisible(adultAllowed).filter { sourceMatchesLanguage(it.locale, language, strict) },
+            candidates = languageSources,
             pinnedIds = srcState.pinnedIds,
             scope = SearchScope.ALL,
             isSearchable = { healthStore.isSearchable(it) },

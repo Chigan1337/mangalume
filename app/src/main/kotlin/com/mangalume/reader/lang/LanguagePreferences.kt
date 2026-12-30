@@ -2,6 +2,7 @@ package com.mangalume.reader.lang
 
 import android.content.SharedPreferences
 import com.mangalume.reader.languageCodeOf
+import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.sources.TitleDto
 import java.util.Locale
 
@@ -258,6 +259,75 @@ fun sourceMatchesLanguage(sourceLocale: String?, wanted: String, strict: Boolean
     if (source != LANGUAGE_OTHER) return false
     return !strict
 }
+
+/** Outcome of applying the search-language filter to the currently selectable sources of one search. */
+data class LanguageSourceSelection(
+    /** Sources to use for this search: the language-matched subset, or every candidate on [fallback]. */
+    val selected: List<SourceDto>,
+    /** Language to apply to source selection and title filtering; [LANGUAGE_ALL] when [fallback] is active. */
+    val effectiveLanguage: String,
+    /** Candidates excluded because they belong to another language (always 0 when [fallback] is active). */
+    val skippedByLanguage: Int,
+    /**
+     * True when candidates were available but none matched the wanted language (for example the user enabled
+     * only 18+ English/other gallery sources while the search language is strict Russian). In that case the
+     * search gracefully uses all candidates and relaxes the title-language filter to [LANGUAGE_ALL].
+     */
+    val fallback: Boolean,
+)
+
+/**
+ * Selects the sources that participate in a search for [wantedLanguage] with [strict], with a graceful fallback.
+ *
+ *  - wanted "all" -> every candidate, effective language "all".
+ *  - at least one candidate matches (see [sourceMatchesLanguage]) -> only matching candidates, effective language
+ *    is the wanted one, so the strict language separation for normal users is completely unchanged.
+ *  - candidates exist but none matches -> all candidates are kept and the effective language becomes "all" for
+ *    both source selection and title filtering of this run (callers show an explanatory notice).
+ *  - no candidates at all -> no fallback (the caller reports "no sources" instead).
+ */
+fun selectLanguageSources(
+    sources: List<SourceDto>,
+    wantedLanguage: String,
+    strict: Boolean,
+): LanguageSourceSelection {
+    val wanted = normalizeWantedLanguage(wantedLanguage)
+    if (wanted == LANGUAGE_ALL) {
+        return LanguageSourceSelection(
+            selected = sources,
+            effectiveLanguage = LANGUAGE_ALL,
+            skippedByLanguage = 0,
+            fallback = false,
+        )
+    }
+    val matched = sources.filter { sourceMatchesLanguage(it.locale, wanted, strict) }
+    if (matched.isEmpty() && sources.isNotEmpty()) {
+        return LanguageSourceSelection(
+            selected = sources,
+            effectiveLanguage = LANGUAGE_ALL,
+            skippedByLanguage = 0,
+            fallback = true,
+        )
+    }
+    return LanguageSourceSelection(
+        selected = matched,
+        effectiveLanguage = wanted,
+        skippedByLanguage = sources.size - matched.size,
+        fallback = false,
+    )
+}
+
+/**
+ * Effective title-filter language for a run over [visibleSources] (already filtered by 18+ mode/enabled/scope):
+ * the normalized [wantedLanguage] when at least one visible source matches it, otherwise [LANGUAGE_ALL] when
+ * visible sources exist but none matches (same graceful fallback as [selectLanguageSources]). With no visible
+ * sources the wanted language is kept unchanged.
+ */
+fun effectiveSearchLanguageForSources(
+    visibleSources: List<SourceDto>,
+    wantedLanguage: String,
+    strict: Boolean,
+): String = selectLanguageSources(visibleSources, wantedLanguage, strict).effectiveLanguage
 
 /**
  * Filters [titles] by the wanted language.

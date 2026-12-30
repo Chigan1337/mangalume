@@ -31,6 +31,7 @@ import com.mangalume.reader.data.readingOrderChapters
 import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.toggleQuick
+import com.mangalume.reader.lang.LANGUAGE_ALL
 import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
 import com.mangalume.reader.ratings.hasAverageAcrossSources
@@ -127,6 +128,12 @@ data class UpdatesState(
     val inboxChecked: Int = 0,
     val inboxTotal: Int = 0,
 )
+
+/**
+ * True when the search currently on screen must be re-run after a source-set change: a search is present as
+ * soon as the coordinator has assigned a non-zero requestId (same signal used by the catalog/adult refreshes).
+ */
+internal fun shouldRefreshSearchOnSourcesChanged(requestId: Long): Boolean = requestId != 0L
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val app: MangaLumeApplication = application as MangaLumeApplication
@@ -244,6 +251,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val all = sources.defaultScopeAll.first()
             searchScope.value = if (all) SearchScope.ALL else SearchScope.PINNED
+        }
+        // The coordinator may transparently widen PINNED -> ALL when PINNED has no visible sources but enabled
+        // sources exist (e.g. only unpinned 18+ sources are left); keep the scope chips in sync with it.
+        viewModelScope.launch {
+            coordinator.state.collect { st ->
+                if (st.requestId != 0L && st.scope != searchScope.value) {
+                    searchScope.value = st.scope
+                }
+            }
         }
         container.core.initError?.let { emit("Ядро недоступно: $it") }
         container.facadeError?.let { emit("Источники недоступны: $it") }
@@ -942,7 +958,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         filter: FilterDto = searchFilter.value,
         scope: SearchScope = searchScope.value,
     ) {
-        coordinator.start(query, filter.sanitized(adultEnabled.value), scope)
+        val adult = adultEnabled.value
+        val srcState = sources.state.value
+        // Same PINNED -> ALL fallback as the coordinator, applied synchronously when sources are already loaded
+        // so the scope chips immediately show the scope that is actually searched.
+        val effectiveScope = if (srcState.loaded) {
+            resolveScopeSources(
+                selectedScope = scope,
+                pinnedVisible = srcState.pinnedVisible(adult),
+                allVisible = srcState.enabledVisible(adult),
+            ).effectiveScope
+        } else {
+            scope
+        }
+        if (effectiveScope != scope) searchScope.value = effectiveScope
+        coordinator.start(query, filter.sanitized(adult), effectiveScope)
+    }
+
+    /** Switches the persisted search language to "all" and re-runs the current search (fallback notice action). */
+    fun searchAllLanguages() {
+        LanguagePreferences.setSearchLanguage(container.prefs, LANGUAGE_ALL)
+        refreshSearchIfPresent()
     }
 
     fun submitSearch() {
@@ -1056,6 +1092,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun onSourcesChanged() {
         updates.update { it.copy(signature = "") }
+        // Never leave stale search results (or a stale "no sources" message) after enabled/pinned/adult source
+        // changes: if a search is already on screen, re-run it with the new source set.
+        refreshSearchIfPresent()
+    }
+
+    /** Re-runs the current search only when one has already been started; no-op before the first search. */
+    private fun refreshSearchIfPresent() {
+        if (shouldRefreshSearchOnSourcesChanged(coordinator.state.value.requestId)) {
+            runSearch(searchQuery.value, searchFilter.value, searchScope.value)
+        }
     }
 
     fun setSourceEnabled(id: String, enabled: Boolean) {
@@ -1084,12 +1130,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun resetSourceHealth(sourceId: String) {
         healthStore.resetSource(sourceId)
         emit("Здоровье источника сброшено")
+        refreshSearchIfPresent()
     }
 
     /** Clears runtime health stats for every source (verified seed is kept). */
     fun resetAllSourceHealth() {
         healthStore.resetAll()
         emit("Здоровье источников сброшено")
+        refreshSearchIfPresent()
     }
 
     /** Whether the source is currently healthy/searchable; collect [sourceHealth] for recomposition. */

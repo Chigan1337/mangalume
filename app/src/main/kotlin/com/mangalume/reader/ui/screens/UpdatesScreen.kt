@@ -139,16 +139,17 @@ fun UpdatesScreen(vm: AppViewModel) {
             columns = GridCells.Adaptive(minSize = 148.dp),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // ------------------------------------------- Library inbox section
             item(key = "inbox_header", span = { GridItemSpan(maxLineSpan) }) {
                 SectionHeader(
                     title = "Обновления библиотеки",
                     subtitle = when {
-                        state.inboxLoading -> "Проверяю главы библиотеки…"
+                        // The loading card below already shows «Проверяю главы библиотеки… X из Y».
+                        state.inboxLoading -> "Ищу новые главы в ваших тайтлах"
                         inbox.isNotEmpty() -> "Новые главы в ваших тайтлах"
                         else -> "Слежу за новыми главами вашей библиотеки"
                     },
@@ -399,6 +400,7 @@ private fun InboxCard(
                 ) {
                     Button(
                         onClick = onOpen,
+                        modifier = Modifier.height(44.dp),
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     ) {
@@ -406,6 +408,7 @@ private fun InboxCard(
                     }
                     TextButton(
                         onClick = onAck,
+                        modifier = Modifier.height(44.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Text("Прочитано", style = MaterialTheme.typography.labelMedium)

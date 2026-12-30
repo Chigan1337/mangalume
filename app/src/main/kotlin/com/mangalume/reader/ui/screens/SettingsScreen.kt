@@ -627,7 +627,7 @@ fun SettingsScreen(vm: AppViewModel) {
 
         // ------------------------------------------------------ Backup / restore
         item(key = "settings_backup") {
-            SettingsSection(title = "Резервная копия", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+            SettingsSection(title = "Резервная копия и восстановление", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -636,7 +636,7 @@ fun SettingsScreen(vm: AppViewModel) {
                         SettingIcon(Icons.Rounded.Backup, Ml.Amber)
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(
-                                text = "Библиотека, история и сохранённые поиски",
+                                text = "Библиотека, история, поиски и отметки о прочтении",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -688,6 +688,7 @@ fun SettingsScreen(vm: AppViewModel) {
                                 text = status.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                         is BackupStatus.Success -> Row(verticalAlignment = Alignment.Top) {
@@ -698,11 +699,13 @@ fun SettingsScreen(vm: AppViewModel) {
                                 modifier = Modifier.padding(top = 1.dp).size(17.dp),
                             )
                             Spacer(Modifier.width(7.dp))
+                            // weight(1f): long success lines wrap inside the card instead of overflowing.
                             Text(
                                 text = status.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Ml.Mint,
                                 fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                         is BackupStatus.Error -> Row(verticalAlignment = Alignment.Top) {
@@ -717,6 +720,7 @@ fun SettingsScreen(vm: AppViewModel) {
                                 text = status.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -1625,24 +1629,14 @@ private fun UpdaterCard(
                         )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(
-                        onClick = onCheck,
-                        modifier = Modifier.height(48.dp),
-                        shape = RoundedCornerShape(18.dp),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                // Retry is the single bottom «Проверить обновления» button: the old local «Повторить»
+                // duplicated it right above, so only the release link stays next to the error.
+                if (info != null) {
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(48.dp)) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Повторить")
-                    }
-                    if (info != null) {
-                        Spacer(Modifier.width(4.dp))
-                        TextButton(onClick = { onOpenRelease(info.htmlUrl) }, modifier = Modifier.height(48.dp)) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Открыть релиз")
-                        }
+                        Text("Открыть релиз")
                     }
                 }
             }
