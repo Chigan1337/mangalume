@@ -10,6 +10,9 @@ import com.mangalume.reader.ai.AiSearchState
 import com.mangalume.reader.catalog.CatalogIndexProgress
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
+import com.mangalume.reader.data.BackupImportResult
+import com.mangalume.reader.data.CategoryDto
+import com.mangalume.reader.data.CategoryListResponse
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.QuickFilter
@@ -157,6 +160,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val libraryError = MutableStateFlow<String?>(null)
     val history = MutableStateFlow<List<HistoryEntryDto>>(emptyList())
     val historyLoading = MutableStateFlow(false)
+
+    // ------------------------------------------------------ library shelves (полки)
+    /** v0.8.0: user-defined library shelves in the core order (sortOrder, name). */
+    val categories = MutableStateFlow<List<CategoryDto>>(emptyList())
+    /** v0.8.0: `titleKey -> [categoryId]` links for every stored shelf assignment (`category.list`). */
+    val categoryAssignments = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    /** Last `category.list` failure (`null` after a successful load); the UI never blocks on shelf loading. */
+    val categoriesError = MutableStateFlow<String?>(null)
 
     // -------------------------------------------------- saved / canonical tags
     val savedSearches = MutableStateFlow<List<SavedSearchDto>>(emptyList())
@@ -380,6 +391,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 libraryLoading.value = false
             }
+            // Shelves and title links refresh in the same pass so shelf chips never show stale membership.
+            loadCategories()
         }
     }
 
@@ -407,6 +420,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.libraryRemove(title.key) }
+                // The core drops the title's shelf links together with the library row; mirror that locally.
+                categoryAssignments.update { it - title.key }
                 if (offerUndo) {
                     emitAction("Удалено из библиотеки", "Вернуть") { addToLibrary(title) }
                 }
@@ -419,12 +434,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Best-effort catalog index upsert; never lets indexing failures break user flows. */
+    /**
+     * Best-effort catalog index upsert; never lets indexing failures break user flows.
+     * Uses `preserveEnriched = true`: these are card-like rows from live search/details/library, so an existing
+     * deep-indexed or AI-enriched row (description, tags, rating) must never be replaced by the sparse card.
+     */
     private suspend fun indexTitlesQuietly(vararg titles: TitleDto) {
         val clean = titles.filter { it.key.isNotBlank() }
         if (clean.isEmpty()) return
         try {
-            withContext(Dispatchers.IO) { core.catalogIndex(clean) }
+            withContext(Dispatchers.IO) { core.catalogIndex(clean, preserveEnriched = true) }
         } catch (c: CancellationException) {
             throw c
         } catch (_: Throwable) {
@@ -433,6 +452,123 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleLibrary(title: TitleDto) {
         if (library.value.any { it.key == title.key }) removeFromLibrary(title) else addToLibrary(title)
+    }
+
+    // ------------------------------------------------------ library shelves (полки)
+
+    /**
+     * v0.8.0: loads shelves + `titleKey -> [categoryId]` links from the core (`category.list`) on
+     * [Dispatchers.IO]. Keeps the previous state and records [categoriesError] silently on failure.
+     */
+    suspend fun loadCategories() {
+        try {
+            val response = withContext(Dispatchers.IO) { core.categoryList() }
+            applyCategoryList(response)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            categoriesError.value = t.friendlyMessage()
+        }
+    }
+
+    private fun applyCategoryList(response: CategoryListResponse) {
+        categories.value = response.categories
+        categoryAssignments.value = response.assignments
+        categoriesError.value = null
+    }
+
+    /**
+     * Runs a shelf mutation on [Dispatchers.IO], then reloads the authoritative `category.list` snapshot
+     * so the local copy matches the core (ordering, trimmed names, ignored unknown ids). Core validation
+     * errors (blank/duplicate name, >60 chars, >100 shelves) come back as [Result.failure] carrying the
+     * Russian core message, so the UI can show it inline inside the dialog.
+     */
+    private suspend fun <T> categoryMutation(block: suspend () -> T): Result<T> {
+        return try {
+            withContext(Dispatchers.IO) {
+                val value = block()
+                try {
+                    applyCategoryList(core.categoryList())
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    // The mutation itself succeeded; the next refresh reconciles the local snapshot.
+                }
+                Result.success(value)
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    /** Creates a shelf (`category.upsert`, no id); [onResult] runs on Main with the created shelf or the core error. */
+    fun createCategory(name: String, onResult: (Result<CategoryDto>) -> Unit = {}) {
+        viewModelScope.launch {
+            onResult(categoryMutation { core.categoryUpsert(id = null, name = name) })
+        }
+    }
+
+    /** Renames the shelf [id]; [onResult] runs on Main with the updated shelf or the core error (blank/duplicate). */
+    fun renameCategory(id: String, name: String, onResult: (Result<CategoryDto>) -> Unit = {}) {
+        viewModelScope.launch {
+            onResult(categoryMutation { core.categoryUpsert(id = id, name = name) })
+        }
+    }
+
+    /** Deletes the shelf [id]; titles stay in the library, only their links to that shelf are dropped. */
+    fun deleteCategory(id: String, onResult: (Result<Boolean>) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = categoryMutation { core.categoryDelete(id) }
+            if (result.isSuccess) {
+                // Mirror the cascade locally in case the post-mutation reload failed.
+                categories.update { prev -> prev.filterNot { it.id == id } }
+                categoryAssignments.update { map ->
+                    map.mapValues { (_, ids) -> ids.filter { it != id } }.filterValues { it.isNotEmpty() }
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    /**
+     * Replaces the set of shelves of [titleKey] (`category.assign`; empty set clears). Optimistically
+     * updates [categoryAssignments] so toggle chips respond immediately and restores just that title's
+     * previous entry if the core call fails; [onResult] on Main receives the failure for inline display.
+     */
+    fun setTitleCategories(titleKey: String, categoryIds: Set<String>, onResult: (Result<Unit>) -> Unit = {}) {
+        val key = titleKey.trim()
+        if (key.isEmpty()) {
+            onResult(Result.failure(IllegalArgumentException("Не указан ключ тайтла")))
+            return
+        }
+        val requested = categoryIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val previousIds = categoryAssignments.value[key]
+        categoryAssignments.update { map ->
+            if (requested.isEmpty()) map - key else map + (key to requested)
+        }
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    val response = core.categoryAssign(key, requested)
+                    categoryAssignments.update { map ->
+                        val storedKey = response.titleKey.ifBlank { key }
+                        val storedIds = response.categoryIds
+                        if (storedIds.isEmpty()) map - storedKey else map + (storedKey to storedIds)
+                    }
+                }
+                Result.success(Unit)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                categoryAssignments.update { map ->
+                    if (previousIds == null) map - key else map + (key to previousIds)
+                }
+                Result.failure(t)
+            }
+            onResult(result)
+        }
     }
 
     // ----------------------------------------------------------------- history
@@ -1706,6 +1842,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 loadTitle(alt)
                 emit("Тайтл перенесён на источник ${alt.sourceLabel()}")
+                // The core moves the old title's shelf links to the new key; reload them for the «Полки» block.
+                loadCategories()
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
@@ -1839,6 +1977,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 emit("Не удалось очистить кэш: ${t.friendlyMessage()}")
             }
         }
+    }
+
+    // ------------------------------------------------------------------- backup
+
+    /**
+     * Exports the backup JSON (library, history, saved searches, read marks) through the core `backup.export`
+     * call on [Dispatchers.IO]. Failures (including an unavailable core) are returned as [Result.failure].
+     */
+    suspend fun exportBackup(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { core.backupExport().data }
+    }
+
+    /**
+     * Imports a backup JSON produced by [exportBackup] through the core `backup.import` call on
+     * [Dispatchers.IO]. On success the in-memory state replaced by the backup is reloaded (library, history,
+     * saved searches, shelves + title links, stored updates inbox) before the call returns, and the library
+     * inbox check is triggered;
+     * [Result.failure] leaves the current state untouched.
+     */
+    suspend fun importBackup(json: String): Result<BackupImportResult> {
+        val result = withContext(Dispatchers.IO) {
+            runCatching { core.backupImport(json) }
+        }
+        if (result.isFailure) return result
+        withContext(Dispatchers.IO) {
+            reloadOrNull { core.libraryList() }?.let { library.value = it }
+            reloadOrNull { core.historyList(50) }?.let { history.value = it }
+            reloadOrNull { core.savedList() }?.let { savedSearches.value = it }
+            // Backups carry shelves and their title links too; refresh them together with the library.
+            reloadOrNull { core.categoryList() }?.let { applyCategoryList(it) }
+            val inbox = reloadOrNull { core.updatesList() }
+            if (inbox != null) {
+                val allowAdult = adultEnabled.value
+                updates.update { st -> st.copy(inbox = filterInboxItems(inbox, allowAdult)) }
+            }
+        }
+        // The library flow now holds the imported titles, so the inbox refresh works on the imported library.
+        refreshLibraryInbox()
+        return result
+    }
+
+    /** Runs a core read during backup restore; rethrows cancellation, returns null for ordinary failures. */
+    private suspend fun <T> reloadOrNull(block: suspend () -> T): T? = try {
+        block()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        null
     }
 
     companion object {

@@ -222,6 +222,29 @@ internal fun roundRobinLiveItems(
 }
 
 /**
+ * Language-filters the cached base catalog for the very first publish, before the source catalog is loaded.
+ * When source locales are already known ([sourcesLoaded]) the exact source-locale filter is used. At a cold
+ * start source locales are unknown, so [titlesMatchingLanguage] falls back to its script/unknown heuristic
+ * (with a null locale every title is treated as coming from an ambiguous source: Cyrillic/kana/Hangul/Han
+ * decide, Latin is UNKNOWN -> kept only in non-strict mode or strict English). This keeps wrong-language rows
+ * out of the initial results during the up-to-15-second wait for sources.
+ */
+internal fun filterBaseCatalogForLanguage(
+    items: List<TitleDto>,
+    sourcesLoaded: Boolean,
+    sourceLocale: (String) -> String?,
+    wantedLanguage: String,
+    strict: Boolean,
+): List<TitleDto> {
+    if (wantedLanguage == LANGUAGE_ALL) return items
+    return if (sourcesLoaded) {
+        titlesMatchingLanguage(items, sourceLocale, wantedLanguage, strict)
+    } else {
+        titlesMatchingLanguage(items, { _ -> null }, wantedLanguage, strict)
+    }
+}
+
+/**
  * Merges deep catalog matches with live source hits: catalog matches come first (deduped by key), then live
  * hits that are not already present are appended, capped at [limit].
  */
@@ -331,9 +354,19 @@ class SearchCoordinator(
             val cache = cacheRaw?.let { c ->
                 if (adultAtStart) c else c.copy(items = c.items.filter { !it.isAdultContent() })
             }
-            var baseCatalog: List<TitleDto> = cache?.items.orEmpty()
+            // Keep the raw catalog so the exact source-locale filter can be re-applied once sources load
+            // (a Latin-only title from a Russian source is UNKNOWN to the cold-start heuristic but MATCH later).
+            val rawCatalog: List<TitleDto> = cache?.items.orEmpty()
                 .filter { it.key.isNotBlank() }
                 .distinctBy { it.key }
+            val preLoadState = sources.state.value
+            var baseCatalog: List<TitleDto> = filterBaseCatalogForLanguage(
+                items = rawCatalog,
+                sourcesLoaded = preLoadState.loaded,
+                sourceLocale = { sourceId -> preLoadState.sources.firstOrNull { it.id == sourceId }?.locale },
+                wantedLanguage = wantedLanguage,
+                strict = strictLanguage,
+            )
             if (id != requestCounter) return
             if (cache != null) {
                 _state.update { s ->
@@ -357,10 +390,12 @@ class SearchCoordinator(
             }
             // Content-language separation: strict mode keeps only sources of the chosen language;
             // non-strict keeps that language + ambiguous multi-language sources (never other single languages).
+            // Recompute from the raw catalog with the real source locales (not from the cold-start pre-filter,
+            // which could not know that a Latin-only title belongs to a source of the wanted language).
             baseCatalog = if (wantedLanguage == LANGUAGE_ALL) {
-                baseCatalog
+                rawCatalog
             } else {
-                titlesMatchingLanguage(baseCatalog, localeOf, wantedLanguage, strictLanguage)
+                titlesMatchingLanguage(rawCatalog, localeOf, wantedLanguage, strictLanguage)
             }
             val rawBeforeLanguage: List<SourceDto> = when (scopeSel) {
                 SearchScope.PINNED -> srcState.pinnedVisible(adult)

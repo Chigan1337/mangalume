@@ -1,17 +1,21 @@
 //! SQLite storage: schema + append-only migrations, library, history, saved
 //! searches and the FTS5-backed catalog index.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{named_params, params, params_from_iter, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::filter::{
     item_canonical_tags, normalize_filter_for_storage, resolve_filter, ResolvedFilter, SortKey,
 };
-use crate::model::{ChapterDto, FilterDto, HistoryItemDto, SavedSearchDto, TitleDto};
+use crate::model::{
+    null_default, ChapterDto, FilterDto, HistoryItemDto, SavedSearchDto, TitleDto,
+};
 use crate::ApiResult;
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
@@ -173,9 +177,42 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 "#;
 
+/// v0.8.0: library shelves («полки»). `categories` holds user-defined shelves,
+/// `title_categories` links library titles (by `title.key`) to shelves. Links
+/// are keyed by title key without a foreign key to `library`: `category.assign`
+/// accepts any non-blank key, and `library.remove`/`library.migrate` clean or
+/// move the links explicitly. `name_norm` is the Unicode-lowercased, whitespace-
+/// collapsed name used for case-insensitive uniqueness. Append-only: never edit
+/// or reorder existing migrations.
+const MIGRATION_5: &str = r#"
+CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_name_norm ON categories(name_norm);
+CREATE INDEX IF NOT EXISTS idx_categories_sort ON categories(sort_order, name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS title_categories (
+    title_key TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    PRIMARY KEY (title_key, category_id),
+    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_title_categories_category ON title_categories(category_id);
+"#;
+
 /// Append-only migration list: entry `i` upgrades `user_version` from `i` to
 /// `i + 1`. Never edit or reorder existing entries; only append new ones.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+const MIGRATIONS: &[&str] = &[
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+];
 
 /// Open (creating parent directories when needed), configure and migrate the
 /// SQLite database.
@@ -385,10 +422,44 @@ pub fn library_list(conn: &Connection) -> ApiResult<Vec<TitleDto>> {
     Ok(out)
 }
 
+/// Remove a title from the library together with its shelf (category) links.
+/// Removing from the library drops shelf membership for that key; re-adding the
+/// title later starts with no shelves.
 pub fn library_remove(conn: &Connection, key: &str) -> ApiResult<()> {
-    conn.execute("DELETE FROM library WHERE key = ?1", params![key])
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Не удалось начать транзакцию удаления из библиотеки: {e}"))?;
+    tx.execute("DELETE FROM title_categories WHERE title_key = ?1", params![key])
+        .map_err(|e| format!("Не удалось удалить полки тайтла: {e}"))?;
+    tx.execute("DELETE FROM library WHERE key = ?1", params![key])
         .map_err(|e| format!("Не удалось удалить тайтл из библиотеки: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать удаление из библиотеки: {e}"))?;
     Ok(())
+}
+
+/// Library titles assigned to `category_id`, in the regular library order
+/// (newest added first: `added_at DESC, rowid DESC`). An unknown category
+/// yields an empty list.
+pub fn library_list_in_category(conn: &Connection, category_id: &str) -> ApiResult<Vec<TitleDto>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT l.title_json
+             FROM library l
+             JOIN title_categories tc ON tc.title_key = l.key
+             WHERE tc.category_id = ?1
+             ORDER BY l.added_at DESC, l.rowid DESC",
+        )
+        .map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+    let rows = stmt
+        .query_map(params![category_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row.map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
+        out.push(parse_title_json(&json, "library")?);
+    }
+    Ok(out)
 }
 
 pub fn library_contains(conn: &Connection, key: &str) -> ApiResult<bool> {
@@ -400,6 +471,328 @@ pub fn library_contains(conn: &Connection, key: &str) -> ApiResult<bool> {
         )
         .map_err(|e| format!("Не удалось проверить библиотеку: {e}"))?;
     Ok(found != 0)
+}
+
+// ---------------------------------------------------------------------------
+// Library categories / shelves (v0.8.0)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of shelves (categories) a library may have.
+pub const CATEGORY_MAX_COUNT: usize = 100;
+/// Maximum shelf name length in Unicode characters (after whitespace collapse).
+pub const CATEGORY_NAME_MAX_CHARS: usize = 60;
+
+/// `CategoryDto`: `{"id","name","sortOrder","createdAt"}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CategoryDto {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub sort_order: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: i64,
+}
+
+/// `category.list` response: all shelves plus a map `titleKey -> [categoryId]`
+/// for every stored assignment (only existing categories are included).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryListResponse {
+    pub categories: Vec<CategoryDto>,
+    pub assignments: BTreeMap<String, Vec<String>>,
+}
+
+/// `category.assign` response: the title key and its resulting (sorted) shelves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CategoryAssignResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub title_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub category_ids: Vec<String>,
+}
+
+/// Trim, collapse inner whitespace runs to a single space and validate a shelf
+/// name. Empty names and names longer than [`CATEGORY_NAME_MAX_CHARS`] are
+/// rejected (never silently truncated).
+pub(crate) fn clean_category_name(raw: &str) -> ApiResult<String> {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return Err("Название полки не может быть пустым".to_string());
+    }
+    if clean.chars().count() > CATEGORY_NAME_MAX_CHARS {
+        return Err(format!(
+            "Слишком длинное название полки: максимум {CATEGORY_NAME_MAX_CHARS} символов"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Case-insensitive uniqueness key for an already cleaned shelf name
+/// (Unicode lowercase).
+pub(crate) fn category_name_key(clean_name: &str) -> String {
+    clean_name.to_lowercase()
+}
+
+fn clamp_sort_order(value: i64) -> i64 {
+    value.clamp(i32::MIN as i64, i32::MAX as i64)
+}
+
+/// All shelves ordered by `sort_order ASC, name COLLATE NOCASE ASC` plus every
+/// stored title assignment (only rows whose category still exists, ids sorted).
+pub fn category_list(conn: &Connection) -> ApiResult<CategoryListResponse> {
+    let mut categories = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, sort_order, created_at
+                 FROM categories
+                 ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+            )
+            .map_err(|e| format!("Не удалось прочитать полки: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CategoryDto {
+                    id: row.get::<_, String>(0)?,
+                    name: row.get::<_, String>(1)?,
+                    sort_order: row.get::<_, i64>(2)?,
+                    created_at: row.get::<_, i64>(3)?,
+                })
+            })
+            .map_err(|e| format!("Не удалось прочитать полки: {e}"))?;
+        for row in rows {
+            categories.push(row.map_err(|e| format!("Не удалось прочитать полки: {e}"))?);
+        }
+    }
+    let mut assignments: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tc.title_key, tc.category_id
+                 FROM title_categories tc
+                 JOIN categories c ON c.id = tc.category_id
+                 ORDER BY tc.title_key ASC, tc.category_id ASC",
+            )
+            .map_err(|e| format!("Не удалось прочитать связи полок: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Не удалось прочитать связи полок: {e}"))?;
+        for row in rows {
+            let (title_key, category_id) =
+                row.map_err(|e| format!("Не удалось прочитать связи полок: {e}"))?;
+            assignments.entry(title_key).or_default().push(category_id);
+        }
+    }
+    Ok(CategoryListResponse {
+        categories,
+        assignments,
+    })
+}
+
+/// Create or update a shelf.
+///
+/// - `id` absent/blank: generate a UUID v4. `id` provided but unknown: create
+///   with that exact id (upsert semantics).
+/// - A new shelf with `sort_order == None` is appended: `max(sort_order) + 1`
+///   (`0` for the first shelf).
+/// - Updating an existing id keeps `created_at`; `sort_order == None` keeps the
+///   stored order.
+/// - Name is trimmed/collapsed, must be 1..=60 chars and unique
+///   case-insensitively (Unicode lowercase) among the other shelves.
+/// - Creating beyond [`CATEGORY_MAX_COUNT`] shelves is rejected.
+pub fn category_upsert(
+    conn: &mut Connection,
+    id: Option<&str>,
+    name: &str,
+    sort_order: Option<i64>,
+) -> ApiResult<CategoryDto> {
+    let clean = clean_category_name(name)?;
+    let norm = category_name_key(&clean);
+    let existing_id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Не удалось начать транзакцию полок: {e}"))?;
+
+    let existing: Option<(i64, i64)> = match existing_id.as_deref() {
+        Some(cid) => tx
+            .query_row(
+                "SELECT sort_order, created_at FROM categories WHERE id = ?1",
+                params![cid],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Не удалось прочитать полку: {e}"))?,
+        None => None,
+    };
+
+    let duplicate: Option<String> = tx
+        .query_row(
+            "SELECT id FROM categories WHERE name_norm = ?1 AND id <> ?2",
+            params![norm, existing_id.as_deref().unwrap_or("")],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Не удалось проверить название полки: {e}"))?;
+    if duplicate.is_some() {
+        return Err(format!("Полка с названием «{clean}» уже существует"));
+    }
+
+    let (final_id, final_sort, created_at) = match (existing_id, existing) {
+        (Some(cid), Some((old_sort, created_at))) => {
+            let sort = sort_order.map(clamp_sort_order).unwrap_or(old_sort);
+            tx.execute(
+                "UPDATE categories SET name = ?1, name_norm = ?2, sort_order = ?3 WHERE id = ?4",
+                params![clean, norm, sort, cid],
+            )
+            .map_err(|e| format!("Не удалось сохранить полку: {e}"))?;
+            (cid, sort, created_at)
+        }
+        (maybe_id, _) => {
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM categories", [], |row| row.get(0))
+                .map_err(|e| format!("Не удалось посчитать полки: {e}"))?;
+            if count as usize >= CATEGORY_MAX_COUNT {
+                return Err(format!(
+                    "Достигнут лимит полок: максимум {CATEGORY_MAX_COUNT}"
+                ));
+            }
+            let cid = match maybe_id {
+                Some(cid) => cid,
+                None => loop {
+                    let candidate = Uuid::new_v4().to_string();
+                    let exists: i64 = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
+                            params![candidate],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("Не удалось проверить id полки: {e}"))?;
+                    if exists == 0 {
+                        break candidate;
+                    }
+                },
+            };
+            let sort = match sort_order {
+                Some(value) => clamp_sort_order(value),
+                None => {
+                    let max: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort_order), -1) FROM categories",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("Не удалось вычислить порядок полки: {e}"))?;
+                    clamp_sort_order(max.saturating_add(1))
+                }
+            };
+            let created_at = now_ms();
+            tx.execute(
+                "INSERT INTO categories (id, name, name_norm, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![cid, clean, norm, sort, created_at],
+            )
+            .map_err(|e| format!("Не удалось сохранить полку: {e}"))?;
+            (cid, sort, created_at)
+        }
+    };
+
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать сохранение полки: {e}"))?;
+    Ok(CategoryDto {
+        id: final_id,
+        name: clean,
+        sort_order: final_sort,
+        created_at,
+    })
+}
+
+/// Delete a shelf and all of its title links. Idempotent: an unknown id is a
+/// no-op that returns `false`.
+pub fn category_delete(conn: &mut Connection, id: &str) -> ApiResult<bool> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Не удалось начать транзакцию удаления полки: {e}"))?;
+    tx.execute(
+        "DELETE FROM title_categories WHERE category_id = ?1",
+        params![id],
+    )
+    .map_err(|e| format!("Не удалось удалить связи полки: {e}"))?;
+    let deleted = tx
+        .execute("DELETE FROM categories WHERE id = ?1", params![id])
+        .map_err(|e| format!("Не удалось удалить полку: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать удаление полки: {e}"))?;
+    Ok(deleted > 0)
+}
+
+/// Replace the set of shelves of `title_key` with `category_ids`.
+///
+/// Ids are trimmed, deduplicated and unknown category ids are ignored; an empty
+/// list clears every link of the title. Any non-blank title key is accepted
+/// (the title does not have to be in `library` yet). Returns the resulting ids
+/// sorted ascending.
+pub fn category_assign(
+    conn: &mut Connection,
+    title_key: &str,
+    category_ids: &[String],
+) -> ApiResult<CategoryAssignResponse> {
+    let title_key = title_key.trim();
+    if title_key.is_empty() {
+        return Err("Не указан ключ тайтла (titleKey)".to_string());
+    }
+    let requested: BTreeSet<String> = category_ids
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Не удалось начать транзакцию полок: {e}"))?;
+    tx.execute(
+        "DELETE FROM title_categories WHERE title_key = ?1",
+        params![title_key],
+    )
+    .map_err(|e| format!("Не удалось обновить полки тайтла: {e}"))?;
+
+    let mut applied: Vec<String> = Vec::new();
+    {
+        let mut exists = tx
+            .prepare("SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)")
+            .map_err(|e| format!("Не удалось проверить полку: {e}"))?;
+        let mut insert = tx
+            .prepare("INSERT OR IGNORE INTO title_categories (title_key, category_id) VALUES (?1, ?2)")
+            .map_err(|e| format!("Не удалось сохранить связи полок: {e}"))?;
+        for category_id in &requested {
+            let found: i64 = exists
+                .query_row(params![category_id], |row| row.get(0))
+                .map_err(|e| format!("Не удалось проверить полку: {e}"))?;
+            if found != 0 {
+                insert
+                    .execute(params![title_key, category_id])
+                    .map_err(|e| format!("Не удалось сохранить связи полок: {e}"))?;
+                applied.push(category_id.clone());
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("Не удалось зафиксировать полки тайтла: {e}"))?;
+
+    Ok(CategoryAssignResponse {
+        title_key: title_key.to_string(),
+        category_ids: applied,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,5 +2181,82 @@ mod tests {
         let fts = search_catalog_filtered(&conn, "Erotica", &filter, 10, 0, Some(false)).unwrap();
         assert_eq!(fts.total, 1);
         assert_eq!(fts.items[0].key, "S:ok");
+    }
+
+    #[test]
+    fn migration_5_upgrades_database_created_from_migrations_1_to_4() {
+        // Build a genuine v4 database: only MIGRATIONS[..4] are applied.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        assert_eq!(MIGRATIONS.len(), 5, "migration 5 must be appended");
+        for (i, migration) in MIGRATIONS.iter().take(4).enumerate() {
+            conn.execute_batch(migration).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 4);
+        let has_table = |conn: &Connection, name: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                params![name],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            != 0
+        };
+        assert!(!has_table(&conn, "categories"));
+        assert!(!has_table(&conn, "title_categories"));
+
+        // Existing v4 data must survive the upgrade.
+        let title = TitleDto {
+            key: "S:old".into(),
+            source_id: "S".into(),
+            title: "Old".into(),
+            ..Default::default()
+        };
+        library_add(&conn, &title).unwrap();
+        conn.execute(
+            "INSERT INTO saved_searches (id, name, query, filter_json, created_at, updated_at)
+             VALUES ('s1', 'Saved', '', '{}', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 5);
+        assert!(has_table(&conn, "categories"));
+        assert!(has_table(&conn, "title_categories"));
+        let index_exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_title_categories_category')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
+        assert_eq!(library_list(&conn).unwrap().len(), 1);
+        assert_eq!(library_list(&conn).unwrap()[0].key, "S:old");
+        assert_eq!(saved_list(&conn).unwrap().len(), 1);
+
+        // Running migrations again is a no-op (idempotent).
+        run_migrations(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 5);
+
+        // The new tables work on the upgraded connection, including FK cascade.
+        let cat = category_upsert(&mut conn, None, "Читаю", None).unwrap();
+        let assigned = category_assign(&mut conn, "S:old", &[cat.id.clone()]).unwrap();
+        assert_eq!(assigned.category_ids, vec![cat.id.clone()]);
+        let listing = category_list(&conn).unwrap();
+        assert_eq!(listing.categories.len(), 1);
+        assert_eq!(
+            listing.assignments.get("S:old"),
+            Some(&vec![cat.id.clone()])
+        );
+        // Deleting the category directly (FK ON DELETE CASCADE) removes its links.
+        conn.execute("DELETE FROM categories WHERE id = ?1", params![cat.id])
+            .unwrap();
+        assert!(category_list(&conn).unwrap().assignments.is_empty());
     }
 }

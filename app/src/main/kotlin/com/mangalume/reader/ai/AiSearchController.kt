@@ -4,7 +4,6 @@ import android.content.SharedPreferences
 import com.mangalume.reader.SearchScope
 import com.mangalume.reader.SourceRepository
 import com.mangalume.reader.core.CoreRepository
-import com.mangalume.reader.data.ADULT_FILTER_TAG_IDS
 import com.mangalume.reader.data.FilterDto
 import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.TagInfo
@@ -13,6 +12,8 @@ import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.enabledVisible
 import com.mangalume.reader.isTimeoutFailure
 import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.lang.LanguageVerdict
+import com.mangalume.reader.lang.languageVerdict
 import com.mangalume.reader.lang.sourceMatchesLanguage
 import com.mangalume.reader.lang.titlesMatchingLanguage
 import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
@@ -23,6 +24,7 @@ import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourcePageResult
 import com.mangalume.reader.sources.SourcesFacade
 import com.mangalume.reader.sources.TitleDto
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -127,7 +130,7 @@ class AiSearchController(
     private val _config = MutableStateFlow(AiConfigStore.load(prefs, defaults))
     val config: StateFlow<AiConfig> = _config.asStateFlow()
 
-    private val _history = MutableStateFlow(AiConfigStore.loadHistory(prefs))
+    private val _history = MutableStateFlow(initialVisibleHistory())
     val history: StateFlow<List<String>> = _history.asStateFlow()
 
     private val _state = MutableStateFlow(AiSearchState(web = AiWebStatus(enabled = _config.value.webSearchEnabled)))
@@ -172,13 +175,22 @@ class AiSearchController(
     suspend fun testConnection(config: AiConfig): AiConnectionCheck = client.checkConnection(config.normalized())
 
     fun clearHistory() {
+        AiAdultHistory.clear(prefs)
         _history.value = AiConfigStore.clearHistory(prefs)
     }
 
     fun removeHistory(query: String) {
+        AiAdultHistory.remove(prefs, query)
         val updated = _history.value.filterNot { it.equals(query, ignoreCase = true) }
         AiConfigStore.saveHistory(prefs, updated)
         _history.value = AiConfigStore.loadHistory(prefs)
+    }
+
+    /** History as shown to the user: adult-marked entries stay hidden while 18+ mode is off. */
+    private fun initialVisibleHistory(): List<String> {
+        val stored = AiConfigStore.loadHistory(prefs)
+        if (sources.adultEnabled.value) return stored
+        return AiAdultHistory.visibleHistory(stored, AiAdultHistory.load(prefs), adultAllowed = false)
     }
 
     // ------------------------------------------------------------------ public search API
@@ -196,6 +208,7 @@ class AiSearchController(
         val id = requestCounter.incrementAndGet()
         previous?.cancel()
         _history.value = AiConfigStore.recordHistory(prefs, clean)
+        if (adultAllowed) AiAdultHistory.markAdult(prefs, clean)
         val cfg = _config.value.normalized()
         val now = System.currentTimeMillis()
         _state.value = AiSearchState(
@@ -249,25 +262,53 @@ class AiSearchController(
         )
     }
 
-    /** Called when 18+ mode is switched off: cancel work and strip adult items from any displayed state. */
+    /** Called when 18+ mode is switched off: cancel work and scrub the AI screen and caches of adult data. */
     fun onAdultDisabled() {
         cancel()
         val adultSources = sources.state.value.sources.filter { it.isAdult }.map { it.id }.toSet()
-        _state.update { s ->
-            val safeItems = s.items.filter { !it.title.isAdultContent() && it.title.sourceId !in adultSources }
-            val safeKeys = safeItems.map { it.title.key }.toSet()
-            val plan = s.plan?.let { p ->
-                p.copy(
-                    includeTags = p.includeTags.filter { it !in ADULT_FILTER_TAG_IDS },
-                    excludeTags = p.excludeTags.filter { it !in ADULT_FILTER_TAG_IDS },
-                )
+        // Cached plans created with 18+ allowed (keys contain |a=1|) must not survive in memory or prefs.
+        synchronized(planMemoryLock) {
+            val iterator = planMemory.keys.iterator()
+            while (iterator.hasNext()) {
+                if (AiPlanCache.isAdultKey(iterator.next())) iterator.remove()
             }
+        }
+        AiPlanCache.removeAdult(prefs)
+        // History entries recorded while 18+ was allowed are hidden/removed.
+        val adultKeys = AiAdultHistory.load(prefs)
+        val historyBefore = _history.value
+        val visibleHistory = AiAdultHistory.visibleHistory(historyBefore, adultKeys, adultAllowed = false)
+        if (visibleHistory.size != historyBefore.size || adultKeys.isNotEmpty()) {
+            AiConfigStore.saveHistory(prefs, visibleHistory)
+            _history.value = AiConfigStore.loadHistory(prefs)
+        }
+        AiAdultHistory.clear(prefs)
+        _state.update { s ->
+            val safeItems = s.items.filter { isTitleVisible(it.title, adultAllowed = false, adultSourceIds = adultSources) }
+            val safeWebOnly = s.webOnly.filter { !looksAdultMention(it) }
+            val safeKeys = safeItems.map { it.title.key }.toSet()
             s.copy(
+                // Reset every plan-derived / query-derived field: plan (titleCandidates, plotKeywords, queries,
+                // explanation, titleHints), extraQueries, webSummary, the query text itself.
+                query = "",
+                // cancel() above already stopped any busy phase (DONE when results/plan existed); keep it.
+                phase = s.phase,
+                plan = null,
                 items = safeItems,
-                webOnly = s.webOnly.filter { !looksAdultMention(it) },
-                plan = plan,
-                ratings = s.ratings.filterKeys { it in safeKeys },
+                webOnly = safeWebOnly,
+                web = AiWebStatus(enabled = _config.value.webSearchEnabled),
                 webSummary = null,
+                extraQueries = emptyList(),
+                cacheHit = false,
+                startedAt = 0L,
+                liveDone = false,
+                liveFound = 0,
+                liveTotal = 0,
+                candidatesCount = 0,
+                ratings = s.ratings.filterKeys { it in safeKeys },
+                error = null,
+                errorKind = null,
+                updatedAt = System.currentTimeMillis(),
             )
         }
     }
@@ -366,12 +407,23 @@ class AiSearchController(
             val liveTotal = AtomicInteger(0)
             val liveFound = AtomicInteger(0)
             val liveDone = AtomicBoolean(false)
+            var lastProvisionalPublishAt = 0L
 
-            suspend fun publishProvisional() {
+            // Re-ranks the pool and publishes provisional items. High-frequency callbacks (live per-source
+            // hits, enrichment) are coalesced to at most one publish per PROVISIONAL_THROTTLE_MS; stage
+            // transitions and final publishes pass force = true so no state is left unpublished.
+            suspend fun publishProvisional(force: Boolean = false) {
                 publishLock.withLock {
                     if (!isCurrent(id)) return@withLock
+                    val now = System.currentTimeMillis()
+                    if (!shouldPublishProvisional(force, now, lastProvisionalPublishAt, PROVISIONAL_THROTTLE_MS)) {
+                        return@withLock
+                    }
+                    lastProvisionalPublishAt = now
                     val ranked = AiRanking.rankLocalTitles(poolSnapshot(), plan, rawQuery, tags)
-                    val items = rankToResultItems(ranked.take(AiRanking.MAX_LOCAL_RESULTS))
+                    // Final visibility guard: adult content must never be published while 18+ is off.
+                    val visibleRanked = ranked.filter { isTitleVisible(it.title, adultAllowed, adultSourceIds) }
+                    val items = rankToResultItems(visibleRanked.take(AiRanking.MAX_LOCAL_RESULTS))
                     _state.update { s ->
                         if (!isCurrent(id) || s.phase == AiPhase.DONE || s.phase == AiPhase.ERROR) s
                         else s.copy(
@@ -415,13 +467,16 @@ class AiSearchController(
                         val current = pool[key] ?: continue
                         val merged = mergeEnrichedTitle(current.title, details)
                         if (merged == current.title) continue
+                        // Re-check adult visibility after merging: source details may reveal an adult
+                        // contentRating while 18+ is off, so never publish or persist such a title.
+                        if (!isTitleVisible(merged, adultAllowed, adultSourceIds)) continue
                         pool[key] = current.copy(title = merged)
                         updated.add(merged)
                     }
                 }
                 if (updated.isEmpty()) return
                 val toIndex = updated.filter { isTitleVisible(it, adultAllowed, adultSourceIds) }
-                if (toIndex.isNotEmpty()) {
+                if (toIndex.isNotEmpty() && isCurrent(id)) {
                     try {
                         withContext(Dispatchers.IO) { core.catalogIndex(toIndex, preserveEnriched = true) }
                     } catch (c: CancellationException) {
@@ -433,7 +488,7 @@ class AiSearchController(
                 publishProvisional()
             }
 
-            publishProvisional()
+            publishProvisional(force = true)
 
             val webEnabled = config.webSearchEnabled
             coroutineScope {
@@ -485,8 +540,10 @@ class AiSearchController(
                         liveTotal = liveTotal,
                         liveFound = liveFound,
                         onSourceFound = { found ->
-                            addToPool(found.map { it to originFor(it, AiOrigin.LIVE) })
-                            publishProvisional()
+                            if (isCurrent(id)) {
+                                addToPool(found.map { it to originFor(it, AiOrigin.LIVE) })
+                                publishProvisional()
+                            }
                         },
                     )
                 }
@@ -504,18 +561,18 @@ class AiSearchController(
                 // Local catalog is instant: run it on this coroutine, then publish immediately.
                 val catalog = runCatalogStage(id, rawQuery, plan, adultAllowed, language, adultSourceIds)
                 addToPool(catalog.map { it to originFor(it, AiOrigin.CATALOG) })
-                publishProvisional()
+                publishProvisional(force = true)
 
                 // Publish exact-work resolutions as soon as they arrive (catalog: ~ms, live: <= 5 s budget).
                 val resolvedCatalog = titleCatalogDeferred.await()
                 if (resolvedCatalog.isNotEmpty() && isCurrent(id)) {
                     addToPool(resolvedCatalog)
-                    publishProvisional()
+                    publishProvisional(force = true)
                 }
                 val resolvedLive = titleLiveDeferred.await()
                 if (resolvedLive.isNotEmpty() && isCurrent(id)) {
                     addToPool(resolvedLive)
-                    publishProvisional()
+                    publishProvisional(force = true)
                 }
 
                 // LAZY DESCRIPTION ENRICHMENT: the local catalog stores almost no plot descriptions, so the
@@ -535,7 +592,7 @@ class AiSearchController(
                 // The live fan-out is bounded (one wave, 12 sources, 4.5 s per source, 8.5 s budget).
                 liveDeferred.await()
                 liveDone.set(true)
-                publishProvisional()
+                publishProvisional(force = true)
 
                 val webOutcome = webDeferred.await()
                 if (!isCurrent(id)) return@coroutineScope
@@ -584,7 +641,7 @@ class AiSearchController(
                                     title to origin
                                 }
                             )
-                            publishProvisional()
+                            publishProvisional(force = true)
                         }
                     }
                 }
@@ -785,15 +842,23 @@ class AiSearchController(
                 }
             }
         }
-        if (collected.isEmpty()) return emptyList()
-        // Respect content-language separation, exactly like regular catalog search.
+        if (collected.isEmpty() || !isCurrent(id)) return emptyList()
+        // Respect content-language separation, exactly like regular catalog search. Wait (bounded) for
+        // source locales; if the source catalog still has not loaded, do NOT bypass filtering: fall back
+        // to script-based language detection with unknown source locales (keeps ambiguous Latin titles).
+        if (!sources.state.value.loaded) {
+            withTimeoutOrNull(SOURCES_WAIT_MS) { sources.state.first { it.loaded || it.error != null } }
+        }
+        if (!isCurrent(id)) return emptyList()
         val srcState = sources.state.value
-        if (!srcState.loaded) return collected.values.toList()
-        val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
-        val strict = LanguagePreferences.searchSettings(prefs).strict
-        val languageKeys = titlesMatchingLanguage(collected.values.map { it.first }, localeOf, language, strict)
-            .map { it.key }
-            .toSet()
+        val titles = collected.values.map { it.first }
+        val languageKeys = if (srcState.loaded) {
+            val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
+            val strict = LanguagePreferences.searchSettings(prefs).strict
+            titlesMatchingLanguage(titles, localeOf, language, strict).map { it.key }.toSet()
+        } else {
+            titlesMatchingLanguageWhenLocalesUnknown(titles, language).map { it.key }.toSet()
+        }
         return collected.values.filter { it.first.key in languageKeys }
     }
 
@@ -809,15 +874,15 @@ class AiSearchController(
         adultAllowed: Boolean,
         language: String,
         adultSourceIds: Set<String>,
-    ): List<Pair<TitleDto, AiOrigin>> = coroutineScope {
+    ): List<Pair<TitleDto, AiOrigin>> {
         val queries = names.take(AI_TITLE_LIVE_NAMES).map { it.trim().take(80) }.filter { it.isNotBlank() }
-        if (queries.isEmpty() || !isCurrent(id)) return@coroutineScope emptyList()
+        if (queries.isEmpty() || !isCurrent(id)) return emptyList()
         if (!sources.state.value.loaded) {
             withTimeoutOrNull(SOURCES_WAIT_MS) { sources.state.first { it.loaded || it.error != null } }
         }
-        if (!isCurrent(id)) return@coroutineScope emptyList()
+        if (!isCurrent(id)) return emptyList()
         val srcState = sources.state.value
-        if (!srcState.loaded || srcState.error != null) return@coroutineScope emptyList()
+        if (!srcState.loaded || srcState.error != null) return emptyList()
         val strict = LanguagePreferences.searchSettings(prefs).strict
         val selected = selectSourcesForSearch(
             candidates = srcState.enabledVisible(adultAllowed).filter { sourceMatchesLanguage(it.locale, language, strict) },
@@ -828,45 +893,61 @@ class AiSearchController(
             .filter { it.id in srcState.enabledIds && !it.isBroken && healthStore.isSearchable(it.id) }
             .sortedBy { if (it.id in srcState.pinnedIds) 0 else 1 }
             .take(AI_TITLE_LIVE_SOURCES)
-        if (selected.isEmpty()) return@coroutineScope emptyList()
+        if (selected.isEmpty()) return emptyList()
         val found = ConcurrentHashMap<String, TitleDto>()
         val permits = Semaphore(AI_TITLE_LIVE_CONCURRENCY)
         val jobs = ArrayList<Job>()
+        // Blocking facade.search calls are launched in the controller scope (NOT as children of the
+        // awaiting coroutine), following fetchTitleDetails: after the hard budget we stop waiting and
+        // cancel the jobs in finally; a blocking IO call still in flight cannot extend the budget and
+        // its late result is discarded/ignored.
         // Name-major order: the primary candidate name hits every selected source in the first wave.
         for (name in queries) {
             for (src in selected) {
                 jobs.add(
-                    launch {
-                        if (!isCurrent(id)) return@launch
-                        permits.withPermit {
-                            if (!isCurrent(id)) return@withPermit
-                            val page = try {
-                                withTimeoutOrNull(AI_TITLE_LIVE_PER_CALL_MS) {
-                                    withContext(Dispatchers.IO) {
-                                        facade.search(src.id, name, null, 0)
+                    scope.launch {
+                        try {
+                            if (!isCurrent(id)) return@launch
+                            permits.withPermit {
+                                if (!isCurrent(id)) return@withPermit
+                                val page = try {
+                                    withTimeoutOrNull(AI_TITLE_LIVE_PER_CALL_MS) {
+                                        withContext(Dispatchers.IO) {
+                                            facade.search(src.id, name, null, 0)
+                                        }
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (_: Throwable) {
+                                    null
+                                } ?: return@withPermit
+                                if (!isCurrent(id)) return@withPermit
+                                page.titles.forEach { title ->
+                                    if (title.key.isNotBlank() &&
+                                        isTitleVisible(title, adultAllowed, adultSourceIds) &&
+                                        titleMatchesAnyName(title, matchNames) &&
+                                        isCurrent(id)
+                                    ) {
+                                        found.putIfAbsent(title.key, title)
                                     }
                                 }
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (_: Throwable) {
-                                null
-                            } ?: return@withPermit
-                            page.titles.forEach { title ->
-                                if (title.key.isNotBlank() &&
-                                    isTitleVisible(title, adultAllowed, adultSourceIds) &&
-                                    titleMatchesAnyName(title, matchNames)
-                                ) {
-                                    found.putIfAbsent(title.key, title)
-                                }
                             }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            // Live title resolution is best-effort; failures/timeouts are ignored silently.
                         }
                     }
                 )
             }
         }
-        withTimeoutOrNull(AI_TITLE_LIVE_BUDGET_MS) { jobs.joinAll() }
-        jobs.forEach { if (it.isActive) runCatching { it.cancel() } }
-        found.values.map { it to AiOrigin.AI_TITLE }
+        try {
+            withTimeoutOrNull(AI_TITLE_LIVE_BUDGET_MS) { jobs.joinAll() }
+        } finally {
+            cancelJobs(jobs)
+        }
+        if (!isCurrent(id)) return emptyList()
+        return found.values.map { it to AiOrigin.AI_TITLE }
     }
 
     /** Deduped, sanitized search terms (normalized key ignores case/punctuation/ё), capped at [max] terms. */
@@ -1032,12 +1113,25 @@ class AiSearchController(
             }
         }
 
-        // Respect content-language separation, exactly like regular search.
+        if (!isCurrent(id)) return emptyList()
+        // Respect content-language separation, exactly like regular search. Wait (bounded) for source
+        // locales; if the source catalog still has not loaded, unknown locales must not throw away
+        // titles whose language cannot be determined (e.g. Latin-titled titles from Russian sources):
+        // fall back to script detection that keeps UNKNOWN, while still dropping clear MISMATCH.
+        if (!sources.state.value.loaded) {
+            withTimeoutOrNull(SOURCES_WAIT_MS) { sources.state.first { it.loaded || it.error != null } }
+        }
+        if (!isCurrent(id)) return emptyList()
         val srcState = sources.state.value
-        val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
-        val strict = LanguagePreferences.searchSettings(prefs).strict
-        return titlesMatchingLanguage(collected.values.toList(), localeOf, language, strict)
-            .filter { isTitleVisible(it, adultAllowed, adultSourceIds) }
+        val titles = collected.values.toList()
+        val filtered = if (srcState.loaded) {
+            val localeOf: (String) -> String? = { sourceId -> srcState.sources.firstOrNull { it.id == sourceId }?.locale }
+            val strict = LanguagePreferences.searchSettings(prefs).strict
+            titlesMatchingLanguage(titles, localeOf, language, strict)
+        } else {
+            titlesMatchingLanguageWhenLocalesUnknown(titles, language)
+        }
+        return filtered.filter { isTitleVisible(it, adultAllowed, adultSourceIds) }
     }
 
     private suspend fun runLiveSearch(
@@ -1075,11 +1169,14 @@ class AiSearchController(
         val nativeFilter = NativeFilterRequest(query = query, sort = "relevance")
         val nextIndex = AtomicInteger(0)
         val workers = minOf(AI_LIVE_CONCURRENCY, attempted.size)
-        withTimeoutOrNull(AI_LIVE_BUDGET_MS) {
-            coroutineScope {
-                repeat(workers) {
-                    launch {
-                        while (isCurrent(id)) {
+        val jobs = ArrayList<Job>(workers)
+        // Workers are launched in the controller scope (NOT as children of the awaiting coroutine), so the
+        // hard AI_LIVE_BUDGET_MS below is respected even when facade.search blocks longer than the budget.
+        repeat(workers) {
+            jobs.add(
+                scope.launch {
+                    try {
+                        while (isCurrent(id) && isActive) {
                             val index = nextIndex.getAndIncrement()
                             if (index >= attempted.size) break
                             val src = attempted[index]
@@ -1097,28 +1194,45 @@ class AiSearchController(
                                 hardError = t.message?.takeIf { it.isNotBlank() } ?: "ошибка источника"
                                 null
                             }
+                            // Leave promptly if the search was cancelled/superseded or this job was cancelled
+                            // at budget expiry: no health record and no result publish for late responses.
+                            if (!isCurrent(id) || !isActive) break
                             val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
-                            if (page == null) {
-                                if (hardError != null) healthStore.recordFailure(src.id, hardError, elapsed)
-                                else healthStore.recordTimeout(src.id, elapsed)
-                            } else if (page.titles.isEmpty() && page.errors.isNotEmpty()) {
-                                val message = page.errors.joinToString("; ")
-                                if (isTimeoutFailure(false, message)) healthStore.recordTimeout(src.id, elapsed, message)
-                                else healthStore.recordFailure(src.id, message, elapsed)
-                            } else {
-                                healthStore.recordSuccess(src.id, elapsed)
+                            val decision = decideLiveHealth(page, hardError)
+                            when (decision.action) {
+                                LiveHealthAction.SUCCESS -> healthStore.recordSuccess(src.id, elapsed)
+                                LiveHealthAction.TIMEOUT ->
+                                    if (decision.message != null) {
+                                        healthStore.recordTimeout(src.id, elapsed, decision.message)
+                                    } else {
+                                        healthStore.recordTimeout(src.id, elapsed)
+                                    }
+                                LiveHealthAction.FAILURE -> healthStore.recordFailure(src.id, decision.message, elapsed)
+                                // Unsupported text search (no search endpoint) is not a source failure:
+                                // mirrors SearchCoordinator's UNSUPPORTED status and never penalises health.
+                                LiveHealthAction.IGNORE -> Unit
                             }
-                            if (!isCurrent(id)) break
+                            if (!isCurrent(id) || !isActive) break
                             val found = page?.titles.orEmpty()
                                 .filter { it.key.isNotBlank() && isTitleVisible(it, adultAllowed, adultSourceIds) }
                             if (found.isNotEmpty()) {
+                                if (!isCurrent(id)) break
                                 liveFound.addAndGet(found.size)
                                 onSourceFound(found)
                             }
                         }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        // A live worker failure must never crash the search; health was recorded above.
                     }
                 }
-            }
+            )
+        }
+        try {
+            withTimeoutOrNull(AI_LIVE_BUDGET_MS) { jobs.joinAll() }
+        } finally {
+            cancelJobs(jobs)
         }
         return attempted.size
     }
@@ -1133,14 +1247,15 @@ class AiSearchController(
         adultAllowed: Boolean,
         language: String,
         adultSourceIds: Set<String>,
-    ): List<Pair<TitleDto, WebMention>> = coroutineScope {
+    ): List<Pair<TitleDto, WebMention>> {
         val targets = mentions.take(AI_RESOLVE_TITLES)
-        if (targets.isEmpty()) return@coroutineScope emptyList()
+        if (targets.isEmpty() || !isCurrent(id)) return emptyList()
         if (!sources.state.value.loaded) {
             withTimeoutOrNull(SOURCES_WAIT_MS) { sources.state.first { it.loaded || it.error != null } }
         }
+        if (!isCurrent(id)) return emptyList()
         val srcState = sources.state.value
-        if (!srcState.loaded || srcState.error != null) return@coroutineScope emptyList()
+        if (!srcState.loaded || srcState.error != null) return emptyList()
         val strict = LanguagePreferences.searchSettings(prefs).strict
         val selected = selectSourcesForSearch(
             candidates = srcState.enabledVisible(adultAllowed).filter { sourceMatchesLanguage(it.locale, language, strict) },
@@ -1148,44 +1263,58 @@ class AiSearchController(
             scope = SearchScope.ALL,
             isSearchable = { healthStore.isSearchable(it) },
         ).attempted.take(AI_RESOLVE_SOURCES)
-        if (selected.isEmpty()) return@coroutineScope emptyList()
+        if (selected.isEmpty()) return emptyList()
         val found = ConcurrentHashMap<String, TitleDto>()
         val jobs = ArrayList<Job>()
         val resolvePermits = Semaphore(AI_RESOLVE_CONCURRENCY)
+        // Same controller-scope job pattern as resolveTitleCandidatesLive/fetchTitleDetails: the awaiting
+        // coroutine never waits for a blocking facade.search call past AI_RESOLVE_BUDGET_MS.
         for (ranked in targets) {
             val mention = ranked.mention
             val query = mention.title.trim().take(80)
             if (query.isBlank()) continue
             for (src in selected) {
                 jobs.add(
-                    launch {
-                        if (!isCurrent(id)) return@launch
-                        resolvePermits.withPermit {
-                            val page = try {
-                                withTimeoutOrNull(AI_RESOLVE_PER_CALL_MS) {
-                                    withContext(Dispatchers.IO) {
-                                        facade.search(src.id, query, NativeFilterRequest(query = query, sort = "relevance"), 0)
+                    scope.launch {
+                        try {
+                            if (!isCurrent(id)) return@launch
+                            resolvePermits.withPermit {
+                                if (!isCurrent(id)) return@withPermit
+                                val page = try {
+                                    withTimeoutOrNull(AI_RESOLVE_PER_CALL_MS) {
+                                        withContext(Dispatchers.IO) {
+                                            facade.search(src.id, query, NativeFilterRequest(query = query, sort = "relevance"), 0)
+                                        }
                                     }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (_: Throwable) {
+                                    null
+                                } ?: return@withPermit
+                                if (!isCurrent(id)) return@withPermit
+                                val match = page.titles.firstOrNull { title ->
+                                    title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds) &&
+                                        (AiRanking.titlesLikelySame(listOf(title.title) + title.altTitles, mention.allTitles) ||
+                                            titleMatchesAnyName(title, mention.allTitles))
                                 }
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (_: Throwable) {
-                                null
-                            } ?: return@withPermit
-                            val match = page.titles.firstOrNull { title ->
-                                title.key.isNotBlank() && isTitleVisible(title, adultAllowed, adultSourceIds) &&
-                                    (AiRanking.titlesLikelySame(listOf(title.title) + title.altTitles, mention.allTitles) ||
-                                        titleMatchesAnyName(title, mention.allTitles))
+                                if (match != null && isCurrent(id)) found.putIfAbsent(mention.id, match)
                             }
-                            if (match != null) found.putIfAbsent(mention.id, match)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            // Web-title resolution is best-effort; failures/timeouts are ignored silently.
                         }
                     }
                 )
             }
         }
-        withTimeoutOrNull(AI_RESOLVE_BUDGET_MS) { jobs.joinAll() }
-        jobs.forEach { if (it.isActive) runCatching { it.cancel() } }
-        targets.mapNotNull { ranked -> found[ranked.mention.id]?.let { it to ranked.mention } }
+        try {
+            withTimeoutOrNull(AI_RESOLVE_BUDGET_MS) { jobs.joinAll() }
+        } finally {
+            cancelJobs(jobs)
+        }
+        if (!isCurrent(id)) return emptyList()
+        return targets.mapNotNull { ranked -> found[ranked.mention.id]?.let { it to ranked.mention } }
     }
 
     private suspend fun loadRatings(titles: List<TitleDto>): Map<String, RatingAggregateDto> {
@@ -1247,9 +1376,14 @@ class AiSearchController(
         try {
             withTimeoutOrNull(AI_ENRICH_BUDGET_MS) { jobs.joinAll() }
         } finally {
-            jobs.forEach { if (it.isActive) runCatching { it.cancel() } }
+            cancelJobs(jobs)
         }
         return found.toMap()
+    }
+
+    /** Cancels still-active controller-scope jobs without joining (a blocking IO call must not extend a budget). */
+    private fun cancelJobs(jobs: List<Job>) {
+        for (job in jobs) if (job.isActive) runCatching { job.cancel() }
     }
 
     // ------------------------------------------------------------------ cache / tags / small helpers
@@ -1362,6 +1496,9 @@ class AiSearchController(
         const val PLAN_MAX_TOKENS: Int = 10000
         const val RANKING_MAX_TOKENS: Int = 9000
 
+        /** Coalesces provisional re-ranking/publishing from high-frequency callbacks (live hits, enrichment). */
+        const val PROVISIONAL_THROTTLE_MS: Long = 350L
+
         const val CATALOG_PAGE_LIMIT: Int = 80
         const val CATALOG_BROWSE_LIMIT: Int = 80
 
@@ -1405,3 +1542,50 @@ class AiSearchController(
         const val AI_RESOLVE_BUDGET_MS: Long = 4_000L
     }
 }
+
+// ------------------------------------------------------------------ pure safety helpers (unit-tested)
+
+/** What to record in the source health store after one live search attempt. */
+internal enum class LiveHealthAction { SUCCESS, TIMEOUT, FAILURE, IGNORE }
+
+internal data class LiveHealthDecision(val action: LiveHealthAction, val message: String? = null)
+
+/**
+ * Mirrors SearchCoordinator's UNSUPPORTED detection: sources whose parser has no text-search endpoint
+ * answer with a localised "does not support search" error; that is not a source failure.
+ */
+internal fun isUnsupportedSearchMessage(message: String): Boolean {
+    val m = message.lowercase(Locale.ROOT)
+    return m.contains("не поддерж") || m.contains("not support") || m.contains("unsupported") ||
+        m.contains("не умеет") || m.contains("поиск недоступен") || m.contains("no search")
+}
+
+/**
+ * Decides the health-store bookkeeping for one live `facade.search` outcome:
+ *  - `page == null`: exception ([hardError] non-null) -> FAILURE, otherwise per-call timeout -> TIMEOUT;
+ *  - empty titles with errors: unsupported search -> IGNORE (no penalty), timeout -> TIMEOUT, else FAILURE;
+ *  - otherwise (titles returned, or empty without errors) -> SUCCESS.
+ */
+internal fun decideLiveHealth(page: SourcePageResult?, hardError: String?): LiveHealthDecision = when {
+    page == null && hardError != null ->
+        if (isUnsupportedSearchMessage(hardError)) LiveHealthDecision(LiveHealthAction.IGNORE, hardError)
+        else LiveHealthDecision(LiveHealthAction.FAILURE, hardError)
+    page == null -> LiveHealthDecision(LiveHealthAction.TIMEOUT, null)
+    page.titles.isEmpty() && page.errors.isNotEmpty() -> {
+        val message = page.errors.joinToString("; ")
+        when {
+            isUnsupportedSearchMessage(message) -> LiveHealthDecision(LiveHealthAction.IGNORE, message)
+            isTimeoutFailure(false, message) -> LiveHealthDecision(LiveHealthAction.TIMEOUT, message)
+            else -> LiveHealthDecision(LiveHealthAction.FAILURE, message)
+        }
+    }
+    else -> LiveHealthDecision(LiveHealthAction.SUCCESS, null)
+}
+
+/**
+ * Language filter for catalog stages when source locales are unavailable (source catalog not loaded):
+ * script-based verdict with a null source locale, keeping MATCH and UNKNOWN (e.g. Latin-titled titles
+ * that may belong to Russian sources) while dropping clear MISMATCH.
+ */
+internal fun titlesMatchingLanguageWhenLocalesUnknown(titles: List<TitleDto>, wanted: String): List<TitleDto> =
+    titles.filter { languageVerdict(it, null, wanted) != LanguageVerdict.MISMATCH }

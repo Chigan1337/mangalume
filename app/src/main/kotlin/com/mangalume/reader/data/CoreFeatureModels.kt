@@ -127,8 +127,65 @@ data class IndexStatusResponse(
 )
 
 // ---------------------------------------------------------------------------
+// v0.8.0 core feature DTOs: library shelves / categories (mirror category.* JSON)
+// ---------------------------------------------------------------------------
+
+/** One library shelf («полка»): `{"id": "...", "name": "...", "sortOrder": 0, "createdAt": 0}`. */
+@Serializable
+data class CategoryDto(
+    val id: String = "",
+    val name: String = "",
+    val sortOrder: Int = 0,
+    val createdAt: Long = 0L,
+)
+
+/**
+ * `category.list` response: shelves ordered by `sortOrder` then name (case-insensitive)
+ * and a map `titleKey -> [categoryId]` of every stored assignment (ids sorted).
+ */
+@Serializable
+data class CategoryListResponse(
+    val categories: List<CategoryDto> = emptyList(),
+    val assignments: Map<String, List<String>> = emptyMap(),
+)
+
+/** `category.delete` response: `false` when the id was unknown (idempotent no-op). */
+@Serializable
+data class CategoryDeleteResponse(
+    val deleted: Boolean = false,
+)
+
+/** `category.assign` response: the trimmed title key and its resulting sorted shelf ids. */
+@Serializable
+data class CategoryAssignResponse(
+    val titleKey: String = "",
+    val categoryIds: List<String> = emptyList(),
+)
+
+// ---------------------------------------------------------------------------
 // Internal request payloads
 // ---------------------------------------------------------------------------
+
+/** `category.upsert` payload; a null [id] creates a new shelf, a null [sortOrder] appends / keeps order. */
+@Serializable
+internal data class CategoryUpsertParams(
+    val id: String? = null,
+    val name: String,
+    val sortOrder: Int? = null,
+)
+
+/** `category.assign` payload; an empty [categoryIds] clears every shelf of [titleKey]. */
+@Serializable
+internal data class CategoryAssignParams(
+    val titleKey: String,
+    val categoryIds: List<String> = emptyList(),
+)
+
+/** `library.list` payload; a null [categoryId] lists the whole library (legacy behaviour). */
+@Serializable
+internal data class LibraryListParams(
+    val categoryId: String? = null,
+)
 
 @Serializable
 internal data class ReadSetParams(

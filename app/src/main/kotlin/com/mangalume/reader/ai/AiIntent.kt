@@ -9,6 +9,7 @@ import com.mangalume.reader.data.resolveTagInfo
 import com.mangalume.reader.data.sanitized
 import java.util.Locale
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -634,9 +635,123 @@ object AiPlanCache {
         runCatching { prefs.edit().remove(AiConfigStore.KEY_PLAN_CACHE).apply() }
     }
 
+    /**
+     * True when [key] was produced by [AiIntentParser.planCacheKey] with 18+ mode allowed. The key layout
+     * is `v3|<query>|a=<0|1>|l=<lang>`, so the flag is read from the second-to-last segment (a `|a=1|`
+     * substring inside the user's query never produces a false positive).
+     */
+    fun isAdultKey(key: String): Boolean {
+        val parts = key.split('|')
+        return parts.size >= 4 && parts[parts.size - 2] == "a=1"
+    }
+
+    /** Removes every cached plan created while 18+ mode was allowed (keys ending in `|a=1|l=...`). */
+    fun removeAdult(prefs: SharedPreferences) {
+        val map = read(prefs)
+        var removed = false
+        val iterator = map.keys.iterator()
+        while (iterator.hasNext()) {
+            if (isAdultKey(iterator.next())) {
+                iterator.remove()
+                removed = true
+            }
+        }
+        if (!removed) return
+        runCatching {
+            if (map.isEmpty()) prefs.edit().remove(AiConfigStore.KEY_PLAN_CACHE).apply()
+            else prefs.edit().putString(AiConfigStore.KEY_PLAN_CACHE, json.encodeToString(serializer, map)).apply()
+        }
+    }
+
     private fun read(prefs: SharedPreferences): LinkedHashMap<String, AiSearchPlan> {
         val raw = runCatching { prefs.getString(AiConfigStore.KEY_PLAN_CACHE, null) }.getOrNull() ?: return LinkedHashMap()
         val decoded = runCatching { json.decodeFromString(serializer, raw) }.getOrNull() ?: return LinkedHashMap()
         return LinkedHashMap(decoded)
     }
+}
+
+/**
+ * Privacy side-channel for the AI search history: remembers which queries were recorded while 18+ mode
+ * was allowed, so switching 18+ off can hide/remove those entries. The history itself is persisted as a
+ * plain `List<String>` by [AiConfigStore] (a file outside this feature's ownership), so this keeps its own
+ * prefs key and stays fully backward-compatible: an absent/corrupt key means "no adult-marked queries".
+ */
+object AiAdultHistory {
+    const val KEY_ADULT_HISTORY = "ai_history_adult_v1"
+    private const val LIMIT = 100
+    private val json = Json { ignoreUnknownKeys = true }
+    private val serializer = ListSerializer(String.serializer())
+    private val lock = Any()
+
+    /** Case-insensitive normalized key matching how [AiConfigStore] dedupes history entries. */
+    fun queryKey(raw: String): String = AiConfigStore.cleanHistoryQuery(raw).lowercase(Locale.ROOT)
+
+    fun load(prefs: SharedPreferences): Set<String> = synchronized(lock) { loadLocked(prefs) }
+
+    fun markAdult(prefs: SharedPreferences, rawQuery: String) {
+        val key = queryKey(rawQuery)
+        if (key.isEmpty()) return
+        synchronized(lock) {
+            val current = loadLocked(prefs)
+            if (key in current) return
+            val updated = LinkedHashSet(current)
+            updated.add(key)
+            while (updated.size > LIMIT) {
+                val oldest = updated.firstOrNull() ?: break
+                updated.remove(oldest)
+            }
+            writeLocked(prefs, updated)
+        }
+    }
+
+    fun remove(prefs: SharedPreferences, rawQuery: String) {
+        val key = queryKey(rawQuery)
+        if (key.isEmpty()) return
+        synchronized(lock) {
+            val current = loadLocked(prefs)
+            if (key !in current) return
+            writeLocked(prefs, LinkedHashSet(current).apply { remove(key) })
+        }
+    }
+
+    fun clear(prefs: SharedPreferences) {
+        synchronized(lock) { runCatching { prefs.edit().remove(KEY_ADULT_HISTORY).apply() } }
+    }
+
+    /** History entries visible to the user: drops adult-marked queries unless [adultAllowed]. */
+    fun visibleHistory(history: List<String>, adultKeys: Set<String>, adultAllowed: Boolean): List<String> {
+        if (adultAllowed || adultKeys.isEmpty()) return history
+        return history.filterNot { queryKey(it) in adultKeys }
+    }
+
+    private fun loadLocked(prefs: SharedPreferences): LinkedHashSet<String> {
+        val raw = runCatching { prefs.getString(KEY_ADULT_HISTORY, null) }.getOrNull() ?: return LinkedHashSet()
+        val decoded = runCatching { json.decodeFromString(serializer, raw) }.getOrNull() ?: return LinkedHashSet()
+        return decoded.map { queryKey(it) }.filter { it.isNotEmpty() }.toCollection(LinkedHashSet())
+    }
+
+    private fun writeLocked(prefs: SharedPreferences, keys: Set<String>) {
+        runCatching {
+            if (keys.isEmpty()) {
+                prefs.edit().remove(KEY_ADULT_HISTORY).apply()
+            } else {
+                prefs.edit().putString(KEY_ADULT_HISTORY, json.encodeToString(serializer, keys.toList())).apply()
+            }
+        }
+    }
+}
+
+/**
+ * Gate for coalescing high-frequency provisional result publishes (live per-source callbacks, enrichment).
+ * Publishes when forced, on the first publish, when the minimum interval elapsed, or if the clock moved back.
+ */
+internal fun shouldPublishProvisional(
+    force: Boolean,
+    now: Long,
+    lastPublishedAt: Long,
+    minIntervalMs: Long,
+): Boolean {
+    if (force || lastPublishedAt <= 0L) return true
+    if (now < lastPublishedAt) return true
+    return now - lastPublishedAt >= minIntervalMs
 }

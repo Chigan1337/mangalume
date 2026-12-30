@@ -9,6 +9,12 @@ import com.mangalume.reader.data.BackupImportResult
 import com.mangalume.reader.data.CatalogSearchPageParams
 import com.mangalume.reader.data.CatalogSearchResponse
 import com.mangalume.reader.data.CatalogStats
+import com.mangalume.reader.data.CategoryAssignParams
+import com.mangalume.reader.data.CategoryAssignResponse
+import com.mangalume.reader.data.CategoryDeleteResponse
+import com.mangalume.reader.data.CategoryDto
+import com.mangalume.reader.data.CategoryListResponse
+import com.mangalume.reader.data.CategoryUpsertParams
 import com.mangalume.reader.data.ContainsResponse
 import com.mangalume.reader.data.EvaluatedItem
 import com.mangalume.reader.data.FilterDto
@@ -26,6 +32,7 @@ import com.mangalume.reader.data.IndexStatusResponse
 import com.mangalume.reader.data.InitParams
 import com.mangalume.reader.data.InitResponse
 import com.mangalume.reader.data.KeyParams
+import com.mangalume.reader.data.LibraryListParams
 import com.mangalume.reader.data.LibraryListResponse
 import com.mangalume.reader.data.LibraryMigrateParams
 import com.mangalume.reader.data.LimitParams
@@ -174,6 +181,45 @@ class CoreRepository(
     suspend fun libraryContains(key: String): Boolean {
         val params = json.encodeToString(KeyParams.serializer(), KeyParams(key))
         return call("library.contains", params, ContainsResponse.serializer()).contains
+    }
+
+    /** v0.8.0: library titles assigned to [categoryId], in the regular library order (`library.list` + `categoryId`). */
+    suspend fun libraryListByCategory(categoryId: String): List<TitleDto> {
+        val params = json.encodeToString(LibraryListParams.serializer(), LibraryListParams(categoryId))
+        return call("library.list", params, LibraryListResponse.serializer()).items
+    }
+
+    // -------------------------------------------------------------- categories
+
+    /** v0.8.0: all library shelves (ordered by sortOrder, name) plus every `titleKey -> [categoryId]` link (`category.list`). */
+    suspend fun categoryList(): CategoryListResponse =
+        call("category.list", "{}", CategoryListResponse.serializer())
+
+    /**
+     * v0.8.0: create a shelf when [id] is null, otherwise update the existing shelf keeping its `createdAt`
+     * (`category.upsert`). A null [sortOrder] appends a new shelf after the last one / keeps the current order.
+     */
+    suspend fun categoryUpsert(id: String? = null, name: String, sortOrder: Int? = null): CategoryDto {
+        val params = json.encodeToString(
+            CategoryUpsertParams.serializer(),
+            CategoryUpsertParams(id = id, name = name, sortOrder = sortOrder),
+        )
+        return call("category.upsert", params, CategoryDto.serializer())
+    }
+
+    /** v0.8.0: delete a shelf and all of its title links; returns false for an unknown id (`category.delete`). */
+    suspend fun categoryDelete(id: String): Boolean {
+        val params = json.encodeToString(IdParams.serializer(), IdParams(id))
+        return call("category.delete", params, CategoryDeleteResponse.serializer()).deleted
+    }
+
+    /** v0.8.0: replace the shelves of [titleKey] with [categoryIds]; empty clears, unknown ids are ignored (`category.assign`). */
+    suspend fun categoryAssign(titleKey: String, categoryIds: List<String>): CategoryAssignResponse {
+        val params = json.encodeToString(
+            CategoryAssignParams.serializer(),
+            CategoryAssignParams(titleKey = titleKey, categoryIds = categoryIds),
+        )
+        return call("category.assign", params, CategoryAssignResponse.serializer())
     }
 
     // --------------------------------------------------------------- history

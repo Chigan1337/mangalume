@@ -6,7 +6,7 @@
 //! `api::Core` state mutex; nothing here touches files outside SQLite.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::filter::{item_canonical_tags, normalize_filter_for_storage};
 use crate::model::{null_default, ChapterDto, SavedSearchDto, TitleDto};
 use crate::store::{
-    clean_title_json, history_list, library_list, now_ms, parse_title_json, saved_list,
+    category_list, category_name_key, clean_category_name, clean_title_json, history_list,
+    library_list, now_ms, parse_title_json, saved_list, CategoryDto, CATEGORY_MAX_COUNT,
 };
 use crate::tags::normalize_tag;
 use crate::ApiResult;
@@ -83,6 +84,11 @@ pub struct BackupHistoryItem {
 
 /// Compact backup payload embedded as a string in `backup.export.data` and
 /// accepted by `backup.import.data`.
+///
+/// v0.8.0 adds the optional `categories` (library shelves) and
+/// `categoryAssignments` (`{ "<titleKey>": ["<categoryId>", ...] }`) fields.
+/// They are `#[serde(default)]`, so `schema: 1` backups produced before v0.8.0
+/// (without these keys) still import and simply restore an empty shelf set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct BackupPayload {
@@ -98,6 +104,10 @@ struct BackupPayload {
     saved: Vec<SavedSearchDto>,
     #[serde(default, deserialize_with = "null_default")]
     read: Vec<ReadMarkDto>,
+    #[serde(default, deserialize_with = "null_default")]
+    categories: Vec<CategoryDto>,
+    #[serde(default, deserialize_with = "null_default")]
+    category_assignments: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for BackupPayload {
@@ -109,6 +119,8 @@ impl Default for BackupPayload {
             history: Vec::new(),
             saved: Vec::new(),
             read: Vec::new(),
+            categories: Vec::new(),
+            category_assignments: BTreeMap::new(),
         }
     }
 }
@@ -903,6 +915,17 @@ pub fn library_migrate(
         tx.execute("DELETE FROM update_inbox WHERE title_key = ?1", params![from_key])
             .map_err(|e| format!("Не удалось удалить старые входящие обновления: {e}"))?;
 
+        // Move shelf links to the new key; links already present on the target
+        // key are kept, so the result is the union of both sets.
+        tx.execute(
+            "INSERT OR IGNORE INTO title_categories (title_key, category_id)
+             SELECT ?1, category_id FROM title_categories WHERE title_key = ?2",
+            params![to_title.key, from_key],
+        )
+        .map_err(|e| format!("Не удалось перенести полки тайтла: {e}"))?;
+        tx.execute("DELETE FROM title_categories WHERE title_key = ?1", params![from_key])
+            .map_err(|e| format!("Не удалось удалить старые полки тайтла: {e}"))?;
+
         tx.execute("DELETE FROM library WHERE key = ?1", params![from_key])
             .map_err(|e| format!("Не удалось удалить старый тайтл из библиотеки: {e}"))?;
     }
@@ -1080,11 +1103,13 @@ pub fn catalog_similar(
 // 5. Backup / restore
 // ---------------------------------------------------------------------------
 
-/// Export library, history, saved searches and read marks as a compact JSON
-/// string. The catalog index, downloads and cookies/tokens are not included.
+/// Export library, history, saved searches, read marks and library shelves
+/// (categories + assignments) as a compact JSON string. The catalog index,
+/// downloads and cookies/tokens are not included.
 pub fn backup_export(conn: &Connection) -> ApiResult<(String, i64)> {
     let exported_at = now_ms();
     let library = library_list(conn)?;
+    let category_listing = category_list(conn)?;
     let history: Vec<BackupHistoryItem> = history_list(conn, 10_000)?
         .into_iter()
         .map(|item| BackupHistoryItem {
@@ -1106,15 +1131,23 @@ pub fn backup_export(conn: &Connection) -> ApiResult<(String, i64)> {
         history,
         saved,
         read,
+        categories: category_listing.categories,
+        category_assignments: category_listing.assignments,
     };
     let data = serde_json::to_string(&payload)
         .map_err(|e| format!("Ошибка сериализации резервной копии: {e}"))?;
     Ok((data, exported_at))
 }
 
-/// Replace library/history/saved/read/snapshot/inbox tables with a backup.
-/// The payload is parsed and validated completely before the transaction.
-/// The catalog index (`series`) is left untouched.
+/// Replace library/history/saved/read/snapshot/inbox/category tables with a
+/// backup. The payload is parsed and validated completely before the
+/// transaction. The catalog index (`series`) is left untouched.
+///
+/// Shelf handling: `categories` and `categoryAssignments` are optional
+/// (`#[serde(default)]`), so old backups without them import cleanly and leave
+/// the shelf tables empty. Assignments whose category id is not present in the
+/// backup's `categories` (or with a blank title key / category id) are ignored;
+/// assignments to title keys that are not in `library` are kept.
 pub fn backup_import(conn: &mut Connection, data: &str) -> ApiResult<BackupImportOutcome> {
     // The payload struct defaults `schema` to 1, so a random JSON object like `{}` or `{"library":[]}` would
     // otherwise pass validation and wipe every table. Require an explicit numeric schema field first.
@@ -1167,6 +1200,65 @@ pub fn backup_import(conn: &mut Connection, data: &str) -> ApiResult<BackupImpor
         .filter(|item| !item.id.trim().is_empty())
         .collect();
 
+    // Shelves: validate categories and filter assignments before any DB write.
+    if payload.categories.len() > CATEGORY_MAX_COUNT {
+        return Err(format!(
+            "Слишком много полок в резервной копии: {} (максимум {})",
+            payload.categories.len(),
+            CATEGORY_MAX_COUNT
+        ));
+    }
+    let mut category_rows: Vec<(String, String, String, i64, i64)> = Vec::new();
+    let mut category_ids: BTreeSet<String> = BTreeSet::new();
+    let mut category_norms: HashSet<String> = HashSet::new();
+    for (i, category) in payload.categories.iter().enumerate() {
+        let id = category.id.trim();
+        if id.is_empty() {
+            return Err(format!(
+                "Некорректный id полки в резервной копии: categories[{i}].id"
+            ));
+        }
+        if !category_ids.insert(id.to_string()) {
+            return Err(format!(
+                "Повторяющийся id полки в резервной копии: categories[{i}].id"
+            ));
+        }
+        let name = clean_category_name(&category.name).map_err(|e| {
+            format!("Некорректное название полки в резервной копии: categories[{i}].name ({e})")
+        })?;
+        let norm = category_name_key(&name);
+        if !category_norms.insert(norm.clone()) {
+            return Err(format!(
+                "Повторяющееся название полки в резервной копии: categories[{i}].name"
+            ));
+        }
+        category_rows.push((
+            id.to_string(),
+            name,
+            norm,
+            category.sort_order.clamp(i32::MIN as i64, i32::MAX as i64),
+            category.created_at,
+        ));
+    }
+    let mut assignment_rows: Vec<(String, String)> = Vec::new();
+    let mut assignment_seen: HashSet<(String, String)> = HashSet::new();
+    for (raw_key, ids) in &payload.category_assignments {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        for raw_id in ids {
+            let category_id = raw_id.trim();
+            if category_id.is_empty() || !category_ids.contains(category_id) {
+                continue;
+            }
+            let pair = (key.to_string(), category_id.to_string());
+            if assignment_seen.insert(pair.clone()) {
+                assignment_rows.push(pair);
+            }
+        }
+    }
+
     // Serialize everything before touching the database.
     let library_json: Vec<String> = payload
         .library
@@ -1217,6 +1309,8 @@ pub fn backup_import(conn: &mut Connection, data: &str) -> ApiResult<BackupImpor
         "title_chapters",
         "update_inbox",
         "chapter_read",
+        "title_categories",
+        "categories",
     ] {
         tx.execute(&format!("DELETE FROM {table}"), [])
             .map_err(|e| format!("Не удалось очистить таблицу {table}: {e}"))?;
@@ -1261,6 +1355,23 @@ pub fn backup_import(conn: &mut Connection, data: &str) -> ApiResult<BackupImpor
             params![mark.title_key, mark.chapter_key, mark.read_at],
         )
         .map_err(|e| format!("Не удалось импортировать отметки о прочтении: {e}"))?;
+    }
+
+    for (id, name, norm, sort_order, created_at) in &category_rows {
+        let created_at = if *created_at > 0 { *created_at } else { base };
+        tx.execute(
+            "INSERT OR REPLACE INTO categories (id, name, name_norm, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, norm, sort_order, created_at],
+        )
+        .map_err(|e| format!("Не удалось импортировать полки: {e}"))?;
+    }
+    for (title_key, category_id) in &assignment_rows {
+        tx.execute(
+            "INSERT OR IGNORE INTO title_categories (title_key, category_id) VALUES (?1, ?2)",
+            params![title_key, category_id],
+        )
+        .map_err(|e| format!("Не удалось импортировать связи полок: {e}"))?;
     }
 
     tx.commit()

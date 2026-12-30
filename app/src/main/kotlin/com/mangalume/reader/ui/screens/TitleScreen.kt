@@ -28,8 +28,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoneAll
@@ -75,6 +77,7 @@ import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.DownloadTask
 import com.mangalume.reader.MainTab
 import com.mangalume.reader.TitleUiState
+import com.mangalume.reader.data.CategoryDto
 import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.bestCoverUrl
 import com.mangalume.reader.data.buildAliasIndex
@@ -83,6 +86,7 @@ import com.mangalume.reader.data.contentRatingLabel
 import com.mangalume.reader.data.contentTypeLabel
 import com.mangalume.reader.data.formatChapterNumber
 import com.mangalume.reader.data.formatDate
+import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.resolvedTagLabels
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.stateLabel
@@ -112,6 +116,8 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     val history by vm.history.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
     val downloads by vm.downloadsState.collectAsStateWithLifecycle()
+    val categories by vm.categories.collectAsStateWithLifecycle()
+    val categoryAssignments by vm.categoryAssignments.collectAsStateWithLifecycle()
 
     val ui: TitleUiState = if (state.key == title.key) state else TitleUiState(key = title.key, title = title)
     val current = ui.title ?: title
@@ -129,9 +135,18 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     var descExpanded by rememberSaveable(title.key) { mutableStateOf(false) }
     var newestFirst by rememberSaveable(title.key) { mutableStateOf(true) }
     val listState = rememberLazyListState()
+    // «Полки»: shelves assigned to this title, inline error for the last failed shelf action, and the
+    // «Новая полка» dialog flag.
+    val assignedShelfIds = remember(categoryAssignments, title.key) {
+        categoryAssignments[title.key].orEmpty().toSet()
+    }
+    var shelfError by remember(title.key) { mutableStateOf<String?>(null) }
+    var showNewShelfDialog by remember(title.key) { mutableStateOf(false) }
 
     LaunchedEffect(title.key) {
         if (vm.titleState.value.key != title.key) vm.loadTitle(title)
+        // Shelves are needed for the «Полки» block even when the Library tab was never opened.
+        if (vm.categories.value.isEmpty()) vm.loadCategories()
     }
 
     LazyColumn(
@@ -360,6 +375,28 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                // ---------------------------------------------------- Полки
+                TitleShelvesBlock(
+                    inLibrary = inLibrary,
+                    categories = categories,
+                    assignedIds = assignedShelfIds,
+                    error = shelfError,
+                    onToggle = { category ->
+                        shelfError = null
+                        // Auto-add to the library on the first shelf toggle: category.assign accepts any title
+                        // key and library.add never touches shelf links, so both calls are order-independent.
+                        if (!vm.library.value.any { it.key == title.key }) vm.addToLibrary(current, silent = true)
+                        val currentIds = vm.categoryAssignments.value[title.key].orEmpty().toSet()
+                        val nextIds = if (category.id in currentIds) currentIds - category.id else currentIds + category.id
+                        vm.setTitleCategories(title.key, nextIds) { result ->
+                            result.onFailure { shelfError = it.friendlyMessage() }
+                        }
+                    },
+                    onNewShelf = {
+                        shelfError = null
+                        showNewShelfDialog = true
+                    },
+                )
             }
         }
 
@@ -578,6 +615,99 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                 onCancelDownload = { vm.cancelDownload(it) },
                 onRetryDownload = { vm.retryDownload(it) },
                 onToggleRead = { vm.toggleChapterRead(current, chapter, !isRead) },
+            )
+        }
+    }
+
+    if (showNewShelfDialog) {
+        NewShelfDialog(
+            onDismiss = { showNewShelfDialog = false },
+            onCreate = { name, onResult -> vm.createCategory(name, onResult) },
+            onCreated = { created ->
+                showNewShelfDialog = false
+                shelfError = null
+                if (!vm.library.value.any { it.key == title.key }) vm.addToLibrary(current, silent = true)
+                // A freshly created shelf is auto-assigned to this title.
+                val nextIds = vm.categoryAssignments.value[title.key].orEmpty().toSet() + created.id
+                vm.setTitleCategories(title.key, nextIds) { result ->
+                    result.onFailure { shelfError = it.friendlyMessage() }
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Compact «Полки» block on the title screen: one toggleable chip per shelf plus «Новая полка».
+ * When the title is not in the library yet, the first assignment auto-adds it (see the caller),
+ * and the header hints at that.
+ */
+@Composable
+private fun TitleShelvesBlock(
+    inLibrary: Boolean,
+    categories: List<CategoryDto>,
+    assignedIds: Set<String>,
+    error: String?,
+    onToggle: (CategoryDto) -> Unit,
+    onNewShelf: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Bookmarks,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Полки",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            if (!inLibrary) {
+                Text(
+                    text = "тайтл добавится в библиотеку",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        ChipFlow {
+            categories.forEach { category ->
+                val selected = category.id in assignedIds
+                Pill(
+                    text = category.name,
+                    containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    borderColor = if (selected) null else MaterialTheme.colorScheme.outlineVariant,
+                    leadingIcon = if (selected) Icons.Rounded.Check else null,
+                    onClick = { onToggle(category) },
+                    textStyle = MaterialTheme.typography.labelMedium,
+                    isSelected = selected,
+                )
+            }
+            Pill(
+                text = "Новая полка",
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.primary,
+                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                leadingIcon = Icons.Rounded.Add,
+                onClick = onNewShelf,
+                textStyle = MaterialTheme.typography.labelMedium,
+            )
+        }
+        if (error != null) {
+            Text(
+                text = error,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
             )
         }
     }

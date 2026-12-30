@@ -108,7 +108,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 4, "expected migrations 1, 2, 3 and 4 to be applied");
+        assert_eq!(version, 5, "expected migrations 1..=5 to be applied");
         let schema_objects = |kind_filter: &str| -> Vec<String> {
             let sql = format!("SELECT name FROM sqlite_master WHERE type IN ({kind_filter})");
             let mut stmt = conn.prepare(&sql).unwrap();
@@ -124,6 +124,8 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
             "history",
             "saved_searches",
             "meta",
+            "categories",
+            "title_categories",
             "series_ai",
             "series_ad",
             "series_au",
@@ -137,6 +139,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
             "idx_history_read_at",
             "idx_saved_updated_at",
             "idx_series_tags_tag",
+            "idx_title_categories_category",
         ] {
             assert!(indexes.iter().any(|n| n == expected), "missing index: {expected}");
         }
@@ -152,7 +155,7 @@ fn init_creates_parent_dirs_is_idempotent_and_configures_sqlite() {
     params["dbPath"] = json!(t.db_path);
     let conn = rusqlite::Connection::open(&t.db_path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]

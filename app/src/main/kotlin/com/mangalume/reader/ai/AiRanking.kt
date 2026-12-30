@@ -121,10 +121,11 @@ object AiRanking {
         val exclude = plan.excludeTags.map { it.lowercase(Locale.ROOT) }.toSet()
         val tagMode = AiIntentParser.normalizeTagMode(plan.tagMode)
         val sort = AiIntentParser.normalizeSort(plan.sort)
-        val hintNorms = plan.titleHints.mapNotNull { raw ->
-            val norm = normalizeText(raw)
-            if (norm.isNotEmpty()) norm to raw.trim() else null
-        }
+        // Plan-derived structures are prepared once per ranking call (the pool can hold thousands of titles
+        // and rankLocalTitles runs many times per search): normalized candidate names / token sets and
+        // hint token sets must not be rebuilt for every pooled title.
+        val preparedHints = prepareTitleHints(plan.titleHints)
+        val preparedCandidates = prepareTitleCandidates(plan.titleCandidates)
         val plotPhrases = buildPlotPhrases(plan, rawQuery)
         val plotTokens = buildPlotTokens(plan, rawQuery)
         val seen = HashSet<String>()
@@ -138,13 +139,16 @@ object AiRanking {
             val matchedLabels = matchedIds.map { labelMap[it] ?: it }
 
             // 1) Concrete title candidate recalled by the LLM for the described plot (dominant signal).
-            val titleNorms = (listOf(title.title) + title.altTitles).map { normalizeText(it) }.filter { it.isNotEmpty() }
-            val titleCompacts = (listOf(title.title) + title.altTitles).map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }
+            val rawTitles = ArrayList<String>(1 + title.altTitles.size)
+            rawTitles.add(title.title)
+            rawTitles.addAll(title.altTitles)
+            val titleNorms = rawTitles.map { normalizeText(it) }.filter { it.isNotEmpty() }
+            val titleCompacts = rawTitles.map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }
             val titleTokenSets = titleNorms.map { meaningfulTitleTokens(it) }.filter { it.isNotEmpty() }
-            val titleCandidateMatch = matchTitleCandidates(titleNorms, titleCompacts, titleTokenSets, plan.titleCandidates)
+            val titleCandidateMatch = matchTitleCandidates(titleNorms, titleCompacts, titleTokenSets, preparedCandidates)
 
             // 2) Explicit title hints («как Solo Leveling»).
-            val hintMatch = matchHints(titleNorms, titleTokenSets, hintNorms)
+            val hintMatch = matchHints(titleNorms, titleTokenSets, preparedHints)
 
             // 3) Supporting tag overlap (capped, never dominates semantics).
             val tagScore = scoreTagOverlap(include, canonical, tagMode)
@@ -324,6 +328,52 @@ object AiRanking {
 
     private data class HintMatch(val hint: String, val score: Float)
 
+    /** One plan title candidate with its normalized names / compact names / token sets precomputed once. */
+    internal data class PreparedTitleCandidate(
+        val candidate: AiTitleCandidate,
+        val norms: List<String>,
+        val compacts: List<String>,
+        val tokenSets: List<Set<String>>,
+        val confidence: Float,
+    )
+
+    /** One plan title hint with its normalized text and meaningful token set precomputed once. */
+    internal data class PreparedHint(
+        val norm: String,
+        val raw: String,
+        val tokens: Set<String>,
+    )
+
+    /** Precomputes candidate names/token sets once per [rankLocalTitles] call (identical to per-title work). */
+    internal fun prepareTitleCandidates(candidates: List<AiTitleCandidate>): List<PreparedTitleCandidate> {
+        if (candidates.isEmpty()) return emptyList()
+        val out = ArrayList<PreparedTitleCandidate>(candidates.size)
+        for (candidate in candidates) {
+            val rawTitles = buildList {
+                add(candidate.title)
+                addAll(candidate.altTitles)
+            }
+            val norms = rawTitles.map { normalizeText(it) }.filter { it.isNotEmpty() }.distinct()
+            if (norms.isEmpty()) continue
+            val compacts = rawTitles.map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }.distinct()
+            val tokenSets = norms.map { meaningfulTitleTokens(it) }.filter { it.isNotEmpty() }
+            val confidence = if (candidate.confidence.isFinite()) candidate.confidence.coerceIn(0f, 1f) else 0f
+            out.add(PreparedTitleCandidate(candidate, norms, compacts, tokenSets, confidence))
+        }
+        return out
+    }
+
+    /** Precomputes plan title hints (normalized text + meaningful token set) once per ranking call. */
+    internal fun prepareTitleHints(hints: List<String>): List<PreparedHint> {
+        if (hints.isEmpty()) return emptyList()
+        val out = ArrayList<PreparedHint>(hints.size)
+        for (raw in hints) {
+            val norm = normalizeText(raw)
+            if (norm.isNotEmpty()) out.add(PreparedHint(norm, raw.trim(), meaningfulTitleTokens(norm)))
+        }
+        return out
+    }
+
     private data class PlotMatch(
         val score: Float,
         val hasTextMatch: Boolean,
@@ -339,20 +389,15 @@ object AiRanking {
         titleNorms: List<String>,
         titleCompacts: List<String>,
         titleTokenSets: List<Set<String>>,
-        candidates: List<AiTitleCandidate>,
+        candidates: List<PreparedTitleCandidate>,
     ): TitleCandidateMatch? {
         if (candidates.isEmpty() || titleNorms.isEmpty()) return null
         var best: TitleCandidateMatch? = null
-        for (candidate in candidates) {
-            val rawTitles = buildList {
-                add(candidate.title)
-                addAll(candidate.altTitles)
-            }
-            val candNorms = rawTitles.map { normalizeText(it) }.filter { it.isNotEmpty() }.distinct()
-            if (candNorms.isEmpty()) continue
-            val candCompacts = rawTitles.map { normalizeWebTitle(it) }.filter { it.isNotEmpty() }.distinct()
-            val candTokenSets = candNorms.map { meaningfulTitleTokens(it) }.filter { it.isNotEmpty() }
-            val confidence = if (candidate.confidence.isFinite()) candidate.confidence.coerceIn(0f, 1f) else 0f
+        for (prepared in candidates) {
+            val candNorms = prepared.norms
+            val candCompacts = prepared.compacts
+            val candTokenSets = prepared.tokenSets
+            val confidence = prepared.confidence
 
             var score = 0f
             val exact = titleCompacts.any { tc -> candCompacts.any { it == tc } } ||
@@ -390,7 +435,7 @@ object AiRanking {
                 }
             }
             if (score > 0f && (best == null || score > best.score)) {
-                best = TitleCandidateMatch(candidate, score)
+                best = TitleCandidateMatch(prepared.candidate, score)
             }
         }
         return best
@@ -426,11 +471,12 @@ object AiRanking {
     private fun matchHints(
         titleNorms: List<String>,
         titleTokenSets: List<Set<String>>,
-        hints: List<Pair<String, String>>,
+        hints: List<PreparedHint>,
     ): HintMatch? {
         if (hints.isEmpty() || titleNorms.isEmpty()) return null
         var best: HintMatch? = null
-        for ((hintNorm, hintRaw) in hints) {
+        for (hint in hints) {
+            val hintNorm = hint.norm
             var score = 0f
             for (tn in titleNorms) {
                 when {
@@ -439,7 +485,7 @@ object AiRanking {
                         score = max(score, 30f)
                 }
             }
-            val hintTokens = meaningfulTitleTokens(hintNorm)
+            val hintTokens = hint.tokens
             if (hintTokens.isNotEmpty()) {
                 for (tokens in titleTokenSets) {
                     if (tokens.isEmpty()) continue
@@ -449,7 +495,7 @@ object AiRanking {
                 }
             }
             if (score > 0f && (best == null || score > best.score)) {
-                best = HintMatch(hintRaw, score.coerceAtMost(40f))
+                best = HintMatch(hint.raw, score.coerceAtMost(40f))
             }
         }
         return best
@@ -506,18 +552,23 @@ object AiRanking {
         var tagOnlyHits = 0
         val matchedTextTokens = ArrayList<String>()
         if (plotTokens.isNotEmpty()) {
-            for (token in plotTokens) {
-                if (titleTokens.any { stemsMatch(token, it) }) {
+            // Precompute stems once per token instead of re-stemming inside every (plotToken x titleToken) pair.
+            val preparedPlotTokens = plotTokens.map { it to stemToken(it) }
+            val preparedTitleTokens = stemPairs(titleTokens)
+            val preparedDescTokens = stemPairs(descTokens)
+            val preparedTagTokens = stemPairs(tagLabelTokens)
+            for ((token, tokenStem) in preparedPlotTokens) {
+                if (preparedTitleTokens.any { (other, otherStem) -> stemsMatchWith(token, tokenStem, other, otherStem) }) {
                     textWeight += 1.0f
                     matchedTextTokens.add(token)
                     continue
                 }
-                if (descTokens.any { stemsMatch(token, it) }) {
+                if (preparedDescTokens.any { (other, otherStem) -> stemsMatchWith(token, tokenStem, other, otherStem) }) {
                     textWeight += 0.75f
                     matchedTextTokens.add(token)
                     continue
                 }
-                if (tagLabelTokens.any { stemsMatch(token, it) }) tagOnlyHits++
+                if (preparedTagTokens.any { (other, otherStem) -> stemsMatchWith(token, tokenStem, other, otherStem) }) tagOnlyHits++
             }
         }
         val n = plotTokens.size
@@ -592,6 +643,21 @@ object AiRanking {
         if (sa == sb) return true
         val minLen = minOf(sa.length, sb.length)
         return minLen >= 4 && (sa.startsWith(sb) || sb.startsWith(sa))
+    }
+
+    /** [stemsMatch] with both stems already computed (identical verdict, no repeated suffix stripping). */
+    private fun stemsMatchWith(a: String, aStem: String, b: String, bStem: String): Boolean {
+        if (a == b) return true
+        if (aStem == bStem) return true
+        val minLen = minOf(aStem.length, bStem.length)
+        return minLen >= 4 && (aStem.startsWith(bStem) || bStem.startsWith(aStem))
+    }
+
+    private fun stemPairs(tokens: Set<String>): List<Pair<String, String>> {
+        if (tokens.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<String, String>>(tokens.size)
+        for (token in tokens) out.add(token to stemToken(token))
+        return out
     }
 
     /** Light Russian suffix stripper so «мужчин/мужчины», «система/системой», «мир/мире» compare equal. */

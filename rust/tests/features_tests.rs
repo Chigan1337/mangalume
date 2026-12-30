@@ -643,7 +643,19 @@ fn backup_export_import_roundtrip_and_invalid_data_rollback() {
     let object = payload.as_object().unwrap();
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, vec!["exportedAt", "history", "library", "read", "saved", "schema"]);
+    assert_eq!(
+        keys,
+        vec![
+            "categories",
+            "categoryAssignments",
+            "exportedAt",
+            "history",
+            "library",
+            "read",
+            "saved",
+            "schema"
+        ]
+    );
     assert_eq!(payload["schema"], 1);
     assert_eq!(payload["exportedAt"], exported_at);
     assert_eq!(payload["library"], t.ok("library.list", json!({}))["items"]);

@@ -163,8 +163,16 @@ fn dispatch_with_conn(
             })
         }
         "library.list" => {
-            let _: EmptyParams = parse_params(params_json)?;
-            let items = store::library_list(conn)?;
+            let p: LibraryListParams = parse_params(params_json)?;
+            let category_id = p
+                .category_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let items = match category_id {
+                Some(category_id) => store::library_list_in_category(conn, category_id)?,
+                None => store::library_list(conn)?,
+            };
             to_json(&ItemsData { items })
         }
         "library.add" => {
@@ -184,6 +192,28 @@ fn dispatch_with_conn(
             require_non_empty(&p.key, "key")?;
             let contains = store::library_contains(conn, &p.key)?;
             to_json(&ContainsData { contains })
+        }
+        "category.list" => {
+            let _: EmptyParams = parse_params(params_json)?;
+            let listing = store::category_list(conn)?;
+            to_json(&listing)
+        }
+        "category.upsert" => {
+            let p: CategoryUpsertParams = parse_params(params_json)?;
+            let category = store::category_upsert(conn, p.id.as_deref(), &p.name, p.sort_order)?;
+            to_json(&category)
+        }
+        "category.delete" => {
+            let p: IdParams = parse_params(params_json)?;
+            require_non_empty(&p.id, "id")?;
+            let deleted = store::category_delete(conn, &p.id)?;
+            to_json(&CategoryDeleteData { deleted })
+        }
+        "category.assign" => {
+            let p: CategoryAssignParams = parse_params(params_json)?;
+            require_non_empty(&p.title_key, "titleKey")?;
+            let outcome = store::category_assign(conn, &p.title_key, &p.category_ids)?;
+            to_json(&outcome)
         }
         "history.update" => {
             let p: HistoryUpdateParams = parse_params(params_json)?;
@@ -464,6 +494,37 @@ struct IdParams {
     id: String,
 }
 
+/// `library.list` params: `{}` (or `{"categoryId": null}`) keeps the original
+/// full-library behaviour; a non-empty `categoryId` filters by shelf.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LibraryListParams {
+    #[serde(default)]
+    category_id: Option<String>,
+}
+
+/// `category.upsert` params: `{"id": string|null, "name": string, "sortOrder": int|null}`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CategoryUpsertParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    name: String,
+    #[serde(default)]
+    sort_order: Option<i64>,
+}
+
+/// `category.assign` params: `{"titleKey": string, "categoryIds": [string]}`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CategoryAssignParams {
+    #[serde(default, deserialize_with = "null_default")]
+    title_key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    category_ids: Vec<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct HistoryUpdateParams {
@@ -733,6 +794,11 @@ struct RemovedData {
 #[derive(Serialize)]
 struct ContainsData {
     contains: bool,
+}
+
+#[derive(Serialize)]
+struct CategoryDeleteData {
+    deleted: bool,
 }
 
 #[derive(Serialize)]

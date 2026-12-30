@@ -752,4 +752,86 @@ class AiRankingTest {
         assertEquals(listOf("SRC:2", "SRC:3", "SRC:4", "SRC:5"), defaults.take(4).map { it.key })
         assertTrue(AiRanking.selectDescriptionEnrichmentTargets(emptyList()).isEmpty())
     }
+
+    @Test
+    fun prepareTitleCandidatesNormalizesDedupesClampsAndSkipsEmptyWorks() {
+        val prepared = AiRanking.prepareTitleCandidates(
+            listOf(
+                AiTitleCandidate(
+                    title = "  Solo   Leveling ",
+                    altTitles = listOf("Solo Leveling", "Поднятие уровня в одиночку", "!!!"),
+                    confidence = 1.5f,
+                ),
+                AiTitleCandidate(title = "!!!", altTitles = listOf("???")),
+                AiTitleCandidate(title = "Nana", altTitles = listOf("ナナ"), confidence = Float.NaN),
+                AiTitleCandidate(title = "Low", confidence = -2f),
+            )
+        )
+        assertEquals(3, prepared.size)
+        val solo = prepared[0]
+        assertEquals("  Solo   Leveling ", solo.candidate.title)
+        assertEquals(listOf("solo leveling", "поднятие уровня в одиночку"), solo.norms)
+        assertEquals(listOf("sololeveling", "поднятиеуровняводиночку"), solo.compacts)
+        assertEquals(2, solo.tokenSets.size)
+        assertTrue("solo" in solo.tokenSets[0])
+        assertTrue("leveling" in solo.tokenSets[0])
+        assertTrue(solo.tokenSets[1].isNotEmpty())
+        assertEquals(1f, solo.confidence, 0.0001f)
+
+        val nana = prepared[1]
+        assertEquals(listOf("nana", "ナナ"), nana.norms)
+        assertEquals(0f, nana.confidence, 0.0001f) // NaN -> 0
+        assertEquals(0f, prepared[2].confidence, 0.0001f) // negative -> 0
+
+        assertTrue(AiRanking.prepareTitleCandidates(emptyList()).isEmpty())
+        assertTrue(AiRanking.prepareTitleCandidates(listOf(AiTitleCandidate(title = "  "))).isEmpty())
+    }
+
+    @Test
+    fun prepareTitleHintsNormalizesAndPrecomputesMeaningfulTokensOnce() {
+        val hints = AiRanking.prepareTitleHints(listOf("  Solo   Leveling ", "!!!", "", "Врата: Там бьются наши воины"))
+        assertEquals(2, hints.size)
+        val solo = hints[0]
+        assertEquals("solo leveling", solo.norm)
+        assertEquals("Solo   Leveling", solo.raw)
+        assertTrue("solo" in solo.tokens && "leveling" in solo.tokens)
+        val gate = hints[1]
+        assertEquals("врата там бьются наши воины", gate.norm)
+        assertTrue(gate.tokens.isNotEmpty())
+        assertTrue(AiRanking.prepareTitleHints(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun preparedPlanStructuresKeepCandidateAndHintRankingResultsIdentical() {
+        // Multiple calls over the same plan/pool (as the controller does) stay deterministic and keep the
+        // exact title-candidate / hint / plot scores after the per-call precompute refactor.
+        val exact = title("1", "Конец света для гарема", alt = listOf("World's End Harem"))
+        val hinted = title("2", "Поднятие уровня в одиночку", alt = listOf("Solo Leveling"))
+        val desc = title("3", "Тихий город", description = "В мире случилось вымирание мужчин, и почти не осталось мужчин.")
+        val p = plan(
+            queries = listOf("мужчины вымирают"),
+            include = listOf("harem"),
+            hints = listOf("Solo Leveling"),
+            titleCandidates = listOf(
+                AiTitleCandidate(
+                    title = "World's End Harem",
+                    altTitles = listOf("Конец света для гарема", "Shuumatsu no Harem"),
+                    why = "Мир, где мужчины почти вымерли",
+                    confidence = 0.8f,
+                )
+            ),
+            plotKeywords = listOf("мир без мужчин", "вымирание мужчин"),
+        )
+        val input = listOf(LocalCandidate(desc), LocalCandidate(hinted), LocalCandidate(exact))
+        val first = AiRanking.rankLocalTitles(input, p, "Манга про то, как в мире почти не осталось мужчин", tags)
+        val second = AiRanking.rankLocalTitles(input, p, "Манга про то, как в мире почти не осталось мужчин", tags)
+        assertEquals(first.map { it.title.key to it.score }, second.map { it.title.key to it.score })
+        assertEquals("SRC:1", first[0].title.key)
+        assertTrue(first[0].titleMatch)
+        assertTrue(first[0].score >= 90f)
+        assertEquals("World's End Harem", first[0].semanticTitleMatch?.title)
+        assertTrue(first.first { it.title.key == "SRC:2" }.titleMatch)
+        assertTrue(first.first { it.title.key == "SRC:3" }.hasSemanticMatch)
+        assertFalse(first.first { it.title.key == "SRC:3" }.titleMatch)
+    }
 }

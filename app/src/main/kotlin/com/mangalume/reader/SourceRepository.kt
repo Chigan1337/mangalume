@@ -222,16 +222,51 @@ class SourceRepository(
     }
 
     /**
-     * Adds a verified set of 18+ sources once, the first time adult mode becomes active.
-     * With a language filter set, only 18+ defaults for that language are considered (v0.7.0: "ru" adds
-     * HENCHAN — Russian 18+ source whose search/details/pages work); with no filter [DEFAULT_ADULT_IDS] is used.
+     * One-time 18+ defaults seeding plus the versioned migration of legacy adult defaults.
+     *
+     * Persisted prefs:
+     *  - [KEY_ADULT_DEFAULTS_SEEDED]: set to true once seeding was evaluated — whether defaults were added or
+     *    deliberately skipped (an adult source was already enabled, or no default is available). After that,
+     *    disabling all 18+ sources / «Отключить все» and restarting or reloading never re-adds them, even while
+     *    18+ mode stays on or is toggled off and on again.
+     *  - [KEY_ADULT_DEFAULTS_VERSION]: version of the adult-defaults set; current is [ADULT_DEFAULTS_VERSION]
+     *    (2). Version < 2 (legacy v0.4.0–v0.6.0 installs, with or without the seeded flag) is migrated once:
+     *    if the enabled adult ids are a non-empty subset of [OLD_ADULT_DEFAULT_IDS] and HENCHAN is not enabled,
+     *    HENCHAN (the v0.7.0 verified Russian 18+ source) is added — and pinned when any old adult source was
+     *    pinned, keeping existing pins. Manual adult selections (any enabled adult outside the old set) are left
+     *    untouched. The version is always written afterwards so the migration runs only once.
      */
     private fun ensureAdultDefaults() {
         if (!adultEnabled.value) return
         val s = _state.value
         if (!s.loaded) return
-        val hasAdultEnabled = s.enabledIds.any { id -> s.sources.firstOrNull { it.id == id }?.isAdult == true }
-        if (hasAdultEnabled) return
+        val seeded = prefs.getBoolean(KEY_ADULT_DEFAULTS_SEEDED, false)
+        val version = prefs.getInt(KEY_ADULT_DEFAULTS_VERSION, 0)
+        if (!seeded) {
+            val hasAdultEnabled = s.enabledIds.any { id -> s.sources.firstOrNull { it.id == id }?.isAdult == true }
+            if (!hasAdultEnabled) {
+                seedAdultDefaults(s)
+            } else if (version < ADULT_DEFAULTS_VERSION) {
+                // Legacy v0.4.0–v0.6.0 install without the seeded flag: adult defaults are already enabled, so
+                // only run the versioned HENCHAN migration (manual adult selections are untouched).
+                migrateLegacyAdultDefaults(s)
+            }
+            prefs.edit()
+                .putBoolean(KEY_ADULT_DEFAULTS_SEEDED, true)
+                .putInt(KEY_ADULT_DEFAULTS_VERSION, ADULT_DEFAULTS_VERSION)
+                .apply()
+        } else if (version < ADULT_DEFAULTS_VERSION) {
+            migrateLegacyAdultDefaults(s)
+            prefs.edit().putInt(KEY_ADULT_DEFAULTS_VERSION, ADULT_DEFAULTS_VERSION).apply()
+        }
+    }
+
+    /**
+     * First-time 18+ seeding: adds verified 18+ defaults for the current language filter (no filter ->
+     * [DEFAULT_ADULT_IDS], a filter -> [DEFAULT_ADULT_IDS_BY_LANGUAGE] or the matching subset of the global list)
+     * and pins the first four of them.
+     */
+    private fun seedAdultDefaults(s: SourcesUiState) {
         val lang = languageFilter.value
         val candidateIds = if (lang == null) {
             DEFAULT_ADULT_IDS
@@ -246,6 +281,27 @@ class SourceRepository(
         if (defaults.isEmpty()) return
         val newEnabled = s.enabledIds + defaults.map { it.id }
         val newPinned = s.pinnedIds + defaults.take(4).map { it.id }
+        persistIds(newEnabled, newPinned)
+        _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }
+    }
+
+    /**
+     * Adult-defaults migration to version 2 (v0.7.0 HENCHAN): adds HENCHAN only when the enabled adult ids are
+     * still an untouched old-defaults subset ([OLD_ADULT_DEFAULT_IDS]) and HENCHAN is not enabled yet. HENCHAN is
+     * pinned iff any old adult source was pinned, so it stays visible without dropping existing pins.
+     */
+    private fun migrateLegacyAdultDefaults(s: SourcesUiState) {
+        val enabledAdultIds = s.enabledIds.filter { id -> s.sources.firstOrNull { it.id == id }?.isAdult == true }
+        if (enabledAdultIds.isEmpty()) return
+        if (enabledAdultIds.any { it !in OLD_ADULT_DEFAULT_IDS }) return
+        if (HENCHAN_ID in s.enabledIds) return
+        val henchan = s.sources.firstOrNull { it.id == HENCHAN_ID && it.isAdult && !it.isBroken } ?: return
+        val newEnabled = s.enabledIds + henchan.id
+        val newPinned = if (s.pinnedIds.any { it in OLD_ADULT_DEFAULT_IDS }) {
+            s.pinnedIds + henchan.id
+        } else {
+            s.pinnedIds
+        }
         persistIds(newEnabled, newPinned)
         _state.update { it.copy(enabledIds = newEnabled, pinnedIds = newPinned) }
     }
@@ -451,7 +507,15 @@ class SourceRepository(
         const val KEY_LANGUAGE_FILTER = "source_language_filter"
         const val KEY_DEFAULTS_VERSION = "defaults_version"
 
+        /** True once 18+ defaults were seeded or deliberately skipped; blocks any later automatic re-seeding. */
+        const val KEY_ADULT_DEFAULTS_SEEDED = "adult_defaults_seeded"
+
+        /** Version of the adult-defaults migration; < 2 upgrades untouched legacy 18+ defaults with HENCHAN. */
+        const val KEY_ADULT_DEFAULTS_VERSION = "adult_defaults_version"
+
         private const val DEFAULTS_VERSION = 5
+        internal const val ADULT_DEFAULTS_VERSION = 2
+        private const val HENCHAN_ID = "HENCHAN"
         private const val MAX_DEFAULT_ENABLED = 21
         private const val CURATED_GLOBAL_COUNT = 2
         private const val MAX_DEFAULT_PINNED = 6
@@ -510,6 +574,14 @@ class SourceRepository(
          */
         internal val DEFAULT_ADULT_IDS = listOf(
             "HENCHAN", "NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI",
+        )
+
+        /**
+         * The 18+ default set shipped in v0.4.0–v0.6.0 (before HENCHAN). Used by the version-2 adult-defaults
+         * migration to recognise an untouched legacy 18+ selection and add HENCHAN once.
+         */
+        internal val OLD_ADULT_DEFAULT_IDS: Set<String> = setOf(
+            "NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI",
         )
 
         /**

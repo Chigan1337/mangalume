@@ -452,6 +452,181 @@ class SourceRepositorySelectionTest {
     }
 
     @Test
+    fun adultDefaultsAreNotReseededAfterDisableAllAndReload() = runBlocking {
+        val (repo, prefs) = loadedRepo()
+        repo.setAdultEnabled(true)
+        val seededAdults = SourceRepository.DEFAULT_ADULT_IDS.toSet()
+        assertTrue(repo.state.value.enabledIds.containsAll(seededAdults))
+        assertEquals(7, seededAdults.size)
+        assertTrue(prefs.getBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, false))
+        assertEquals(SourceRepository.ADULT_DEFAULTS_VERSION, prefs.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+
+        repo.disableAll()
+        assertEquals(emptySet<String>(), repo.state.value.enabledIds)
+        assertEquals(emptySet<String>(), repo.state.value.pinnedIds)
+
+        // Restart/reload with 18+ still enabled: the six/seven adult defaults must NOT come back.
+        val reloaded = SourceRepository(FakeFacade(catalog), prefs)
+        reloaded.load()
+        assertEquals(emptySet<String>(), reloaded.state.value.enabledIds)
+        assertEquals(emptySet<String>(), reloaded.state.value.pinnedIds)
+        assertTrue(reloaded.state.value.enabledIds.none { it in seededAdults })
+
+        // Toggling 18+ off and on again is no longer a first-time seed either.
+        reloaded.setAdultEnabled(false)
+        reloaded.setAdultEnabled(true)
+        assertEquals(emptySet<String>(), reloaded.state.value.enabledIds)
+        assertEquals(emptySet<String>(), reloaded.state.value.pinnedIds)
+    }
+
+    @Test
+    fun legacyOldAdultDefaultsGetHenchanViaVersion2Migration() = runBlocking {
+        val oldAdults = setOf("NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18", "MANGA_DISTRICT", "EXHENTAI")
+        assertEquals(oldAdults, SourceRepository.OLD_ADULT_DEFAULT_IDS)
+        val legacyEnabled = expectedCuratedIds.toSet() + oldAdults
+        val oldAdultPins = setOf("NHENTAI", "HENTAIFOX", "HENTAI3", "MANGA18")
+        val legacyPinned = expectedPinned.toSet() + oldAdultPins
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putBoolean(SourceRepository.KEY_ADULT, true)
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, legacyEnabled.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, legacyPinned.toMutableSet())
+            .apply()
+
+        // No adult-defaults flags yet: load() recognises the untouched old set and adds only HENCHAN.
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(legacyEnabled + "HENCHAN", repo.state.value.enabledIds)
+        assertEquals(legacyPinned + "HENCHAN", repo.state.value.pinnedIds)
+        assertTrue(prefs.getBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, false))
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+
+        // One-time: disabling HENCHAN afterwards sticks across a reload.
+        repo.setEnabled("HENCHAN", false)
+        val reloaded = SourceRepository(FakeFacade(catalog), prefs)
+        reloaded.load()
+        assertEquals(legacyEnabled, reloaded.state.value.enabledIds)
+        assertEquals(legacyPinned, reloaded.state.value.pinnedIds)
+
+        // Same legacy selection but no adult pin: HENCHAN is enabled and NOT pinned.
+        val prefs2 = FakePrefs()
+        prefs2.edit()
+            .putBoolean(SourceRepository.KEY_ADULT, true)
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, (expectedCuratedIds.toSet() + "NHENTAI").toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, expectedPinned.toMutableSet())
+            .apply()
+        val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
+        repo2.load()
+        assertEquals(expectedCuratedIds.toSet() + setOf("NHENTAI", "HENCHAN"), repo2.state.value.enabledIds)
+        assertEquals(expectedPinned.toSet(), repo2.state.value.pinnedIds)
+
+        // Legacy prefs without KEY_ADULT set: load() does nothing while 18+ is off; enabling 18+ migrates once.
+        val prefsToggle = FakePrefs()
+        prefsToggle.edit()
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, legacyEnabled.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, legacyPinned.toMutableSet())
+            .apply()
+        val repoToggle = SourceRepository(FakeFacade(catalog), prefsToggle)
+        repoToggle.load()
+        assertFalse("HENCHAN" in repoToggle.state.value.enabledIds)
+        assertFalse(prefsToggle.contains(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED))
+        repoToggle.setAdultEnabled(true)
+        assertEquals(legacyEnabled + "HENCHAN", repoToggle.state.value.enabledIds)
+        assertEquals(legacyPinned + "HENCHAN", repoToggle.state.value.pinnedIds)
+        assertTrue(prefsToggle.getBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, false))
+        assertEquals(2, prefsToggle.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+
+        // Seeded flag already present at version 1 (e.g. partially migrated): still adds HENCHAN once.
+        val prefs3 = FakePrefs()
+        prefs3.edit()
+            .putBoolean(SourceRepository.KEY_ADULT, true)
+            .putBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, true)
+            .putInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 1)
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, legacyEnabled.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, legacyPinned.toMutableSet())
+            .apply()
+        val repo3 = SourceRepository(FakeFacade(catalog), prefs3)
+        repo3.load()
+        assertEquals(legacyEnabled + "HENCHAN", repo3.state.value.enabledIds)
+        assertEquals(legacyPinned + "HENCHAN", repo3.state.value.pinnedIds)
+        assertEquals(2, prefs3.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+    }
+
+    @Test
+    fun manualAdultSelectionIsUntouchedByMigrationButVersionIsWritten() = runBlocking {
+        // Manual selection contains an adult id outside OLD_ADULT_DEFAULT_IDS (ALLHENTAI).
+        val manualEnabled = expectedCuratedIds.toSet() + setOf("MANGA18", "ALLHENTAI")
+        val manualPinned = expectedPinned.toSet() + setOf("MANGA18", "ALLHENTAI")
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putBoolean(SourceRepository.KEY_ADULT, true)
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, manualEnabled.toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, manualPinned.toMutableSet())
+            .apply()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        assertEquals(manualEnabled, repo.state.value.enabledIds)
+        assertEquals(manualPinned, repo.state.value.pinnedIds)
+        assertFalse("HENCHAN must not be added to a manual adult selection", "HENCHAN" in repo.state.value.enabledIds)
+        assertTrue(prefs.getBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, false))
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+
+        // Seeded flag present, old version, custom-only adult selection: untouched, version bumped.
+        val prefs2 = FakePrefs()
+        prefs2.edit()
+            .putBoolean(SourceRepository.KEY_ADULT, true)
+            .putBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, true)
+            .putInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 1)
+            .putBoolean(SourceRepository.KEY_DEFAULTS_DONE, true)
+            .putInt(SourceRepository.KEY_DEFAULTS_VERSION, 5)
+            .putStringSet(SourceRepository.KEY_ENABLED, (expectedCuratedIds.toSet() + "ALLHENTAI").toMutableSet())
+            .putStringSet(SourceRepository.KEY_PINNED, mutableSetOf("ALLHENTAI"))
+            .apply()
+        val repo2 = SourceRepository(FakeFacade(catalog), prefs2)
+        repo2.load()
+        assertEquals(expectedCuratedIds.toSet() + "ALLHENTAI", repo2.state.value.enabledIds)
+        assertEquals(setOf("ALLHENTAI"), repo2.state.value.pinnedIds)
+        assertEquals(2, prefs2.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+    }
+
+    @Test
+    fun freshRussianFilterAdultUserGetsHenchanOnceAndNotAfterReload() = runBlocking {
+        val prefs = FakePrefs()
+        val repo = SourceRepository(FakeFacade(catalog), prefs)
+        repo.load()
+        repo.disableAll()
+        repo.setLanguageFilter("ru")
+        repo.setAdultEnabled(true)
+        assertEquals(setOf("HENCHAN"), repo.state.value.enabledIds)
+        assertEquals(setOf("HENCHAN"), repo.state.value.pinnedIds)
+        assertTrue(prefs.getBoolean(SourceRepository.KEY_ADULT_DEFAULTS_SEEDED, false))
+        assertEquals(2, prefs.getInt(SourceRepository.KEY_ADULT_DEFAULTS_VERSION, 0))
+
+        // Reload with 18+ on and the language filter kept: exactly HENCHAN stays, nothing extra is seeded.
+        val reloaded = SourceRepository(FakeFacade(catalog), prefs)
+        reloaded.load()
+        assertEquals(setOf("HENCHAN"), reloaded.state.value.enabledIds)
+        assertEquals(setOf("HENCHAN"), reloaded.state.value.pinnedIds)
+
+        // Disable all adult sources, restart with 18+ on: HENCHAN must not be re-added.
+        reloaded.disableAll()
+        val reloaded2 = SourceRepository(FakeFacade(catalog), prefs)
+        reloaded2.load()
+        assertEquals(emptySet<String>(), reloaded2.state.value.enabledIds)
+        assertEquals(emptySet<String>(), reloaded2.state.value.pinnedIds)
+    }
+
+    @Test
     fun untouchedV4CuratedSetIsUpgradedToV5AddingYaoiChan() = runBlocking {
         // Untouched v0.4.0-v0.6.0 curated set = current curated set minus the v0.7.0 addition YAOICHAN.
         val v4Curated = (expectedCuratedIds - "YAOICHAN").toMutableSet()

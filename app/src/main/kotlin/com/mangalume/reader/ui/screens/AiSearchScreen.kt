@@ -320,8 +320,19 @@ fun AiSearchScreen(vm: AppViewModel) {
     val focusRequester = remember { FocusRequester() }
     val gridState = rememberLazyGridState()
     var input by rememberSaveable { mutableStateOf(state.query) }
+    // Tracks the last controller query value seen by the UI. When the controller changes/clears the query
+    // externally (e.g. onAdultDisabled() resets it to "" while 18+ is turned off), the local input follows it;
+    // drafts typed by the user (state.query unchanged) are never overwritten, including across rotation.
+    var lastSyncedQuery by rememberSaveable { mutableStateOf(state.query) }
     var wantFocus by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableStateOf(0) }
+
+    LaunchedEffect(state.query) {
+        if (state.query != lastSyncedQuery) {
+            lastSyncedQuery = state.query
+            input = state.query
+        }
+    }
 
     // Elapsed seconds for the thinking card (ticks only while a search is active).
     LaunchedEffect(state.phase, state.startedAt) {

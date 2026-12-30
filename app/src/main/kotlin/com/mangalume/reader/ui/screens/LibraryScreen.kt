@@ -27,19 +27,31 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -60,21 +72,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
+import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.MainTab
+import com.mangalume.reader.data.CategoryDto
 import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.bestCoverUrl
 import com.mangalume.reader.data.buildAliasIndex
 import com.mangalume.reader.data.chapterDisplayTitle
+import com.mangalume.reader.data.friendlyMessage
 import com.mangalume.reader.data.historyProgress
 import com.mangalume.reader.data.isAdultContent
 import com.mangalume.reader.data.pluralRecords
@@ -93,6 +111,7 @@ import com.mangalume.reader.ui.components.ErrorCard
 import com.mangalume.reader.ui.components.LoadingShimmer
 import com.mangalume.reader.ui.components.MlSegmented
 import com.mangalume.reader.ui.components.MlTopHeader
+import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.components.SectionHeader
 import com.mangalume.reader.ui.components.TitleCard
 import com.mangalume.reader.ui.components.TitleCardShimmer
@@ -102,6 +121,9 @@ import com.mangalume.reader.ui.theme.Ml
 private val LANGUAGE_FILTER_ORDER = listOf(
     "ru", "en", "ja", "ko", "zh", "es", "pt", "fr", "de", "it", "id", "tr", "ar", "other",
 )
+
+/** Sort options offered for the «История» list (recent-first is the repository order). */
+private val HISTORY_SORT_OPTIONS = listOf(HistorySort.DEFAULT, HistorySort.ALPHABETICAL)
 
 @Composable
 fun LibraryScreen(vm: AppViewModel) {
@@ -113,6 +135,10 @@ fun LibraryScreen(vm: AppViewModel) {
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
     val sourcesState by vm.sourcesState.collectAsStateWithLifecycle()
+    val downloads by vm.downloadsState.collectAsStateWithLifecycle()
+    val updatesState by vm.updates.collectAsStateWithLifecycle()
+    val categories by vm.categories.collectAsStateWithLifecycle()
+    val categoryAssignments by vm.categoryAssignments.collectAsStateWithLifecycle()
     // sourcesState.sources is a key: when the source list finishes loading, adult-source filtering must
     // re-evaluate instead of staying frozen with the initial empty source map.
     val adultLibrary = remember(rawLibrary, adult, sourcesState.sources) {
@@ -167,6 +193,77 @@ fun LibraryScreen(vm: AppViewModel) {
         else adultHistory.filter { titleLanguageBucket(it.title, sourceLocales[it.title.sourceId]) == activeLanguage }
     }
 
+    // -------------------------------------------------------- Library shelves (полки)
+    // Applied AFTER the adult/language filters and BEFORE search/quick-filters/sort (see LibraryFiltering.kt).
+    // A deleted shelf (no longer in [categories]) falls back to «Все» because the active id is derived.
+    var selectedCategoryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showShelfManager by remember { mutableStateOf(false) }
+    val activeCategoryId = selectedCategoryId?.takeIf { id -> categories.any { it.id == id } }
+    val activeShelfName = categories.firstOrNull { it.id == activeCategoryId }?.name
+    val shelfCounts = remember(library, categoryAssignments) {
+        val counts = HashMap<String, Int>()
+        library.forEach { item ->
+            categoryAssignments[item.key].orEmpty().forEach { id -> counts[id] = (counts[id] ?: 0) + 1 }
+        }
+        counts
+    }
+    val shelfLibrary = remember(library, activeCategoryId, categoryAssignments) {
+        filterTitlesByCategory(library, activeCategoryId, categoryAssignments)
+    }
+
+    // --------------------------------------------------- Search, filters & sort
+    // Applied AFTER the existing adult/language filtering via pure helpers in LibraryFiltering.kt.
+    // All choices are session-level (rememberSaveable) so they survive rotation but not app restarts.
+    var query by rememberSaveable { mutableStateOf("") }
+    var libraryFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
+    var librarySort by rememberSaveable { mutableStateOf(LibrarySort.DEFAULT) }
+    var historySort by rememberSaveable { mutableStateOf(HistorySort.DEFAULT) }
+
+    // «Скачано»: title keys with at least one finished chapter download (DownloadManager state).
+    val downloadedKeys = remember(downloads) {
+        downloads.filter { it.status == DownloadStatus.DONE }.map { it.titleKey }.toSet()
+    }
+    // «Есть новые главы»: title key -> new chapter count from the updates inbox (already 18+-filtered
+    // by the ViewModel; only populated after the inbox has been loaded, e.g. via «Обновления»).
+    val newChapterCounts = remember(updatesState.inbox) {
+        updatesState.inbox
+            .filter { it.newChapters.isNotEmpty() && it.title.key.isNotBlank() }
+            .associate { it.title.key to it.newChapters.size }
+    }
+    // Chips appear only when the visible (language + shelf filtered) library actually contains matches,
+    // and a stale choice falls back to «Все»/default so a filter can never hide all chips and trap the user.
+    val hasDownloaded = remember(shelfLibrary, downloadedKeys) { shelfLibrary.any { it.key in downloadedKeys } }
+    val hasNewChapters = remember(shelfLibrary, newChapterCounts) { shelfLibrary.any { (newChapterCounts[it.key] ?: 0) > 0 } }
+    val activeFilter = when (libraryFilter) {
+        LibraryFilter.DOWNLOADED -> if (hasDownloaded) LibraryFilter.DOWNLOADED else LibraryFilter.ALL
+        LibraryFilter.NEW_CHAPTERS -> if (hasNewChapters) LibraryFilter.NEW_CHAPTERS else LibraryFilter.ALL
+        LibraryFilter.ALL -> LibraryFilter.ALL
+    }
+    val librarySortOptions = remember(hasNewChapters) {
+        buildList {
+            add(LibrarySort.DEFAULT)
+            add(LibrarySort.ALPHABETICAL)
+            add(LibrarySort.RATING)
+            if (hasNewChapters) add(LibrarySort.NEW_CHAPTERS)
+        }
+    }
+    val activeLibrarySort = if (librarySort in librarySortOptions) librarySort else LibrarySort.DEFAULT
+    val visibleLibrary = remember(shelfLibrary, query, activeFilter, activeLibrarySort, downloadedKeys, newChapterCounts) {
+        sortLibraryTitles(
+            titles = filterLibraryTitles(shelfLibrary, query, activeFilter, downloadedKeys, newChapterCounts),
+            sort = activeLibrarySort,
+            newChapterCounts = newChapterCounts,
+        )
+    }
+    val visibleHistory = remember(history, query, historySort) {
+        sortHistoryEntries(filterHistoryEntries(history, query), historySort)
+    }
+    val resetSearchAndFilters: () -> Unit = {
+        query = ""
+        libraryFilter = LibraryFilter.ALL
+        selectedCategoryId = null
+    }
+
     LaunchedEffect(Unit) { vm.onLibraryTabEnter() }
 
     Column(Modifier.fillMaxSize()) {
@@ -184,12 +281,18 @@ fun LibraryScreen(vm: AppViewModel) {
             },
         )
         MlSegmented(
-            options = listOf("Мои тайтлы (${library.size})", "История (${history.size})"),
+            options = listOf("Мои тайтлы (${visibleLibrary.size})", "История (${visibleHistory.size})"),
             selectedIndex = subTab,
             onSelect = { subTab = it },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
+        )
+        LibrarySearchField(
+            value = query,
+            onValueChange = { query = it.take(80) },
+            placeholder = if (subTab == 0) "Поиск по библиотеке…" else "Поиск по истории…",
+            modifier = Modifier.padding(horizontal = 20.dp).padding(top = 2.dp, bottom = 6.dp),
         )
         if (showLanguageChips) {
             Row(
@@ -200,13 +303,13 @@ fun LibraryScreen(vm: AppViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LanguageChip(
+                LibraryChip(
                     label = "Все",
                     selected = activeLanguage == LANGUAGE_ALL,
                     onClick = { selectLanguageFilter(LANGUAGE_ALL) },
                 )
                 availableLanguages.forEach { code ->
-                    LanguageChip(
+                    LibraryChip(
                         label = displayLanguage(code),
                         selected = activeLanguage == code,
                         onClick = { selectLanguageFilter(code) },
@@ -214,15 +317,108 @@ fun LibraryScreen(vm: AppViewModel) {
                 }
             }
         }
+        // Shelf chips («полки»): only on «Мои тайтлы», shown while the library or at least one shelf exists.
+        if (subTab == 0 && (library.isNotEmpty() || categories.isNotEmpty())) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LibraryChip(
+                    label = "Все",
+                    selected = activeCategoryId == null,
+                    onClick = { selectedCategoryId = null },
+                )
+                categories.forEach { category ->
+                    val count = shelfCounts[category.id] ?: 0
+                    LibraryChip(
+                        label = if (count > 0) "${category.name} · $count" else category.name,
+                        selected = activeCategoryId == category.id,
+                        onClick = { selectedCategoryId = category.id },
+                    )
+                }
+                Pill(
+                    text = "Управление",
+                    leadingIcon = Icons.Rounded.Tune,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                    onClick = { showShelfManager = true },
+                    textStyle = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                )
+            }
+        }
+        // Tab-specific quick filters + sort menu (hidden while the tab's base list is empty).
+        if ((subTab == 0 && shelfLibrary.isNotEmpty()) || (subTab == 1 && history.isNotEmpty())) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (subTab == 0) {
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LibraryChip(
+                            label = "Все",
+                            selected = activeFilter == LibraryFilter.ALL,
+                            onClick = { libraryFilter = LibraryFilter.ALL },
+                        )
+                        if (hasDownloaded) {
+                            LibraryChip(
+                                label = "Скачано",
+                                selected = activeFilter == LibraryFilter.DOWNLOADED,
+                                onClick = { libraryFilter = LibraryFilter.DOWNLOADED },
+                            )
+                        }
+                        if (hasNewChapters) {
+                            LibraryChip(
+                                label = "Есть новые главы",
+                                selected = activeFilter == LibraryFilter.NEW_CHAPTERS,
+                                onClick = { libraryFilter = LibraryFilter.NEW_CHAPTERS },
+                            )
+                        }
+                    }
+                    SortMenuPill(
+                        label = librarySortLabel(activeLibrarySort),
+                        options = librarySortOptions.map { librarySortLabel(it) },
+                        selectedIndex = librarySortOptions.indexOf(activeLibrarySort).coerceAtLeast(0),
+                        onSelect = { idx -> librarySortOptions.getOrNull(idx)?.let { librarySort = it } },
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                    SortMenuPill(
+                        label = historySortLabel(historySort),
+                        options = HISTORY_SORT_OPTIONS.map { historySortLabel(it) },
+                        selectedIndex = HISTORY_SORT_OPTIONS.indexOf(historySort).coerceAtLeast(0),
+                        onSelect = { idx -> HISTORY_SORT_OPTIONS.getOrNull(idx)?.let { historySort = it } },
+                    )
+                }
+            }
+        }
         Box(Modifier.fillMaxSize()) {
             if (subTab == 0) {
                 LibraryGrid(
-                    library = library,
+                    library = visibleLibrary,
                     history = history,
                     aliasIndex = aliasIndex,
                     loading = loading,
                     error = error,
                     activeLanguage = activeLanguage,
+                    narrowed = shelfLibrary.isNotEmpty() && visibleLibrary.isEmpty(),
+                    shelfName = activeShelfName,
+                    shelfEmpty = activeCategoryId != null && shelfLibrary.isEmpty(),
+                    onClearShelf = { selectedCategoryId = null },
+                    query = query,
+                    onResetNarrowing = resetSearchAndFilters,
                     gridState = gridState,
                     onOpenTitle = { vm.openTitle(it, MainTab.LIBRARY) },
                     onRemove = { vm.removeFromLibrary(it, offerUndo = true) },
@@ -233,9 +429,12 @@ fun LibraryScreen(vm: AppViewModel) {
                 )
             } else {
                 HistoryList(
-                    history = history,
+                    history = visibleHistory,
                     loading = historyLoading,
                     activeLanguage = activeLanguage,
+                    narrowed = history.isNotEmpty() && visibleHistory.isEmpty(),
+                    query = query,
+                    onResetNarrowing = resetSearchAndFilters,
                     listState = listState,
                     onResume = { vm.continueReading(it) },
                     onDelete = { vm.deleteHistoryEntry(it) },
@@ -269,6 +468,10 @@ fun LibraryScreen(vm: AppViewModel) {
             shape = RoundedCornerShape(28.dp),
         )
     }
+
+    if (showShelfManager) {
+        ShelfDialogs(vm = vm, onDismissAll = { showShelfManager = false })
+    }
 }
 
 @Composable
@@ -279,6 +482,12 @@ private fun LibraryGrid(
     loading: Boolean,
     error: String?,
     activeLanguage: String,
+    narrowed: Boolean,
+    shelfName: String?,
+    shelfEmpty: Boolean,
+    onClearShelf: () -> Unit,
+    query: String,
+    onResetNarrowing: () -> Unit,
     gridState: LazyGridState,
     onOpenTitle: (TitleDto) -> Unit,
     onRemove: (TitleDto) -> Unit,
@@ -287,7 +496,8 @@ private fun LibraryGrid(
     onGoSearch: () -> Unit,
     onResetLanguageFilter: () -> Unit,
 ) {
-    // [history] is already language-filtered by the caller, so "Продолжить чтение" also matches the chip.
+    // [library] is the final search/filter/sorted list; [history] is language-filtered by the caller,
+    // so "Продолжить чтение" stays pinned to the latest read entry while searching.
     val latest = history.firstOrNull()
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 148.dp),
@@ -337,16 +547,33 @@ private fun LibraryGrid(
         }
         if (!loading && library.isEmpty() && error == null) {
             item(key = "library_empty", span = { GridItemSpan(maxLineSpan) }) {
-                if (activeLanguage != LANGUAGE_ALL) {
-                    EmptyState(
+                when {
+                    narrowed -> EmptyState(
+                        icon = Icons.Rounded.SearchOff,
+                        title = "Ничего не найдено",
+                        message = if (query.isBlank()) {
+                            "Среди ваших тайтлов нет подходящих под выбранный фильтр."
+                        } else {
+                            "По запросу «${query.trim()}» в библиотеке ничего нет."
+                        },
+                        actionLabel = "Сбросить",
+                        onAction = onResetNarrowing,
+                    )
+                    activeLanguage != LANGUAGE_ALL -> EmptyState(
                         icon = Icons.Rounded.MenuBook,
                         title = "В библиотеке пусто",
                         message = "Среди ваших тайтлов нет подходящих под фильтр «${displayLanguage(activeLanguage)}». Сбросьте фильтр или добавьте новые тайтлы из поиска.",
                         actionLabel = "Показать все языки",
                         onAction = onResetLanguageFilter,
                     )
-                } else {
-                    EmptyState(
+                    shelfEmpty && shelfName != null -> EmptyState(
+                        icon = Icons.Rounded.Bookmarks,
+                        title = "На полке пока пусто",
+                        message = "На полке «$shelfName» пока нет тайтлов. Откройте тайтл и отметьте эту полку в блоке «Полки».",
+                        actionLabel = "Показать все тайтлы",
+                        onAction = onClearShelf,
+                    )
+                    else -> EmptyState(
                         icon = Icons.Rounded.MenuBook,
                         title = "Коллекция пока пуста",
                         message = "Находите тайтлы в поиске и добавляйте их в библиотеку — прогресс чтения всегда будет под рукой.",
@@ -359,9 +586,9 @@ private fun LibraryGrid(
     }
 }
 
-/** Compact pill chip for the library/history language filter (44dp min touch target, same look as SourceTabChip). */
+/** Compact pill chip for the language/filter rows (44dp min touch target, same look as SourceTabChip). */
 @Composable
-private fun LanguageChip(
+private fun LibraryChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -402,6 +629,134 @@ private fun LanguageChip(
             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
         )
+    }
+}
+
+/** Compact search field at the top of the Library (48dp pill, same look as the Sources search field). */
+@Composable
+private fun LibrarySearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val focusManager = LocalFocusManager.current
+    val fieldShape = RoundedCornerShape(22.dp)
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.fillMaxWidth(),
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+        decorationBox = { inner ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(fieldShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 14.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    inner()
+                }
+                if (value.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { onValueChange("") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Очистить поиск",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
+/** Pill showing the current sort order; opens a single-choice dropdown menu on tap. */
+@Composable
+private fun SortMenuPill(
+    label: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val shape = CircleShape
+    Box {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 44.dp)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .clickable(role = Role.Button) { expanded = true }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Sort,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEachIndexed { index, option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        expanded = false
+                        onSelect(index)
+                    },
+                    leadingIcon = {
+                        if (index == selectedIndex) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Выбрано",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -532,6 +887,9 @@ private fun HistoryList(
     history: List<HistoryEntryDto>,
     loading: Boolean,
     activeLanguage: String,
+    narrowed: Boolean,
+    query: String,
+    onResetNarrowing: () -> Unit,
     listState: LazyListState,
     onResume: (HistoryEntryDto) -> Unit,
     onDelete: (String) -> Unit,
@@ -547,6 +905,15 @@ private fun HistoryList(
             ) {
                 repeat(4) { LoadingShimmer(Modifier.fillMaxWidth().height(104.dp), RoundedCornerShape(22.dp)) }
             }
+        } else if (narrowed) {
+            EmptyState(
+                icon = Icons.Rounded.SearchOff,
+                title = "Ничего не найдено",
+                message = "По запросу «${query.trim()}» в истории ничего нет.",
+                actionLabel = "Сбросить",
+                onAction = onResetNarrowing,
+                modifier = Modifier.padding(top = 24.dp),
+            )
         } else if (activeLanguage != LANGUAGE_ALL) {
             EmptyState(
                 icon = Icons.Rounded.MenuBook,
@@ -695,4 +1062,398 @@ private fun HistoryRow(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Library shelves (полки): management dialogs
+// ---------------------------------------------------------------------------
+
+/** Which shelf dialog is currently shown; only one AlertDialog is composed at a time. */
+private sealed interface ShelfDialogState {
+    data object Overview : ShelfDialogState
+    data class Rename(val category: CategoryDto) : ShelfDialogState
+    data class Delete(val category: CategoryDto) : ShelfDialogState
+}
+
+/** «Полки»: list + create, rename, or delete-confirmation — one dialog at a time. */
+@Composable
+private fun ShelfDialogs(
+    vm: AppViewModel,
+    onDismissAll: () -> Unit,
+) {
+    val categories by vm.categories.collectAsStateWithLifecycle()
+    val assignments by vm.categoryAssignments.collectAsStateWithLifecycle()
+    var state by remember { mutableStateOf<ShelfDialogState>(ShelfDialogState.Overview) }
+    when (val current = state) {
+        ShelfDialogState.Overview -> ShelfListDialog(
+            categories = categories,
+            assignments = assignments,
+            onDismiss = onDismissAll,
+            onRename = { state = ShelfDialogState.Rename(it) },
+            onDelete = { state = ShelfDialogState.Delete(it) },
+            onCreate = { name, onResult -> vm.createCategory(name, onResult) },
+        )
+        is ShelfDialogState.Rename -> ShelfRenameDialog(
+            category = current.category,
+            onDismiss = { state = ShelfDialogState.Overview },
+            onRename = { name, onResult -> vm.renameCategory(current.category.id, name, onResult) },
+        )
+        is ShelfDialogState.Delete -> ShelfDeleteDialog(
+            category = current.category,
+            onDismiss = { state = ShelfDialogState.Overview },
+            onDelete = { onResult -> vm.deleteCategory(current.category.id, onResult) },
+        )
+    }
+}
+
+/** Overview dialog: inline «Новая полка» field and one row per shelf with rename/delete actions. */
+@Composable
+private fun ShelfListDialog(
+    categories: List<CategoryDto>,
+    assignments: Map<String, List<String>>,
+    onDismiss: () -> Unit,
+    onRename: (CategoryDto) -> Unit,
+    onDelete: (CategoryDto) -> Unit,
+    onCreate: (String, (Result<CategoryDto>) -> Unit) -> Unit,
+) {
+    var newName by remember { mutableStateOf("") }
+    var creating by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val submit: () -> Unit = submit@{
+        if (creating) return@submit
+        creating = true
+        error = null
+        onCreate(newName) { result ->
+            creating = false
+            result.onSuccess {
+                newName = ""
+                error = null
+            }.onFailure { t ->
+                error = t.friendlyMessage()
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!creating) onDismiss() },
+        title = { Text("Полки") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Полки фильтруют «Мои тайтлы». Удаление полки не убирает тайтлы из библиотеки.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ShelfNameField(
+                        value = newName,
+                        onValueChange = {
+                            newName = it.take(60)
+                            if (error != null) error = null
+                        },
+                        placeholder = "Новая полка",
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalButton(
+                        onClick = submit,
+                        enabled = !creating,
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("Создать", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    }
+                }
+                error?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (categories.isEmpty()) {
+                    Text(
+                        text = "Полок пока нет. Создайте первую — например, «Любимое» или «Читаю сейчас».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    categories.forEach { category ->
+                        val count = assignments.values.count { ids -> category.id in ids }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = category.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (count == 0) "Пока пусто" else "Тайтлов: $count",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = { onRename(category) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = "Переименовать полку «${category.name}»",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                IconButton(onClick = { onDelete(category) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Удалить полку «${category.name}»",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = !creating) { Text("Готово") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
+}
+
+/** Rename dialog: pre-filled field, saves via `category.upsert` and shows duplicate/blank errors inline. */
+@Composable
+private fun ShelfRenameDialog(
+    category: CategoryDto,
+    onDismiss: () -> Unit,
+    onRename: (String, (Result<CategoryDto>) -> Unit) -> Unit,
+) {
+    var name by remember(category.id) { mutableStateOf(category.name) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val submit: () -> Unit = submit@{
+        if (saving) return@submit
+        if (name.trim() == category.name) {
+            onDismiss()
+            return@submit
+        }
+        saving = true
+        error = null
+        onRename(name) { result ->
+            saving = false
+            result.onSuccess { onDismiss() }.onFailure { t -> error = t.friendlyMessage() }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Переименовать полку") },
+        text = {
+            Column {
+                ShelfNameField(
+                    value = name,
+                    onValueChange = {
+                        name = it.take(60)
+                        if (error != null) error = null
+                    },
+                    placeholder = "Название полки",
+                )
+                error?.let { message ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = submit, enabled = !saving) { Text("Сохранить") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("Отмена") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
+}
+
+/** Delete confirmation: removing a shelf never removes titles from the library. */
+@Composable
+private fun ShelfDeleteDialog(
+    category: CategoryDto,
+    onDismiss: () -> Unit,
+    onDelete: ((Result<Boolean>) -> Unit) -> Unit,
+) {
+    var deleting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!deleting) onDismiss() },
+        title = { Text("Удалить полку?") },
+        text = {
+            Column {
+                Text(
+                    text = "Полка «${category.name}» будет удалена. Тайтлы останутся в библиотеке — удалятся только привязки к этой полке.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                error?.let { message ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !deleting,
+                onClick = {
+                    if (deleting) return@TextButton
+                    deleting = true
+                    error = null
+                    onDelete { result ->
+                        deleting = false
+                        result.onSuccess { onDismiss() }.onFailure { t -> error = t.friendlyMessage() }
+                    }
+                },
+            ) {
+                Text("Удалить", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !deleting) { Text("Отмена") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
+}
+
+/** Rounded name field shared by the shelf dialogs (same look as the saved-search dialog field). */
+@Composable
+private fun ShelfNameField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        modifier = modifier,
+        decorationBox = { inner ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                inner()
+            }
+        },
+    )
+}
+
+/**
+ * «Новая полка» dialog used from the title screen: calls `createCategory` and shows the core
+ * validation error (blank/duplicate name, shelf limit) inline, keeping the dialog open for a retry.
+ */
+@Composable
+internal fun NewShelfDialog(
+    onDismiss: () -> Unit,
+    onCreate: (String, (Result<CategoryDto>) -> Unit) -> Unit,
+    onCreated: (CategoryDto) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val submit: () -> Unit = submit@{
+        if (saving) return@submit
+        saving = true
+        error = null
+        onCreate(name) { result ->
+            saving = false
+            result.onSuccess { created ->
+                error = null
+                onCreated(created)
+            }.onFailure { t ->
+                error = t.friendlyMessage()
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Новая полка") },
+        text = {
+            Column {
+                Text(
+                    text = "Полка появится в фильтрах «Мои тайтлы» и в блоке «Полки» на странице тайтла.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                ShelfNameField(
+                    value = name,
+                    onValueChange = {
+                        name = it.take(60)
+                        if (error != null) error = null
+                    },
+                    placeholder = "Например, «Любимое»",
+                )
+                error?.let { message ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = submit, enabled = !saving) { Text("Создать") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("Отмена") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
 }

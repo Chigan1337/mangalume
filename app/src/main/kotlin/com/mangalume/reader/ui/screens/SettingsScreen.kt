@@ -1,5 +1,9 @@
 package com.mangalume.reader.ui.screens
 
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,11 +29,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
@@ -119,10 +126,15 @@ import com.mangalume.reader.update.UpdateInfo
 import com.mangalume.reader.update.UpdateManager
 import com.mangalume.reader.update.UpdateState
 import com.mangalume.reader.visibleSources
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.time.LocalDate
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
@@ -261,6 +273,73 @@ fun SettingsScreen(vm: AppViewModel) {
                 throw c
             } catch (t: Throwable) {
                 UpdateState.Error("Не удалось проверить обновления: ${t.message?.takeIf { it.isNotBlank() } ?: "неизвестная ошибка"}")
+            }
+        }
+    }
+
+    // ---------------------------------------------------- Backup & restore (SAF)
+    // Export/import go through the Rust core (library, history, saved searches, read marks).
+    // Files are written/read via the system document picker; no storage permissions are needed.
+    val backupScope = rememberCoroutineScope()
+    var backupBusy by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf<BackupStatus>(BackupStatus.Idle) }
+    var pendingImportJson by remember { mutableStateOf<String?>(null) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            backupScope.launch {
+                backupBusy = true
+                backupStatus = BackupStatus.Working("Сохраняю бэкап…")
+                try {
+                    val exported = vm.exportBackup()
+                    val json = exported.getOrNull()
+                    if (exported.isFailure || json == null) {
+                        backupStatus = BackupStatus.Error(
+                            "Не удалось создать бэкап: ${backupErrorText(exported.exceptionOrNull())}"
+                        )
+                    } else if (json.isBlank()) {
+                        backupStatus = BackupStatus.Error("Не удалось создать бэкап: ядро вернуло пустые данные")
+                    } else {
+                        val bytes = withContext(Dispatchers.IO) { writeBackupToUri(context, uri, json) }
+                        backupStatus = BackupStatus.Success("Бэкап сохранён (${formatBytes(bytes.toLong())})")
+                    }
+                } catch (c: CancellationException) {
+                    backupStatus = BackupStatus.Idle
+                    throw c
+                } catch (t: Throwable) {
+                    backupStatus = BackupStatus.Error("Не удалось сохранить бэкап: ${backupErrorText(t)}")
+                } finally {
+                    backupBusy = false
+                }
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            backupScope.launch {
+                backupBusy = true
+                backupStatus = BackupStatus.Working("Читаю файл…")
+                try {
+                    val text = withContext(Dispatchers.IO) { readBackupFromUri(context, uri, MAX_BACKUP_BYTES) }
+                    if (text.isBlank()) {
+                        backupStatus = BackupStatus.Error("Файл пуст — импортировать нечего")
+                    } else {
+                        pendingImportJson = text
+                        backupStatus = BackupStatus.Idle
+                    }
+                } catch (c: CancellationException) {
+                    backupStatus = BackupStatus.Idle
+                    throw c
+                } catch (t: Throwable) {
+                    backupStatus = BackupStatus.Error("Не удалось прочитать файл: ${backupErrorText(t)}")
+                } finally {
+                    backupBusy = false
+                }
             }
         }
     }
@@ -546,6 +625,105 @@ fun SettingsScreen(vm: AppViewModel) {
             }
         }
 
+        // ------------------------------------------------------ Backup / restore
+        item(key = "settings_backup") {
+            SettingsSection(title = "Резервная копия", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SettingIcon(Icons.Rounded.Backup, Ml.Amber)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(
+                                text = "Библиотека, история и сохранённые поиски",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Файл JSON с библиотекой, историей чтения, сохранёнными поисками и отметками о прочитанных главах. Источники, загрузки и настройки ИИ в копию не входят.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            backupStatus = BackupStatus.Idle
+                            exportBackupLauncher.launch("mangalume-backup-${LocalDate.now()}.json")
+                        },
+                        enabled = !backupBusy,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Экспортировать бэкап", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            backupStatus = BackupStatus.Idle
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        enabled = !backupBusy,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Импортировать бэкап", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+                    when (val status = backupStatus) {
+                        BackupStatus.Idle -> Unit
+                        is BackupStatus.Working -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                strokeWidth = 2.dp,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = status.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        is BackupStatus.Success -> Row(verticalAlignment = Alignment.Top) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = Ml.Mint,
+                                modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = status.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ml.Mint,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        is BackupStatus.Error -> Row(verticalAlignment = Alignment.Top) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = status.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // ----------------------------------------------------------- About
         item(key = "settings_about") {
             SettingsSection(title = "О приложении", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
@@ -629,6 +807,101 @@ fun SettingsScreen(vm: AppViewModel) {
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(28.dp),
         )
+    }
+
+    val pendingBackup = pendingImportJson
+    if (pendingBackup != null) {
+        AlertDialog(
+            onDismissRequest = { if (!backupBusy) pendingImportJson = null },
+            title = { Text("Импортировать бэкап?") },
+            text = {
+                Text("Текущая библиотека, история и настройки чтения будут заменены данными из файла.")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !backupBusy,
+                    onClick = {
+                        pendingImportJson = null
+                        backupScope.launch {
+                            backupBusy = true
+                            backupStatus = BackupStatus.Working("Импортирую бэкап…")
+                            try {
+                                val imported = vm.importBackup(pendingBackup)
+                                val result = imported.getOrNull()
+                                if (imported.isFailure || result == null) {
+                                    backupStatus = BackupStatus.Error(
+                                        "Не удалось импортировать бэкап: ${backupErrorText(imported.exceptionOrNull())}"
+                                    )
+                                } else {
+                                    backupStatus = BackupStatus.Success(
+                                        "Импортировано: библиотека ${result.library}, история ${result.history}, " +
+                                            "поиски ${result.saved}, прочитано ${result.read}"
+                                    )
+                                }
+                            } catch (c: CancellationException) {
+                                backupStatus = BackupStatus.Idle
+                                throw c
+                            } catch (t: Throwable) {
+                                backupStatus = BackupStatus.Error("Не удалось импортировать бэкап: ${backupErrorText(t)}")
+                            } finally {
+                                backupBusy = false
+                            }
+                        }
+                    },
+                ) {
+                    Text("Импортировать", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !backupBusy, onClick = { pendingImportJson = null }) { Text("Отмена") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(28.dp),
+        )
+    }
+}
+
+private sealed interface BackupStatus {
+    data object Idle : BackupStatus
+    data class Working(val message: String) : BackupStatus
+    data class Success(val message: String) : BackupStatus
+    data class Error(val message: String) : BackupStatus
+}
+
+/** Upper bound for an imported backup file: guards against OOM from a wrong or huge file. */
+private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+
+private fun backupErrorText(t: Throwable?): String =
+    t?.message?.takeIf { it.isNotBlank() } ?: "неизвестная ошибка"
+
+/** Writes [text] as UTF-8 into a SAF document (truncating old content); returns the bytes written. */
+private fun writeBackupToUri(context: Context, uri: Uri, text: String): Int {
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    val resolver = context.contentResolver
+    // Prefer the truncating "wt" mode; some document providers only accept plain "w".
+    val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
+        ?: resolver.openOutputStream(uri)
+        ?: throw IOException("не удалось открыть файл для записи")
+    stream.use { it.write(bytes) }
+    return bytes.size
+}
+
+/** Reads a SAF document as UTF-8 text, refusing files larger than [maxBytes] and stripping a BOM. */
+private fun readBackupFromUri(context: Context, uri: Uri, maxBytes: Int): String {
+    val stream = context.contentResolver.openInputStream(uri)
+        ?: throw IOException("не удалось открыть файл")
+    stream.use { input ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) throw IOException("файл больше ${maxBytes / (1024 * 1024)} МБ")
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray().toString(Charsets.UTF_8).trimStart('\uFEFF')
     }
 }
 
@@ -1137,9 +1410,13 @@ private fun AiSettingsSection(vm: AppViewModel, saved: AiConfig) {
         title = "Искать в интернете",
         subtitle = "Веб-агент параллельно ищет в AniList, Shikimori, Википедии, Bing и DuckDuckGo. Если сеть недоступна, поиск продолжится по каталогу и источникам.",
         checked = webEnabled,
-        onCheckedChange = {
-            webEnabled = it
+        onCheckedChange = { checked ->
+            webEnabled = checked
             resetCheck()
+            // Persist immediately instead of waiting for «Сохранить» (which is above this switch and
+            // easy to scroll past): save the current draft with the new toggle value through the same
+            // ViewModel path the «Сохранить» button uses, so other unsaved fields keep their edits.
+            vm.saveAiConfig(draft().copy(webSearchEnabled = checked))
         },
     )
     SettingsDivider()
