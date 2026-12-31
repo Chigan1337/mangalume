@@ -142,6 +142,22 @@ class AiSearchController(
     @Volatile
     private var searchJob: Job? = null
 
+    /**
+     * Incognito gate (set by AppViewModel): while true, searches never write history, adult history marks,
+     * plan memory or the persisted plan cache. Reading existing cached plans is still allowed.
+     */
+    @Volatile
+    private var privateMode: Boolean = false
+
+    /** Enables/disables the incognito no-persistence gate for AI search. */
+    fun setPrivateMode(enabled: Boolean) {
+        privateMode = enabled
+    }
+
+    /** True while the incognito no-persistence gate is active. */
+    val isPrivateMode: Boolean
+        get() = privateMode
+
     private val planMemoryLock = Any()
     private val planMemory = LinkedHashMap<String, AiSearchPlan>()
 
@@ -208,8 +224,10 @@ class AiSearchController(
         val previous = searchJob
         val id = requestCounter.incrementAndGet()
         previous?.cancel()
-        _history.value = AiConfigStore.recordHistory(prefs, clean)
-        if (adultAllowed) AiAdultHistory.markAdult(prefs, clean)
+        if (!privateMode) {
+            _history.value = AiConfigStore.recordHistory(prefs, clean)
+            if (adultAllowed) AiAdultHistory.markAdult(prefs, clean)
+        }
         val cfg = _config.value.normalized()
         val now = System.currentTimeMillis()
         _state.value = AiSearchState(
@@ -1434,6 +1452,8 @@ class AiSearchController(
     }
 
     private fun putCachedPlan(key: String, plan: AiSearchPlan) {
+        // Incognito: never remember the generated plan (neither in memory nor in SharedPreferences).
+        if (privateMode) return
         synchronized(planMemoryLock) {
             planMemory.remove(key)
             planMemory[key] = plan

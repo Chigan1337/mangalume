@@ -1,15 +1,21 @@
 package com.mangalume.reader
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.request.ImageRequest
 import com.mangalume.reader.ai.AiConfig
 import com.mangalume.reader.ai.AiConnectionCheck
+import com.mangalume.reader.ai.AiCurator
 import com.mangalume.reader.ai.AiSearchState
+import com.mangalume.reader.ai.CuratorPick
+import com.mangalume.reader.ai.CuratorProfileInput
+import com.mangalume.reader.ai.curatorProfileHash
 import com.mangalume.reader.catalog.CatalogIndexProgress
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
+import com.mangalume.reader.data.ADULT_FILTER_TAG_IDS
 import com.mangalume.reader.data.BackupImportResult
 import com.mangalume.reader.data.CategoryDto
 import com.mangalume.reader.data.CategoryListResponse
@@ -18,6 +24,7 @@ import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.QuickFilter
 import com.mangalume.reader.data.RatingAggregateDto
 import com.mangalume.reader.data.SavedSearchDto
+import com.mangalume.reader.data.StatsOverview
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.UpdatesInboxItem
 import com.mangalume.reader.data.chapterDisplayTitle
@@ -27,12 +34,16 @@ import com.mangalume.reader.data.mergeTitle
 import com.mangalume.reader.data.normalizeTag
 import com.mangalume.reader.data.pluralSources
 import com.mangalume.reader.data.pluralTitles
+import com.mangalume.reader.data.ratingValue
 import com.mangalume.reader.data.readingOrderChapters
+import com.mangalume.reader.data.resolveTag
 import com.mangalume.reader.data.sanitized
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.toggleQuick
 import com.mangalume.reader.lang.LANGUAGE_ALL
 import com.mangalume.reader.lang.LanguagePreferences
+import com.mangalume.reader.privacy.PrivacyPolicy
+import com.mangalume.reader.privacy.PrivacyStore
 import com.mangalume.reader.ratings.RATINGS_AGGREGATE_MAX_BATCH
 import com.mangalume.reader.ratings.hasAverageAcrossSources
 import com.mangalume.reader.ratings.toRatingQuery
@@ -41,7 +52,10 @@ import com.mangalume.reader.sources.NativeFilterRequest
 import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.sources.SourcesFacade
 import com.mangalume.reader.sources.TitleDto
+import com.mangalume.reader.ui.isJunkTagLabel
+import com.mangalume.reader.update.ChapterNotifier
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
@@ -54,6 +68,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -74,7 +89,16 @@ sealed interface Screen {
     data object Sources : Screen
     data object Settings : Screen
     data object AiSearch : Screen
+    /** v0.9.0: reading statistics screen (`stats.overview` from the core). */
+    data object Stats : Screen
 }
+
+/** State of the «Статистика чтения» screen (loaded on [AppViewModel.openStats]). */
+data class StatsUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val overview: StatsOverview? = null,
+)
 
 data class UserMessage(
     val text: String,
@@ -158,6 +182,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Live per-source health (verified/failures/cooldown/latency); collected by the Sources screen. */
     val sourceHealth: StateFlow<Map<String, SourceHealthInfo>> = healthStore.health
 
+    // ------------------------------------------------------------- privacy mode
+    /** Persisted privacy preferences + in-memory incognito session flag (not persisted across process death). */
+    val privacyStore: PrivacyStore = PrivacyStore(container.prefs)
+    val incognito: StateFlow<Boolean> = privacyStore.incognito
+    val privacyBlurCovers: StateFlow<Boolean> = privacyStore.blurCovers
+    val privacyRequirePin: StateFlow<Boolean> = privacyStore.requirePin
+    val privacyHasPin: StateFlow<Boolean> = privacyStore.hasPinFlow
+    private val isIncognito: Boolean get() = privacyStore.isIncognito
+
     // ------------------------------------------------------------ navigation
     val backStack = MutableStateFlow<List<Screen>>(listOf(Screen.Tab(MainTab.LIBRARY)))
 
@@ -196,9 +229,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val aiConfig: StateFlow<AiConfig> = container.aiSearch.config
     val aiHistory: StateFlow<List<String>> = container.aiSearch.history
 
+    // ---------------------------------------------------------------- AI curator
+    /**
+     * v0.9.0: ИИ-куратор «Что почитать дальше». Opt-in (prefs [PREF_AI_CURATOR_ENABLED], default false):
+     * enabling only reads a valid persisted cache; the LLM is called exclusively by an explicit
+     * [loadCurator] with `force = true` (the «Подобрать»/«Обновить» buttons in the Library card).
+     */
+    private val _aiCuratorEnabled = MutableStateFlow(readAiCuratorEnabled())
+    val aiCuratorEnabled: StateFlow<Boolean> = _aiCuratorEnabled.asStateFlow()
+    val curatorPicks = MutableStateFlow<List<CuratorPick>>(emptyList())
+    val curatorLoading = MutableStateFlow(false)
+    val curatorError = MutableStateFlow<String?>(null)
+    /** `CuratorCache.createdAt` (epoch millis) of the picks currently shown; 0 when none. */
+    val curatorUpdatedAt = MutableStateFlow(0L)
+    private var curatorJob: Job? = null
+    private val curatorSeq = AtomicInteger(0)
+
     // --------------------------------------------------- updates / title / etc
     val updates = MutableStateFlow(UpdatesState())
     val titleState = MutableStateFlow(TitleUiState())
+    /** v0.9.0: «Статистика чтения» screen state (`core.statsOverview()`). */
+    val statsState = MutableStateFlow(StatsUiState())
 
     /** v0.3.0: cross-source rating aggregates for current search results (title key → aggregate, count ≥ 2). */
     val searchRatings = MutableStateFlow<Map<String, RatingAggregateDto>>(emptyMap())
@@ -237,6 +288,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var suppressIndexMessageOnce = false
 
     init {
+        container.aiSearch.setPrivateMode(privacyStore.isIncognito)
         viewModelScope.launch { sources.load() }
         loadTags()
         refreshLibrary()
@@ -316,6 +368,62 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         messages.trySend(UserMessage(text, actionLabel, onAction))
     }
 
+    // ------------------------------------------------------------ privacy mode
+
+    /** Turns on incognito: nothing about reading/searching is persisted until [exitIncognito]. Never touches 18+. */
+    fun enterIncognito() {
+        if (privacyStore.isIncognito) return
+        privacyStore.enterIncognito()
+        container.aiSearch.setPrivateMode(true)
+        // AI curator is unavailable in incognito: drop any in-flight request and picks currently on screen.
+        cancelCuratorJob()
+        curatorPicks.value = emptyList()
+        curatorLoading.value = false
+        curatorError.value = null
+        curatorUpdatedAt.value = 0L
+        emit("Режим инкогнито включён — история и прогресс не сохраняются")
+    }
+
+    /** Turns off incognito. Nothing was persisted while it was active; normal history/library stay untouched. */
+    fun exitIncognito() {
+        if (!privacyStore.isIncognito) return
+        privacyStore.exitIncognito()
+        container.aiSearch.setPrivateMode(false)
+        // Restore cached curator picks (cache only — never calls the LLM) when the curator is enabled.
+        if (_aiCuratorEnabled.value) loadCurator(force = false)
+        emit("Инкогнито выключен")
+    }
+
+    fun setIncognitoBlurCovers(enabled: Boolean) {
+        privacyStore.setBlurCovers(enabled)
+    }
+
+    /** Enables/disables PIN on return; enabling requires a stored PIN (use [setIncognitoPin] first). */
+    fun setIncognitoRequirePin(enabled: Boolean) {
+        if (enabled && !privacyStore.hasPin()) {
+            emit("Сначала установите PIN")
+            return
+        }
+        privacyStore.setRequirePin(enabled)
+    }
+
+    /** Sets a new 4-digit PIN; fails without writing when [pin] is not exactly 4 digits. */
+    fun setIncognitoPin(pin: String): Result<Unit> {
+        if (!privacyStore.setPin(pin)) {
+            return Result.failure(IllegalArgumentException("PIN должен состоять из 4 цифр"))
+        }
+        emit("PIN установлен")
+        return Result.success(Unit)
+    }
+
+    /** Removes the PIN hash and turns off "require PIN on return". */
+    fun clearIncognitoPin() {
+        privacyStore.clearPin()
+        emit("PIN отключён")
+    }
+
+    fun verifyIncognitoPin(pin: String): Boolean = privacyStore.verifyPin(pin)
+
     // -------------------------------------------------------------- navigation
 
     fun selectTab(tab: MainTab) {
@@ -340,6 +448,74 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun openAiSearch() {
         if (backStack.value.lastOrNull() is Screen.AiSearch) return
         backStack.value = backStack.value + Screen.AiSearch
+    }
+
+    /** v0.9.0: opens «Статистика чтения» and loads `stats.overview` from the core. */
+    fun openStats() {
+        val stack = backStack.value
+        if (stack.lastOrNull() !is Screen.Stats) backStack.value = stack + Screen.Stats
+        loadStats()
+    }
+
+    /** Loads `stats.overview` on [Dispatchers.IO]; keeps the previous overview on refresh errors. */
+    fun loadStats() {
+        viewModelScope.launch {
+            statsState.update { it.copy(loading = true, error = null) }
+            try {
+                val overview = withContext(Dispatchers.IO) { core.statsOverview() }
+                statsState.value = StatsUiState(loading = false, error = null, overview = overview)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                statsState.update { it.copy(loading = false, error = t.friendlyMessage()) }
+            }
+        }
+    }
+
+    /**
+     * v0.9.0: handles a tap on a new-chapter notification (cold start and warm `onNewIntent`).
+     * Always opens the Updates tab; when the notification carried a `title_key` and the title is found in the
+     * library, the updates inbox/feed or the core (and visible in the current 18+ mode), opens that title on
+     * top of Updates. Unknown/hidden titles simply leave the user on the Updates tab; never throws.
+     */
+    fun handleNotificationIntent(intent: Intent) {
+        try {
+            val openTab = intent.getStringExtra(ChapterNotifier.EXTRA_OPEN_TAB)
+            if (openTab != ChapterNotifier.EXTRA_OPEN_VALUE_UPDATES) return
+            selectTab(MainTab.UPDATES)
+            val titleKey = intent.getStringExtra(ChapterNotifier.EXTRA_TITLE_KEY)?.trim().orEmpty()
+            if (titleKey.isEmpty()) return
+            viewModelScope.launch {
+                try {
+                    val title = findTitleForKey(titleKey) ?: return@launch
+                    val visible = adultEnabled.value ||
+                        (!title.isAdultContent() && !sources.isAdultSource(title.sourceId))
+                    if (visible) openTitle(title, MainTab.UPDATES)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    // Stay on the Updates tab.
+                }
+            }
+        } catch (_: Throwable) {
+            // A malformed intent must never crash the app.
+        }
+    }
+
+    private suspend fun findTitleForKey(key: String): TitleDto? {
+        library.value.firstOrNull { it.key == key }?.let { return it }
+        updates.value.inbox.firstOrNull { it.title.key == key }?.let { return it.title }
+        updates.value.items.firstOrNull { it.key == key }?.let { return it }
+        return try {
+            withContext(Dispatchers.IO) {
+                core.updatesList().firstOrNull { it.title.key == key }?.title
+                    ?: core.libraryList().firstOrNull { it.key == key }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Opens AI settings from the AI screen; cancels any in-flight AI request first. */
@@ -409,10 +585,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             // Shelves and title links refresh in the same pass so shelf chips never show stale membership.
             loadCategories()
+            // Keep shown curator picks in sync with the refreshed library (cache-only, never calls the LLM).
+            syncCuratorCacheIfIdle()
         }
     }
 
     fun addToLibrary(title: TitleDto, silent: Boolean = false) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit("В инкогнито библиотека не изменяется")
+            return
+        }
         library.value = listOf(title) + library.value.filter { it.key != title.key }
         updates.update { it.copy(signature = "") }
         viewModelScope.launch {
@@ -430,6 +612,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeFromLibrary(title: TitleDto, offerUndo: Boolean = true) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit("В инкогнито библиотека не изменяется")
+            return
+        }
         val prev = library.value
         library.value = prev.filter { it.key != title.key }
         updates.update { it.copy(signature = "") }
@@ -456,6 +642,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * deep-indexed or AI-enriched row (description, tags, rating) must never be replaced by the sparse card.
      */
     private suspend fun indexTitlesQuietly(vararg titles: TitleDto) {
+        // Incognito: viewed/searched titles are never written into the local catalog either.
+        if (isIncognito) return
         val clean = titles.filter { it.key.isNotBlank() }
         if (clean.isEmpty()) return
         try {
@@ -521,6 +709,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Creates a shelf (`category.upsert`, no id); [onResult] runs on Main with the created shelf or the core error. */
     fun createCategory(name: String, onResult: (Result<CategoryDto>) -> Unit = {}) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit(LIBRARY_LOCKED_MESSAGE)
+            onResult(Result.failure(IllegalStateException(LIBRARY_LOCKED_MESSAGE)))
+            return
+        }
         viewModelScope.launch {
             onResult(categoryMutation { core.categoryUpsert(id = null, name = name) })
         }
@@ -528,6 +721,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Renames the shelf [id]; [onResult] runs on Main with the updated shelf or the core error (blank/duplicate). */
     fun renameCategory(id: String, name: String, onResult: (Result<CategoryDto>) -> Unit = {}) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit(LIBRARY_LOCKED_MESSAGE)
+            onResult(Result.failure(IllegalStateException(LIBRARY_LOCKED_MESSAGE)))
+            return
+        }
         viewModelScope.launch {
             onResult(categoryMutation { core.categoryUpsert(id = id, name = name) })
         }
@@ -535,6 +733,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Deletes the shelf [id]; titles stay in the library, only their links to that shelf are dropped. */
     fun deleteCategory(id: String, onResult: (Result<Boolean>) -> Unit = {}) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit(LIBRARY_LOCKED_MESSAGE)
+            onResult(Result.failure(IllegalStateException(LIBRARY_LOCKED_MESSAGE)))
+            return
+        }
         viewModelScope.launch {
             val result = categoryMutation { core.categoryDelete(id) }
             if (result.isSuccess) {
@@ -554,6 +757,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * previous entry if the core call fails; [onResult] on Main receives the failure for inline display.
      */
     fun setTitleCategories(titleKey: String, categoryIds: Set<String>, onResult: (Result<Unit>) -> Unit = {}) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit(LIBRARY_LOCKED_MESSAGE)
+            onResult(Result.failure(IllegalStateException(LIBRARY_LOCKED_MESSAGE)))
+            return
+        }
         val key = titleKey.trim()
         if (key.isEmpty()) {
             onResult(Result.failure(IllegalArgumentException("Не указан ключ тайтла")))
@@ -600,10 +808,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 historyLoading.value = false
             }
+            // Reading history is part of the curator taste profile: re-validate cached picks (no LLM call).
+            syncCuratorCacheIfIdle()
         }
     }
 
     fun recordProgress(title: TitleDto, chapter: ChapterDto, page: Int, totalPages: Int, finished: Boolean) {
+        // Incognito: no history row, no read mark, no in-memory history leak after exit.
+        if (!PrivacyPolicy.shouldPersistProgress(isIncognito)) return
         val now = System.currentTimeMillis()
         val entry = HistoryEntryDto(
             title = title,
@@ -704,6 +916,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCurrentSearch(name: String) {
+        if (!PrivacyPolicy.shouldPersistSavedSearches(isIncognito)) {
+            emit("В инкогнито поиски не сохраняются")
+            return
+        }
         val query = searchQuery.value.trim()
         val filter = searchFilter.value
         val fallback = buildString {
@@ -725,6 +941,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSavedSearch(id: String) {
+        if (!PrivacyPolicy.shouldPersistSavedSearches(isIncognito)) {
+            emit("В инкогнито сохранённые поиски не изменяются")
+            return
+        }
         val prev = savedSearches.value
         savedSearches.value = prev.filter { it.id != id }
         viewModelScope.launch {
@@ -1039,6 +1259,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         runSearch(title.title, filter, SearchScope.ALL)
     }
 
+    /**
+     * v0.9.0: opens the Search tab filtered to one canonical genre tag (clickable genre chips on the title
+     * screen). Adult-only tags are rejected while 18+ is off; the current search scope is kept.
+     */
+    fun searchByTag(tagId: String) {
+        val id = tagId.trim()
+        if (id.isEmpty()) return
+        if (!adultEnabled.value && id.lowercase(Locale.ROOT) in ADULT_FILTER_TAG_IDS) {
+            emit("Жанр 18+ скрыт: включите контент 18+ в настройках")
+            return
+        }
+        val filter = FilterDto(includeTags = listOf(id)).sanitized(adultEnabled.value)
+        if (filter.includeTags.isEmpty()) return
+        backStack.value = listOf(Screen.Tab(MainTab.SEARCH))
+        searchQuery.value = ""
+        searchFilter.value = filter
+        runSearch("", filter, searchScope.value)
+    }
+
     // ---------------------------------------------------------------- AI search
 
     /** Starts (or restarts) the agent-style AI search for [query]; respects 18+ and language settings. */
@@ -1083,7 +1322,149 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Checks the given draft config (base URL / key / model) against GET /models with a tiny-chat fallback. */
     suspend fun testAiConnection(config: AiConfig): AiConnectionCheck = container.aiSearch.testConnection(config)
 
+    // ---------------------------------------------------------------- AI curator
+
+    private fun readAiCuratorEnabled(): Boolean = runCatching {
+        container.prefs.getBoolean(PREF_AI_CURATOR_ENABLED, false)
+    }.getOrDefault(false)
+
+    /** Persists the opt-in flag; disabling cancels in-flight work and clears the screen state (cache is kept). */
+    fun setAiCuratorEnabled(enabled: Boolean) {
+        val current = _aiCuratorEnabled.value
+        if (current != enabled) {
+            container.prefs.edit().putBoolean(PREF_AI_CURATOR_ENABLED, enabled).apply()
+            _aiCuratorEnabled.value = enabled
+        }
+        if (!enabled) {
+            cancelCuratorJob()
+            curatorPicks.value = emptyList()
+            curatorLoading.value = false
+            curatorError.value = null
+            curatorUpdatedAt.value = 0L
+        } else {
+            // Cache-only: enabling shows valid cached picks if any; the LLM runs only on an explicit refresh.
+            loadCurator(force = false)
+        }
+    }
+
+    /**
+     * Loads curator picks.
+     * - `force = false`: cache-only. Never calls the LLM; validates the persisted cache against the current
+     *   taste profile hash, 18+ mode, language and 7-day TTL, and clears stale picks otherwise.
+     * - `force = true`: explicit user action («Подобрать»/«Обновить»): builds the profile and calls the LLM
+     *   via [AiCurator.refresh]. Blocked in incognito and when the AI config is not configured.
+     */
+    fun loadCurator(force: Boolean = false) {
+        if (!_aiCuratorEnabled.value || library.value.isEmpty()) {
+            cancelCuratorJob()
+            curatorPicks.value = emptyList()
+            curatorLoading.value = false
+            curatorError.value = null
+            curatorUpdatedAt.value = 0L
+            return
+        }
+        if (privacyStore.isIncognito) {
+            cancelCuratorJob()
+            curatorPicks.value = emptyList()
+            curatorLoading.value = false
+            curatorUpdatedAt.value = 0L
+            curatorError.value = "В инкогнито ИИ-куратор недоступен"
+            return
+        }
+        val adult = adultEnabled.value
+        val language = LanguagePreferences.searchSettings(container.prefs).language
+        val profile = buildCuratorProfile(
+            library = library.value,
+            history = history.value,
+            categories = categories.value,
+            adultAllowed = adult,
+            language = language,
+        )
+        if (!force) {
+            // Do not disturb an in-flight explicit refresh: its result (or error) owns the state.
+            if (curatorLoading.value && curatorJob?.isActive == true) return
+            val cache = runCatching { container.aiCurator.cached(adult, language) }.getOrNull()
+                ?.takeIf { it.profileHash == curatorProfileHash(profile) }
+            if (cache != null) {
+                curatorPicks.value = cache.picks
+                curatorUpdatedAt.value = cache.createdAt
+                curatorError.value = if (cache.picks.isEmpty()) AiCurator.EMPTY_HINT else null
+            } else {
+                curatorPicks.value = emptyList()
+                curatorUpdatedAt.value = 0L
+                curatorError.value = null
+            }
+            return
+        }
+        if (!container.aiSearch.config.value.isConfigured) {
+            cancelCuratorJob()
+            curatorLoading.value = false
+            curatorError.value = "ИИ не настроен: укажите ключ в настройках ИИ"
+            return
+        }
+        cancelCuratorJob()
+        val seq = curatorSeq.incrementAndGet()
+        curatorLoading.value = true
+        curatorError.value = null
+        curatorJob = viewModelScope.launch {
+            try {
+                val result = container.aiCurator.refresh(profile)
+                if (seq != curatorSeq.get()) return@launch
+                val cache = result.getOrNull()
+                if (result.isSuccess && cache != null) {
+                    if (_aiCuratorEnabled.value && !privacyStore.isIncognito && adultEnabled.value == adult) {
+                        curatorPicks.value = cache.picks
+                        curatorUpdatedAt.value = cache.createdAt
+                        curatorError.value = if (cache.picks.isEmpty()) AiCurator.EMPTY_HINT else null
+                    }
+                } else {
+                    val failure = result.exceptionOrNull()
+                    curatorError.value = failure?.message?.takeIf { it.isNotBlank() }
+                        ?: "Не удалось получить рекомендации"
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                if (seq == curatorSeq.get()) {
+                    curatorError.value = t.message?.takeIf { it.isNotBlank() } ?: "Не удалось получить рекомендации"
+                }
+            } finally {
+                if (seq == curatorSeq.get()) curatorLoading.value = false
+            }
+        }
+    }
+
+    /** Explicit «Подобрать»/«Обновить»: calls the LLM with the current taste profile. */
+    fun refreshCurator() {
+        loadCurator(force = true)
+    }
+
+    /** Deletes the persisted curator cache and clears the screen state. */
+    fun clearCurator() {
+        cancelCuratorJob()
+        runCatching { container.aiCurator.clearCache() }
+        curatorPicks.value = emptyList()
+        curatorLoading.value = false
+        curatorError.value = null
+        curatorUpdatedAt.value = 0L
+    }
+
+    private fun cancelCuratorJob() {
+        curatorSeq.incrementAndGet()
+        curatorJob?.cancel()
+        curatorJob = null
+    }
+
+    /** Re-validates persisted picks against the refreshed library/history without calling the LLM. */
+    private fun syncCuratorCacheIfIdle() {
+        if (!_aiCuratorEnabled.value) return
+        if (curatorLoading.value && curatorJob?.isActive == true) return
+        loadCurator(force = false)
+    }
+
     override fun onCleared() {
+        cancelCuratorJob()
+        container.aiSearch.setPrivateMode(false)
         container.aiSearch.cancel()
         super.onCleared()
     }
@@ -1185,6 +1566,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun setAdultEnabled(enabled: Boolean) {
         if (sources.adultEnabled.value == enabled) return
         sources.setAdultEnabled(enabled)
+        // 18+ mode is part of the curator taste profile (hash includes adultAllowed): drop picks/errors and
+        // cancel any in-flight request; nothing auto-calls the LLM (the user refreshes on demand).
+        cancelCuratorJob()
+        curatorPicks.value = emptyList()
+        curatorLoading.value = false
+        curatorError.value = null
+        curatorUpdatedAt.value = 0L
         val sanitized = searchFilter.value.sanitized(enabled)
         searchFilter.value = sanitized
         if (coordinator.state.value.requestId != 0L) {
@@ -1195,6 +1583,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             updatesJob?.cancel()
             inboxJob?.cancel()
             container.aiSearch.onAdultDisabled()
+            // Privacy gate: drop a curator cache created in 18+ mode (or unreadable).
+            container.aiCurator.onAdultDisabled()
             val top = backStack.value.lastOrNull()
             val adultDetailOpen = (top is Screen.Title && (top.title.isAdultContent() || titleState.value.title?.isAdultContent() == true)) ||
                 (top is Screen.Reader && titleState.value.title?.isAdultContent() == true)
@@ -1554,7 +1944,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         titleState.update {
                             if (it.key == base.key) it.copy(title = merged, detailsLoading = false, detailsError = null) else it
                         }
-                        if (library.value.any { it.key == base.key }) {
+                        if (!isIncognito && library.value.any { it.key == base.key }) {
                             try {
                                 withContext(Dispatchers.IO) { core.libraryAdd(merged) }
                                 library.value = library.value.map { if (it.key == base.key) merged else it }
@@ -1708,6 +2098,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (st.key != key) st
             else st.copy(readChapterKeys = if (read) st.readChapterKeys + chapter.key else st.readChapterKeys - chapter.key)
         }
+        // Incognito: the mark lives only in the in-memory title state for this session, never in the core.
+        if (!PrivacyPolicy.shouldPersistReadMarks(isIncognito)) return
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.readSet(key, chapter.key, read) }
@@ -1734,6 +2126,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 readChapterKeys = if (read) st.readChapterKeys + chapterKeys else st.readChapterKeys - chapterKeys.toSet(),
             )
         }
+        // Incognito: session-only marks in the UI state, nothing written to the core.
+        if (!PrivacyPolicy.shouldPersistReadMarks(isIncognito)) return
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { core.readMarkAll(key, chapterKeys, read) }
@@ -1852,6 +2246,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Moves library/history/progress from the current title to [alt] and navigates to it. */
     fun migrateTitle(alt: TitleDto) {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            emit(LIBRARY_LOCKED_MESSAGE)
+            return
+        }
         val st = titleState.value
         val current = st.title ?: return
         if (st.migratingKey != null || alt.key == current.key) return
@@ -1981,6 +2379,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // --------------------------------------------------------------- downloads
 
     fun enqueueDownload(title: TitleDto, chapter: ChapterDto, chapterIndex: Int) {
+        if (!PrivacyPolicy.shouldPersistDownloads(isIncognito)) {
+            emit("В инкогнито загрузки отключены")
+            return
+        }
         downloads.enqueue(title, chapter, chapterIndex)
         emit("Глава «${chapterDisplayTitle(chapter)}» добавлена в загрузки")
     }
@@ -1991,6 +2393,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryDownload(id: String) {
+        if (!PrivacyPolicy.shouldPersistDownloads(isIncognito)) {
+            emit("В инкогнито загрузки отключены")
+            return
+        }
         downloads.retry(id)
     }
 
@@ -2063,6 +2469,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         // The library flow now holds the imported titles, so the inbox refresh works on the imported library.
         refreshLibraryInbox()
+        // Restored library/history changes the curator taste profile: re-validate cached picks (no LLM call).
+        syncCuratorCacheIfIdle()
         return result
     }
 
@@ -2076,6 +2484,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val LIBRARY_LOCKED_MESSAGE = "В инкогнито библиотека не изменяется"
         private const val MAX_UPDATE_SOURCES = 8
         private const val UPDATE_FRESH_MS = 10 * 60_000L
         private const val MAX_INBOX_TITLES = 12
@@ -2160,4 +2569,166 @@ private fun isRelevantAlternativeTitle(query: String, candidate: String): Boolea
     val coverage = common.toFloat() / qTokens.size.toFloat()
     val overlap = common.toFloat() / minOf(qTokens.size, cTokens.size).toFloat()
     return coverage >= 0.75f || (common >= 2 && overlap >= 0.6f)
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.0 pure helpers: AI curator taste profile, title share text, genre chips
+// (top-level + Android-free so they run in plain JVM JUnit tests)
+// ---------------------------------------------------------------------------
+
+/** SharedPreferences key of the opt-in AI curator switch (`mangalume_prefs`, Boolean, default false). */
+internal const val PREF_AI_CURATOR_ENABLED = "ai_curator_enabled"
+
+/** Maximum number of recently read titles sent to the curator prompt / hash. */
+internal const val CURATOR_RECENT_LIMIT = 15
+
+/** Maximum number of favorite genre labels in the curator taste profile. */
+internal const val CURATOR_TOP_TAGS_LIMIT = 12
+
+/** Maximum number of top-rated library titles in the curator taste profile. */
+internal const val CURATOR_TOP_RATED_LIMIT = 10
+
+private val CURATOR_LABEL_WHITESPACE = Regex("\\s+")
+
+private fun curatorTitleKey(raw: String): String =
+    normalizeTag(raw).ifEmpty { raw.trim().lowercase(Locale.ROOT) }
+
+/**
+ * Builds the AI curator taste profile from the user's own data (nothing leaves the device here; only
+ * [AiCurator.refresh] sends the compact prompt to the configured LLM):
+ * - `libraryTitles`: library + history titles (deduped by normalized title, case/punctuation-insensitive) so
+ *   anything already in the library or recently read is hard-excluded from recommendations;
+ * - `recentTitles`: up to [CURATOR_RECENT_LIMIT] most recent history titles (newest first, deduped, no blanks);
+ * - `topTags`: up to [CURATOR_TOP_TAGS_LIMIT] most frequent genre labels across distinct library + history
+ *   titles (raw `key`/`title` normalized via [normalizeTag], junk placeholders skipped, count desc, stable);
+ * - `topRatedTitles`: up to [CURATOR_TOP_RATED_LIMIT] library titles sorted by [ratingValue] desc
+ *   (unrated last, ties keep library order, deduped by normalized title);
+ * - `shelfNames`: trimmed, non-blank, distinct shelf names in core order;
+ * - `adultAllowed` and `language` passed through unchanged.
+ */
+internal fun buildCuratorProfile(
+    library: List<TitleDto>,
+    history: List<HistoryEntryDto>,
+    categories: List<CategoryDto>,
+    adultAllowed: Boolean,
+    language: String,
+): CuratorProfileInput {
+    // Hard-exclude list: library titles first, then history-only titles, deduped by normalized title.
+    val excluded = LinkedHashMap<String, String>()
+    fun addExcluded(raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return
+        val key = curatorTitleKey(clean)
+        if (key !in excluded) excluded[key] = clean
+    }
+    library.forEach { addExcluded(it.title) }
+    history.forEach { addExcluded(it.title.title) }
+
+    // Recent titles: history is already newest-first; cap after dedupe/blanks so empty rows never eat a slot.
+    val recent = ArrayList<String>(minOf(history.size, CURATOR_RECENT_LIMIT))
+    val seenRecent = HashSet<String>()
+    for (entry in history) {
+        if (recent.size >= CURATOR_RECENT_LIMIT) break
+        val clean = entry.title.title.trim()
+        if (clean.isEmpty()) continue
+        if (seenRecent.add(curatorTitleKey(clean))) recent.add(clean)
+    }
+
+    // Favorite genres: frequency across distinct library + history titles (a tag counts once per title).
+    val combined = LinkedHashMap<String, TitleDto>()
+    library.forEach { title ->
+        val key = title.key.trim().ifEmpty { curatorTitleKey(title.title) }
+        if (key.isNotEmpty() && key !in combined) combined[key] = title
+    }
+    history.forEach { entry ->
+        val title = entry.title
+        val key = title.key.trim().ifEmpty { curatorTitleKey(title.title) }
+        if (key.isNotEmpty() && key !in combined) combined[key] = title
+    }
+    val tagCounts = LinkedHashMap<String, Int>()
+    val tagLabels = HashMap<String, String>()
+    for (title in combined.values) {
+        val seenOnTitle = HashSet<String>()
+        for (raw in title.tags) {
+            val label = CURATOR_LABEL_WHITESPACE.replace(raw.title.trim().ifEmpty { raw.key.trim() }, " ")
+            if (label.isEmpty() || isJunkTagLabel(label)) continue
+            val tagKey = normalizeTag(raw.key).ifEmpty { normalizeTag(label) }
+            if (tagKey.isEmpty() || !seenOnTitle.add(tagKey)) continue
+            tagCounts[tagKey] = (tagCounts[tagKey] ?: 0) + 1
+            if (tagKey !in tagLabels) tagLabels[tagKey] = label
+        }
+    }
+    val topTags = tagCounts.entries
+        .sortedByDescending { it.value }
+        .take(CURATOR_TOP_TAGS_LIMIT)
+        .mapNotNull { tagLabels[it.key] }
+
+    // Top-rated library titles: rated first (0..1 ratings normalized by ratingValue), unrated last;
+    // the sort is stable, so ties keep the library order.
+    val topRated = library
+        .filter { it.title.isNotBlank() }
+        .sortedByDescending { ratingValue(it.rating) ?: -1f }
+        .distinctBy { curatorTitleKey(it.title) }
+        .take(CURATOR_TOP_RATED_LIMIT)
+        .map { it.title.trim() }
+
+    val shelves = categories.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct()
+
+    return CuratorProfileInput(
+        libraryTitles = excluded.values.toList(),
+        recentTitles = recent,
+        topTags = topTags,
+        topRatedTitles = topRated,
+        shelfNames = shelves,
+        adultAllowed = adultAllowed,
+        language = language,
+    )
+}
+
+/**
+ * Share text for a title: `"<title> — <publicUrl | url | sourceName>"`. A blank primary title yields just
+ * the link/source, a blank link yields just the title, and both blank yields an empty string.
+ */
+internal fun titleShareText(title: TitleDto): String {
+    val name = title.title.trim()
+    val link = title.publicUrl.trim()
+        .ifBlank { title.url.trim() }
+        .ifBlank { title.sourceName.trim() }
+    return when {
+        name.isEmpty() -> link
+        link.isEmpty() -> name
+        else -> "$name — $link"
+    }
+}
+
+/** One genre chip on the title screen; [tagId] is a canonical tag id when the chip is clickable, else null. */
+internal data class TitleGenreChip(val label: String, val tagId: String?)
+
+/**
+ * Resolves the genre chips of [title] in raw tag order: junk placeholders removed, labels deduped by
+ * canonical id (or normalized label when unresolved). A chip is clickable ([TitleGenreChip.tagId] != null)
+ * only when the tag resolves to a canonical dictionary id via [aliasIndex] AND it is not an adult-only tag
+ * while [adultEnabled] is false.
+ */
+internal fun titleGenreChips(
+    title: TitleDto,
+    aliasIndex: Map<String, TagInfo>,
+    adultEnabled: Boolean,
+): List<TitleGenreChip> {
+    if (title.tags.isEmpty()) return emptyList()
+    val out = ArrayList<TitleGenreChip>(title.tags.size)
+    val seen = HashSet<String>()
+    for (raw in title.tags) {
+        val canonical = resolveTag(raw, aliasIndex)
+        val rawLabel = CURATOR_LABEL_WHITESPACE.replace(raw.title.ifBlank { raw.key }.trim(), " ")
+        val label = canonical?.label?.trim()?.takeIf { it.isNotEmpty() } ?: rawLabel
+        if (label.isEmpty() || isJunkTagLabel(label)) continue
+        val dedupeKey = canonical?.id?.takeIf { it.isNotBlank() }
+            ?: label.lowercase(Locale.ROOT).replace('ё', 'е')
+        if (!seen.add(dedupeKey)) continue
+        val id = canonical?.id?.trim()?.takeIf { it.isNotEmpty() }
+        val clickable = id != null && (adultEnabled || id.lowercase(Locale.ROOT) !in ADULT_FILTER_TAG_IDS)
+        out.add(TitleGenreChip(label = label, tagId = if (clickable) id else null))
+    }
+    return out
 }

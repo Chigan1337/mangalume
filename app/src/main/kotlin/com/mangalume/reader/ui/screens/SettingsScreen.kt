@@ -1,7 +1,11 @@
 package com.mangalume.reader.ui.screens
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,11 +35,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
@@ -45,9 +53,12 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.ModelTraining
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -58,6 +69,8 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +84,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +111,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.BuildConfig
@@ -119,9 +136,15 @@ import com.mangalume.reader.lang.LanguagePreferences
 import com.mangalume.reader.lang.normalizeSearchLanguage
 import com.mangalume.reader.lang.searchLanguageLabel
 import com.mangalume.reader.pinnedVisible
+import com.mangalume.reader.privacy.PrivacyPolicy
+import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.MlTopHeader
 import com.mangalume.reader.ui.components.Pill
 import com.mangalume.reader.ui.theme.Ml
+import com.mangalume.reader.update.ChapterCheckScheduler
+import com.mangalume.reader.update.ChapterNotifier
+import com.mangalume.reader.update.NOTIFICATION_INTERVAL_OPTIONS
+import com.mangalume.reader.update.NotificationPrefs
 import com.mangalume.reader.update.UpdateInfo
 import com.mangalume.reader.update.UpdateManager
 import com.mangalume.reader.update.UpdateState
@@ -129,7 +152,10 @@ import com.mangalume.reader.visibleSources
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -145,9 +171,16 @@ fun SettingsScreen(vm: AppViewModel) {
     val history by vm.history.collectAsStateWithLifecycle()
     val downloads by vm.downloadsState.collectAsStateWithLifecycle()
     val aiConfig by vm.aiConfig.collectAsStateWithLifecycle()
+    val incognito by vm.incognito.collectAsStateWithLifecycle()
+    val blurCovers by vm.privacyBlurCovers.collectAsStateWithLifecycle()
+    val requirePin by vm.privacyRequirePin.collectAsStateWithLifecycle()
+    val hasPin by vm.privacyHasPin.collectAsStateWithLifecycle()
 
     var confirmAdult by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
+    var pinDialogOpen by remember { mutableStateOf(false) }
+    var pinDialogNeedsRequire by remember { mutableStateOf(false) }
+    var confirmRemovePin by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
     var cacheEpoch by remember { mutableStateOf(0) }
 
@@ -196,6 +229,100 @@ fun SettingsScreen(vm: AppViewModel) {
     }
     var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
     var installPermissionHint by remember { mutableStateOf(false) }
+
+    // ------------------------------------------------- New-chapter notifications (v0.9.0)
+    // Prefs live in "mangalume_prefs" (container.prefs); background checks are owned by WorkManager
+    // (ChapterCheckScheduler) and keep running independently of incognito mode (settings only here).
+    var notificationsEnabled by remember { mutableStateOf(NotificationPrefs.isEnabled(prefs)) }
+    var notifyInterval by remember { mutableStateOf(NotificationPrefs.intervalHours(prefs)) }
+    var quietHoursEnabled by remember { mutableStateOf(NotificationPrefs.quietEnabled(prefs)) }
+    var quietStartHour by remember { mutableStateOf(NotificationPrefs.quietStartHour(prefs)) }
+    var quietEndHour by remember { mutableStateOf(NotificationPrefs.quietEndHour(prefs)) }
+    var notifyLastCheck by remember { mutableStateOf(NotificationPrefs.lastCheckAt(prefs)) }
+    var notifyPermissionDenied by remember { mutableStateOf(false) }
+    var notificationsAllowed by remember { mutableStateOf(ChapterNotifier.areNotificationsEnabled(context)) }
+    var notifyStatus by remember { mutableStateOf<String?>(null) }
+
+    // Toggle ON when POST_NOTIFICATIONS is already granted: enable prefs + channel + periodic work + silent baseline.
+    val enableNotifications: () -> Unit = {
+        val result = runCatching { ChapterCheckScheduler.enable(context, prefs) }
+        notificationsEnabled = NotificationPrefs.isEnabled(prefs)
+        notificationsAllowed = ChapterNotifier.areNotificationsEnabled(context)
+        notifyLastCheck = NotificationPrefs.lastCheckAt(prefs)
+        if (result.isSuccess) {
+            notifyPermissionDenied = !notificationsAllowed
+            notifyStatus = if (notificationsAllowed) {
+                "Уведомления включены: первая проверка запомнит текущие главы без уведомлений"
+            } else {
+                "Уведомления включены, но отключены в настройках Android"
+            }
+        } else {
+            notificationsEnabled = false
+            notifyPermissionDenied = true
+            notifyStatus = "Не удалось включить уведомления"
+        }
+    }
+
+    // API 33+: runtime permission request before enabling; denial keeps the switch OFF with a hint.
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            enableNotifications()
+        } else {
+            notificationsEnabled = false
+            notifyPermissionDenied = true
+            notificationsAllowed = ChapterNotifier.areNotificationsEnabled(context)
+            notifyStatus = null
+        }
+    }
+
+    val toggleNotifications: (Boolean) -> Unit = { checked ->
+        if (checked) {
+            notifyStatus = null
+            notifyPermissionDenied = false
+            val needsPermission = Build.VERSION.SDK_INT >= 33 && !ChapterNotifier.hasPostNotificationsPermission(context)
+            if (needsPermission) {
+                runCatching {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }.onFailure {
+                    notificationsEnabled = false
+                    notifyPermissionDenied = true
+                }
+            } else {
+                enableNotifications()
+            }
+        } else {
+            runCatching { ChapterCheckScheduler.disable(context, prefs) }
+            notificationsEnabled = false
+            notifyPermissionDenied = false
+            notifyStatus = null
+        }
+    }
+
+    val openSystemNotificationSettings: () -> Unit = {
+        runCatching {
+            val intent = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }
+        notificationsAllowed = ChapterNotifier.areNotificationsEnabled(context)
+    }
+
+    // Refresh permission / last-check state when the user returns from system settings or the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsAllowed = ChapterNotifier.areNotificationsEnabled(context)
+                notifyLastCheck = NotificationPrefs.lastCheckAt(prefs)
+                notificationsEnabled = NotificationPrefs.isEnabled(prefs)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val runUpdateCheck: () -> Unit = {
         updateScope.launch {
@@ -418,6 +545,273 @@ fun SettingsScreen(vm: AppViewModel) {
             }
         }
 
+        // ------------------------------------------- Notifications (new chapters)
+        item(key = "settings_notifications") {
+            SettingsSection(title = "Уведомления", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                SettingSwitchRow(
+                    icon = Icons.Rounded.Notifications,
+                    tint = Ml.Amber,
+                    title = "Уведомлять о новых главах",
+                    subtitle = if (notificationsEnabled) {
+                        "Включено: проверяю новые главы вашей библиотеки в фоне"
+                    } else {
+                        "Выключено: уведомления о новых главах не приходят"
+                    },
+                    checked = notificationsEnabled,
+                    onCheckedChange = toggleNotifications,
+                )
+                val permissionMissing = Build.VERSION.SDK_INT >= 33 && !ChapterNotifier.hasPostNotificationsPermission(context)
+                if (notifyPermissionDenied || (notificationsEnabled && (permissionMissing || !notificationsAllowed))) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = Ml.Amber,
+                            modifier = Modifier.padding(top = 1.dp).size(17.dp),
+                        )
+                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                            Text(
+                                text = "Разрешите уведомления в настройках Android",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ml.AmberSoft,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Системные настройки приложения → Уведомления → «Новые главы».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                            TextButton(
+                                onClick = openSystemNotificationSettings,
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp),
+                            ) {
+                                Text("Открыть настройки уведомлений", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = "Проверяет главы вашей библиотеки в фоне (интервал 6–24 ч). Для 18+ тайтлов уведомления всегда без названия и обложки.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+                )
+                if (notificationsEnabled) {
+                    SettingsDivider()
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Интервал проверки",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        ChipFlow {
+                            NOTIFICATION_INTERVAL_OPTIONS.forEach { hours ->
+                                val selected = notifyInterval == hours
+                                Pill(
+                                    text = "$hours ч",
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                    borderColor = if (selected) null else MaterialTheme.colorScheme.outlineVariant,
+                                    leadingIcon = if (selected) Icons.Rounded.CheckCircle else null,
+                                    onClick = {
+                                        NotificationPrefs.setIntervalHours(prefs, hours)
+                                        notifyInterval = NotificationPrefs.intervalHours(prefs)
+                                        runCatching { ChapterCheckScheduler.schedule(context, prefs) }
+                                        notifyStatus = "Интервал проверки: $notifyInterval ч"
+                                    },
+                                    textStyle = MaterialTheme.typography.labelLarge,
+                                    isSelected = selected,
+                                )
+                            }
+                        }
+                    }
+                    SettingsDivider()
+                    SettingSwitchRow(
+                        icon = Icons.Rounded.Schedule,
+                        tint = Ml.Lavender,
+                        title = "Тихие часы",
+                        subtitle = "Ночью фоновая проверка не запускается",
+                        checked = quietHoursEnabled,
+                        onCheckedChange = { checked ->
+                            NotificationPrefs.setQuietEnabled(prefs, checked)
+                            quietHoursEnabled = NotificationPrefs.quietEnabled(prefs)
+                        },
+                    )
+                    if (quietHoursEnabled) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                QuietHourDropdown(
+                                    label = "Начало",
+                                    hour = quietStartHour,
+                                    onSelect = { hour ->
+                                        NotificationPrefs.setQuietStartHour(prefs, hour)
+                                        quietStartHour = NotificationPrefs.quietStartHour(prefs)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                QuietHourDropdown(
+                                    label = "Конец",
+                                    hour = quietEndHour,
+                                    onSelect = { hour ->
+                                        NotificationPrefs.setQuietEndHour(prefs, hour)
+                                        quietEndHour = NotificationPrefs.quietEndHour(prefs)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text(
+                                text = "В тихие часы фоновая проверка пропускается, «Проверить сейчас» работает.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    SettingsDivider()
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Последняя проверка: ${formatNotificationLastCheck(notifyLastCheck)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val result = runCatching { ChapterCheckScheduler.runNow(context) }
+                                    notifyLastCheck = NotificationPrefs.lastCheckAt(prefs)
+                                    notifyStatus = if (result.isSuccess) {
+                                        "Проверка запущена — новые главы появятся в «Обновлениях»"
+                                    } else {
+                                        "Не удалось запустить проверку"
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Проверить сейчас", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        val status = notifyStatus
+                        if (status != null) {
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ml.Mint,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------- Privacy (incognito)
+        item(key = "settings_privacy") {
+            SettingsSection(title = "Приватность", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                SettingSwitchRow(
+                    icon = Icons.Rounded.VisibilityOff,
+                    tint = Ml.Lavender,
+                    title = "Режим инкогнито",
+                    subtitle = if (incognito) {
+                        "Включён: история, прогресс, библиотека, поиски и ИИ-история не сохраняются"
+                    } else {
+                        "Временный приватный режим без сохранения истории и прогресса"
+                    },
+                    checked = incognito,
+                    onCheckedChange = { checked -> if (checked) vm.enterIncognito() else vm.exitIncognito() },
+                )
+                SettingsDivider()
+                SettingSwitchRow(
+                    icon = Icons.Rounded.Visibility,
+                    tint = Ml.Lavender,
+                    title = "Размывать обложки в инкогнито",
+                    subtitle = "Обложки тайтлов размываются, пока включён инкогнито.",
+                    checked = blurCovers,
+                    onCheckedChange = vm::setIncognitoBlurCovers,
+                )
+                SettingsDivider()
+                SettingSwitchRow(
+                    icon = Icons.Rounded.Key,
+                    tint = Ml.Amber,
+                    title = "Запрашивать PIN при возврате",
+                    subtitle = if (hasPin) {
+                        "После сворачивания приложения потребуется PIN из 4 цифр."
+                    } else {
+                        "Сначала установите PIN из 4 цифр."
+                    },
+                    checked = requirePin && hasPin,
+                    onCheckedChange = { checked ->
+                        if (checked) {
+                            if (hasPin) {
+                                vm.setIncognitoRequirePin(true)
+                            } else {
+                                pinDialogNeedsRequire = true
+                                pinDialogOpen = true
+                            }
+                        } else {
+                            vm.setIncognitoRequirePin(false)
+                        }
+                    },
+                )
+                if (hasPin) {
+                    SettingsDivider()
+                    SettingActionRow(
+                        icon = Icons.Rounded.Key,
+                        tint = Ml.Lavender,
+                        title = "Изменить PIN",
+                        subtitle = "Новый PIN из 4 цифр",
+                        actionLabel = "Изменить",
+                        actionEnabled = true,
+                        onAction = {
+                            pinDialogNeedsRequire = false
+                            pinDialogOpen = true
+                        },
+                    )
+                    SettingsDivider()
+                    SettingActionRow(
+                        icon = Icons.Rounded.Key,
+                        tint = Ml.Rose,
+                        title = "Убрать PIN",
+                        subtitle = "PIN и запрос PIN при возврате будут отключены",
+                        actionLabel = "Убрать",
+                        actionEnabled = true,
+                        onAction = { confirmRemovePin = true },
+                    )
+                }
+                SettingsDivider()
+                Text(
+                    text = "Инкогнито не сохраняет историю, прогресс, библиотеку, поиски и ИИ-историю; " +
+                        "скриншоты блокируются (FLAG_SECURE). 18+ настройки не меняются.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+        }
+
         // ---------------------------------------------------------- Search
         item(key = "settings_search") {
             SettingsSection(title = "Поиск", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
@@ -589,6 +983,14 @@ fun SettingsScreen(vm: AppViewModel) {
         // ------------------------------------------------------------ Data
         item(key = "settings_data") {
             SettingsSection(title = "Данные", modifier = Modifier.padding(horizontal = 20.dp).padding(top = 14.dp)) {
+                SettingNavRow(
+                    icon = Icons.Rounded.QueryStats,
+                    tint = Ml.Mint,
+                    title = "Статистика чтения",
+                    subtitle = "Прочитанные главы, топ жанров и источников",
+                    onClick = vm::openStats,
+                )
+                SettingsDivider()
                 SettingActionRow(
                     icon = Icons.Rounded.History,
                     tint = Ml.Lavender,
@@ -863,6 +1265,118 @@ fun SettingsScreen(vm: AppViewModel) {
             shape = RoundedCornerShape(28.dp),
         )
     }
+
+    if (pinDialogOpen) {
+        PinSetupDialog(
+            title = if (pinDialogNeedsRequire) "Установить PIN" else "Изменить PIN",
+            onDismiss = {
+                pinDialogOpen = false
+                pinDialogNeedsRequire = false
+            },
+            onConfirm = { pin ->
+                pinDialogOpen = false
+                val enableRequire = pinDialogNeedsRequire
+                pinDialogNeedsRequire = false
+                if (vm.setIncognitoPin(pin).isSuccess && enableRequire) {
+                    vm.setIncognitoRequirePin(true)
+                }
+            },
+        )
+    }
+
+    if (confirmRemovePin) {
+        AlertDialog(
+            onDismissRequest = { confirmRemovePin = false },
+            title = { Text("Убрать PIN?") },
+            text = { Text("PIN будет удалён, а запрос PIN при возврате — отключён.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRemovePin = false
+                        vm.clearIncognitoPin()
+                    }
+                ) {
+                    Text("Убрать", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemovePin = false }) { Text("Отмена") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(28.dp),
+        )
+    }
+}
+
+@Composable
+private fun PinSetupDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var first by remember { mutableStateOf("") }
+    var second by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val digitsOnly: (String) -> String = { raw -> raw.filter { it in '0'..'9' }.take(PrivacyPolicy.PIN_LENGTH) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "PIN из 4 цифр. Он будет запрашиваться при возврате в приложение после сворачивания.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = first,
+                    onValueChange = { first = digitsOnly(it); error = null },
+                    label = { Text("PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = second,
+                    onValueChange = { second = digitsOnly(it); error = null },
+                    label = { Text("Повторите PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val message = error
+                if (message != null) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val validation = when {
+                    !PrivacyPolicy.isValidPin(first) || !PrivacyPolicy.isValidPin(second) -> "PIN должен состоять из 4 цифр"
+                    first != second -> "PIN не совпадает"
+                    else -> null
+                }
+                error = validation
+                if (validation == null) onConfirm(first)
+            }) {
+                Text("Сохранить", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+    )
 }
 
 private sealed interface BackupStatus {
@@ -1102,6 +1616,125 @@ private fun SettingActionRow(
     }
 }
 
+/** Clickable settings row with a trailing chevron (opens another screen, e.g. «Статистика чтения»). */
+@Composable
+private fun SettingNavRow(
+    icon: ImageVector,
+    tint: Color,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SettingIcon(icon, tint)
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+/** «Последняя проверка: …» value: `dd.MM HH:mm` (24h) or «ещё не было» when the check never ran. */
+internal fun formatNotificationLastCheck(timestampMs: Long): String =
+    if (timestampMs <= 0L) {
+        "ещё не было"
+    } else {
+        SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date(timestampMs))
+    }
+
+/** Quiet-hour selector value: 0 -> «00:00», 23 -> «23:00» (invalid values clamped to 0..23). */
+internal fun formatQuietHour(hour: Int): String =
+    String.format(Locale.US, "%02d:00", hour.coerceIn(0, 23))
+
+/** Dropdown choosing a quiet-hours boundary hour (0..23) for the notifications section. */
+@Composable
+private fun QuietHourDropdown(
+    label: String,
+    hour: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(role = Role.Button) { expanded = true }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = formatQuietHour(hour),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = "Выбрать час: $label",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = 280.dp),
+        ) {
+            for (h in 0..23) {
+                DropdownMenuItem(
+                    text = { Text(formatQuietHour(h)) },
+                    onClick = {
+                        expanded = false
+                        onSelect(h)
+                    },
+                    leadingIcon = {
+                        if (h == hour) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Выбрано",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun AboutLine(text: String) {
     Row(
@@ -1140,6 +1773,7 @@ private sealed interface AiCheckUi {
 @Composable
 private fun AiSettingsSection(vm: AppViewModel, saved: AiConfig) {
     val scope = rememberCoroutineScope()
+    val curatorEnabled by vm.aiCuratorEnabled.collectAsStateWithLifecycle()
     var baseUrl by remember { mutableStateOf(saved.baseUrl) }
     var apiKey by remember { mutableStateOf(saved.apiKey) }
     var model by remember { mutableStateOf(saved.model) }
@@ -1423,6 +2057,29 @@ private fun AiSettingsSection(vm: AppViewModel, saved: AiConfig) {
             vm.saveAiConfig(draft().copy(webSearchEnabled = checked))
         },
     )
+    SettingsDivider()
+    // v0.9.0: AI curator opt-in switch. Saved immediately and independently of the AI-config draft above
+    // (the draft «Сохранить» button never touches this flag and this flag never saves unsaved draft fields).
+    SettingSwitchRow(
+        icon = Icons.Rounded.AutoAwesome,
+        tint = Ml.Lavender,
+        title = "ИИ-куратор «Что почитать дальше»",
+        subtitle = "По кнопке в библиотеке подбирает новые произведения по вашей библиотеке (названия уходят в ИИ; кэш 7 дней; в инкогнито недоступно)",
+        checked = curatorEnabled,
+        onCheckedChange = { checked -> vm.setAiCuratorEnabled(checked) },
+    )
+    if (curatorEnabled) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(onClick = { vm.clearCurator() }) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Очистить кэш куратора", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
     SettingsDivider()
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),

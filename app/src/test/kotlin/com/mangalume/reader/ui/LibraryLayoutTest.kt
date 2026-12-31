@@ -200,4 +200,46 @@ class LibraryLayoutTest {
         assertNull(historySortPillText(HistorySort.DEFAULT))
         assertEquals(alpha, historySortPillText(HistorySort.ALPHABETICAL))
     }
+
+    // ------------------------------------------------------------ AI curator card
+
+    @Test
+    fun curatorCardShownForEnabledNonEmptyUnnarrowedLibrary() {
+        assertTrue(
+            shouldShowCuratorCard(
+                enabled = true,
+                libraryCount = 12,
+                query = "",
+                shelfSelected = false,
+                quickFilter = LibraryFilter.ALL,
+                languageFilterActive = false,
+            )
+        )
+        // Whitespace-only query is not a narrowing (same spirit as the continue hero).
+        assertTrue(
+            shouldShowCuratorCard(
+                enabled = true,
+                libraryCount = 1,
+                query = "   ",
+                shelfSelected = false,
+                quickFilter = LibraryFilter.ALL,
+                languageFilterActive = false,
+            )
+        )
+    }
+
+    @Test
+    fun curatorCardHiddenWhenDisabledOrLibraryEmpty() {
+        assertFalse(shouldShowCuratorCard(false, 12, "", false, LibraryFilter.ALL, false))
+        assertFalse(shouldShowCuratorCard(true, 0, "", false, LibraryFilter.ALL, false))
+    }
+
+    @Test
+    fun curatorCardHiddenWhileAnyNarrowingIsActive() {
+        assertFalse(shouldShowCuratorCard(true, 12, "бер", shelfSelected = false, quickFilter = LibraryFilter.ALL, languageFilterActive = false))
+        assertFalse(shouldShowCuratorCard(true, 12, "", shelfSelected = true, quickFilter = LibraryFilter.ALL, languageFilterActive = false))
+        assertFalse(shouldShowCuratorCard(true, 12, "", shelfSelected = false, quickFilter = LibraryFilter.DOWNLOADED, languageFilterActive = false))
+        assertFalse(shouldShowCuratorCard(true, 12, "", shelfSelected = false, quickFilter = LibraryFilter.NEW_CHAPTERS, languageFilterActive = false))
+        assertFalse(shouldShowCuratorCard(true, 12, "", shelfSelected = false, quickFilter = LibraryFilter.ALL, languageFilterActive = true))
+    }
 }

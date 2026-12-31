@@ -1,5 +1,6 @@
 package com.mangalume.reader.ui
 
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -15,12 +16,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -43,11 +46,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,11 +64,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.MainTab
 import com.mangalume.reader.Screen
+import com.mangalume.reader.privacy.PrivacyPolicy
+import com.mangalume.reader.ui.components.IncognitoBanner
 import com.mangalume.reader.ui.components.LocalAppImageLoader
+import com.mangalume.reader.ui.components.LocalCoverBlur
+import com.mangalume.reader.ui.components.PrivacyLockScreen
 import com.mangalume.reader.ui.screens.AiSearchScreen
 import com.mangalume.reader.ui.screens.DownloadsScreen
 import com.mangalume.reader.ui.screens.LibraryScreen
@@ -70,6 +85,7 @@ import com.mangalume.reader.ui.screens.ReaderScreen
 import com.mangalume.reader.ui.screens.SearchScreen
 import com.mangalume.reader.ui.screens.SettingsScreen
 import com.mangalume.reader.ui.screens.SourcesScreen
+import com.mangalume.reader.ui.screens.StatsScreen
 import com.mangalume.reader.ui.screens.TitleScreen
 import com.mangalume.reader.ui.screens.UpdatesScreen
 import kotlinx.coroutines.launch
@@ -95,16 +111,54 @@ private fun screenKey(screen: Screen): String = when (screen) {
     Screen.Sources -> "sources"
     Screen.Settings -> "settings"
     Screen.AiSearch -> "ai_search"
+    Screen.Stats -> "stats"
 }
 
 @Composable
 fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
     val onboardingDone by vm.onboardingDone.collectAsStateWithLifecycle()
     val stack by vm.backStack.collectAsStateWithLifecycle()
+    val incognito by vm.incognito.collectAsStateWithLifecycle()
+    val blurCovers by vm.privacyBlurCovers.collectAsStateWithLifecycle()
+    val requirePin by vm.privacyRequirePin.collectAsStateWithLifecycle()
+    val hasPin by vm.privacyHasPin.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val stateHolder = rememberSaveableStateHolder()
     val current = stack.lastOrNull() ?: Screen.Tab(MainTab.LIBRARY)
+
+    // ------------------------------------------------------------ PIN lock (on return)
+    // Locks only after the app actually went to background (ON_STOP) with "require PIN" enabled and a PIN
+    // stored, so enabling the setting in Settings never locks the user out immediately.
+    var locked by rememberSaveable { mutableStateOf(false) }
+    val lockVisible = locked && PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, requirePin, hasPin) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP &&
+                PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)
+            ) {
+                // Hide the recents preview right away, before the next recomposition applies FLAG_SECURE.
+                runCatching { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+                locked = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(requirePin, hasPin) {
+        if (!PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)) locked = false
+    }
+    // FLAG_SECURE blocks screenshots and the recents preview while incognito is active or the lock is shown.
+    val secureWindow = PrivacyPolicy.shouldBlockScreenshots(incognito, lockVisible)
+    DisposableEffect(secureWindow) {
+        if (secureWindow) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -127,7 +181,7 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
     BackHandler(
         enabled = onboardingDone && (
             current is Screen.Title || current is Screen.Sources ||
-                current is Screen.Settings || current is Screen.AiSearch
+                current is Screen.Settings || current is Screen.AiSearch || current is Screen.Stats
             )
     ) {
         vm.back()
@@ -136,13 +190,30 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
         if (stack.size > 1) vm.back() else vm.selectTab(MainTab.LIBRARY)
     }
 
-    CompositionLocalProvider(LocalAppImageLoader provides vm.container.imageLoader) {
+    CompositionLocalProvider(
+        LocalAppImageLoader provides vm.container.imageLoader,
+        LocalCoverBlur provides PrivacyPolicy.shouldBlurCovers(incognito, blurCovers),
+    ) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-            AnimatedContent(
-                targetState = onboardingDone,
-                transitionSpec = { fadeIn(tween(320)) togetherWith fadeOut(tween(180)) },
-                label = "rootOnboarding",
-            ) { done ->
+            Column(Modifier.fillMaxSize()) {
+                if (incognito) {
+                    IncognitoBanner(onExit = vm::exitIncognito)
+                }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        // The banner already covers the status bar area, so inner screens must not pad for it again.
+                        .then(
+                            if (incognito) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier
+                        )
+                ) {
+                    AnimatedContent(
+                        targetState = onboardingDone,
+                        modifier = Modifier.fillMaxSize(),
+                        transitionSpec = { fadeIn(tween(320)) togetherWith fadeOut(tween(180)) },
+                        label = "rootOnboarding",
+                    ) { done ->
                 if (!done) {
                     OnboardingScreen(
                         onStart = { adult ->
@@ -166,6 +237,7 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
                                 Screen.Sources -> SourcesScreen(vm)
                                 Screen.Settings -> SettingsScreen(vm)
                                 Screen.AiSearch -> AiSearchScreen(vm)
+                                Screen.Stats -> StatsScreen(vm)
                                 Screen.Reader -> Unit
                             }
                         }
@@ -173,25 +245,41 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
                 }
             }
 
-            if (onboardingDone) {
-                val bottomPad = if (current is Screen.Tab) 104.dp else 24.dp
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = bottomPad),
-                ) { data ->
-                    Snackbar(
-                        snackbarData = data,
-                        shape = RoundedCornerShape(18.dp),
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        actionColor = MaterialTheme.colorScheme.primary,
-                        dismissActionContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (onboardingDone) {
+                        val bottomPad = if (current is Screen.Tab) 104.dp else 24.dp
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = bottomPad),
+                        ) { data ->
+                            Snackbar(
+                                snackbarData = data,
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                actionColor = MaterialTheme.colorScheme.primary,
+                                dismissActionContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
+            }
+
+            if (lockVisible) {
+                PrivacyLockScreen(
+                    onVerify = { pin ->
+                        if (vm.verifyIncognitoPin(pin)) {
+                            locked = false
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    modifier = Modifier.zIndex(10f),
+                )
             }
         }
     }

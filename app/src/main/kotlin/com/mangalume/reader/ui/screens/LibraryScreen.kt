@@ -35,24 +35,31 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -85,6 +92,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.DownloadStatus
 import com.mangalume.reader.MainTab
+import com.mangalume.reader.ai.AiCurator
+import com.mangalume.reader.ai.CuratorPick
 import com.mangalume.reader.data.CategoryDto
 import com.mangalume.reader.data.HistoryEntryDto
 import com.mangalume.reader.data.TagInfo
@@ -121,6 +130,7 @@ import com.mangalume.reader.ui.libraryControlStrip
 import com.mangalume.reader.ui.libraryHeaderSubtitle
 import com.mangalume.reader.ui.librarySortPillText
 import com.mangalume.reader.ui.shouldShowContinueHero
+import com.mangalume.reader.ui.shouldShowCuratorCard
 import com.mangalume.reader.ui.theme.Ml
 import com.mangalume.reader.ui.toggleLibraryFilter
 
@@ -146,6 +156,11 @@ fun LibraryScreen(vm: AppViewModel) {
     val updatesState by vm.updates.collectAsStateWithLifecycle()
     val categories by vm.categories.collectAsStateWithLifecycle()
     val categoryAssignments by vm.categoryAssignments.collectAsStateWithLifecycle()
+    // v0.9.0 AI curator «Что почитать дальше» (opt-in; the card is hidden while disabled).
+    val aiCuratorEnabled by vm.aiCuratorEnabled.collectAsStateWithLifecycle()
+    val curatorPicks by vm.curatorPicks.collectAsStateWithLifecycle()
+    val curatorLoading by vm.curatorLoading.collectAsStateWithLifecycle()
+    val curatorError by vm.curatorError.collectAsStateWithLifecycle()
     // sourcesState.sources is a key: when the source list finishes loading, adult-source filtering must
     // re-evaluate instead of staying frozen with the initial empty source map.
     val adultLibrary = remember(rawLibrary, adult, sourcesState.sources) {
@@ -225,6 +240,8 @@ fun LibraryScreen(vm: AppViewModel) {
     var libraryFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
     var librarySort by rememberSaveable { mutableStateOf(LibrarySort.DEFAULT) }
     var historySort by rememberSaveable { mutableStateOf(HistorySort.DEFAULT) }
+    // Collapsed by default to keep the compact Library layout; expands when the user taps «Подобрать»/«Повторить».
+    var curatorExpanded by rememberSaveable { mutableStateOf(false) }
 
     // «Скачано»: title keys with at least one finished chapter download (DownloadManager state).
     val downloadedKeys = remember(downloads) {
@@ -289,6 +306,20 @@ fun LibraryScreen(vm: AppViewModel) {
         sort = activeLibrarySort,
         languageFiltered = languageFilter != null,
     )
+    // Slim AI-curator row: «Мои тайтлы» tab only, enabled + non-empty library + no narrowing active.
+    val showCuratorCard = subTab == 0 && shouldShowCuratorCard(
+        enabled = aiCuratorEnabled,
+        libraryCount = visibleLibrary.size,
+        query = query,
+        shelfSelected = activeCategoryId != null,
+        quickFilter = activeFilter,
+        languageFilterActive = languageFilter != null,
+    )
+    // Explicit user action: expand the card and call the LLM (loadCurator(force = true)).
+    val refreshCurator: () -> Unit = {
+        curatorExpanded = true
+        vm.loadCurator(force = true)
+    }
     val controlStrip = libraryControlStrip(
         categories = if (subTab == 0) categories else emptyList(),
         shelfCounts = shelfCounts,
@@ -370,6 +401,14 @@ fun LibraryScreen(vm: AppViewModel) {
                     library = visibleLibrary,
                     latestHistory = history.firstOrNull(),
                     showContinueHero = showContinueHero,
+                    showCurator = showCuratorCard,
+                    curatorExpanded = curatorExpanded,
+                    curatorPicks = curatorPicks,
+                    curatorLoading = curatorLoading,
+                    curatorError = curatorError,
+                    onCuratorToggle = { curatorExpanded = !curatorExpanded },
+                    onCuratorRefresh = refreshCurator,
+                    onCuratorOpen = { pick -> vm.openTitle(pick.title, MainTab.LIBRARY) },
                     aliasIndex = aliasIndex,
                     loading = loading,
                     error = error,
@@ -440,6 +479,14 @@ private fun LibraryGrid(
     library: List<TitleDto>,
     latestHistory: HistoryEntryDto?,
     showContinueHero: Boolean,
+    showCurator: Boolean,
+    curatorExpanded: Boolean,
+    curatorPicks: List<CuratorPick>,
+    curatorLoading: Boolean,
+    curatorError: String?,
+    onCuratorToggle: () -> Unit,
+    onCuratorRefresh: () -> Unit,
+    onCuratorOpen: (CuratorPick) -> Unit,
     aliasIndex: Map<String, TagInfo>,
     loading: Boolean,
     error: String?,
@@ -471,6 +518,20 @@ private fun LibraryGrid(
         if (showContinueHero && latestHistory != null) {
             item(key = "continue_hero", span = { GridItemSpan(maxLineSpan) }) {
                 ContinueCard(entry = latestHistory, onClick = { onContinue(latestHistory) })
+            }
+        }
+        // Slim AI-curator row: one compact line while collapsed; expands in place to up to 5 pick rows.
+        if (showCurator) {
+            item(key = "curator", span = { GridItemSpan(maxLineSpan) }, contentType = "curator") {
+                CuratorCard(
+                    expanded = curatorExpanded,
+                    picks = curatorPicks,
+                    loading = curatorLoading,
+                    error = curatorError,
+                    onToggle = onCuratorToggle,
+                    onRefresh = onCuratorRefresh,
+                    onOpen = onCuratorOpen,
+                )
             }
         }
         if (error != null && library.isEmpty()) {
@@ -803,6 +864,233 @@ private fun SortMenuPill(
                 )
             }
         }
+    }
+}
+
+/**
+ * v0.9.0 compact AI-curator card «Что почитать дальше?». Collapsed it is one slim row (~48–56dp):
+ * ✨ icon + title + a state-dependent trailing action:
+ *  - no picks (and no error): «Подобрать» → explicit LLM refresh + expand;
+ *  - loading: small spinner + «Подбираю…»;
+ *  - error with no picks: short error line + «Повторить»;
+ *  - picks available: «Обновить» text button + expand/collapse chevron (header row toggles expansion).
+ * Expanded it lists up to [AiCurator.MAX_PICKS] slim pick rows (cover, title, «почему вам»); tapping a pick
+ * opens the title. Covers use [CoverImage], so incognito blur applies automatically.
+ */
+@Composable
+private fun CuratorCard(
+    expanded: Boolean,
+    picks: List<CuratorPick>,
+    loading: Boolean,
+    error: String?,
+    onToggle: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpen: (CuratorPick) -> Unit,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    val canExpand = picks.isNotEmpty() || error != null || loading
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Ml.Lavender.copy(alpha = 0.24f), shape),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .then(
+                        if (canExpand) {
+                            Modifier.clickable(
+                                onClickLabel = if (expanded) "Свернуть подборку" else "Развернуть подборку",
+                                role = Role.Button,
+                                onClick = onToggle,
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Ml.Lavender.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = Ml.Lavender,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "Что почитать дальше?",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (error != null && picks.isEmpty() && !loading) {
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (error == AiCurator.EMPTY_HINT) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                Ml.AmberSoft
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 1.dp),
+                        )
+                    }
+                }
+                when {
+                    loading -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            color = Ml.Lavender,
+                            strokeWidth = 2.dp,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        )
+                        Text(
+                            text = "Подбираю…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                    picks.isEmpty() -> FilledTonalButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.height(36.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = if (error != null) "Повторить" else "Подобрать",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                    else -> {
+                        TextButton(
+                            onClick = onRefresh,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Обновить", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (expanded) "Свернуть подборку" else "Развернуть подборку",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            }
+            if (expanded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                when {
+                    loading && picks.isEmpty() -> Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Ml.Lavender,
+                            strokeWidth = 2.dp,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        )
+                        Text(
+                            text = "Подбираю идеи по вашей библиотеке…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    picks.isEmpty() -> Text(
+                        text = error ?: AiCurator.EMPTY_HINT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    )
+                    else -> Column(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 8.dp)) {
+                        picks.take(AiCurator.MAX_PICKS).forEach { pick ->
+                            CuratorPickRow(pick = pick, onClick = { onOpen(pick) })
+                        }
+                        if (error != null) {
+                            Text(
+                                text = error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (error == AiCurator.EMPTY_HINT) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    Ml.AmberSoft
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CuratorPickRow(pick: CuratorPick, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClickLabel = "Открыть", role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CoverImage(
+            url = pick.title.thumbCoverUrl(),
+            title = pick.title.title,
+            modifier = Modifier.width(34.dp).height(46.dp),
+            shape = RoundedCornerShape(10.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = pick.title.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (pick.why.isNotBlank()) {
+                Text(
+                    text = pick.why,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

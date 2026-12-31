@@ -9,6 +9,7 @@ import coil3.disk.directory
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.mangalume.reader.ai.AiCurator
 import com.mangalume.reader.ai.AiSearchController
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
@@ -61,6 +62,19 @@ class AppContainer(app: Application) {
     val searchCoordinator: SearchCoordinator
     /** Agent-style AI search (intent plan → catalog/live/web → LLM synthesis), owned by the app scope. */
     val aiSearch: AiSearchController
+
+    /**
+     * v0.9.0: AI curator «Что почитать дальше» — personalized picks from the library/history/shelves,
+     * validated against the local catalog and cached for up to 7 days (`ai_curator_v1`).
+     * Reads the live AI config through [aiSearch] so saved settings apply without rebuilding the curator.
+     */
+    val aiCurator: AiCurator by lazy {
+        AiCurator(
+            core = core,
+            prefs = prefs,
+            configProvider = { aiSearch.config.value },
+        )
+    }
 
     init {
         val pair: Pair<SourcesFacade, String?> = try {

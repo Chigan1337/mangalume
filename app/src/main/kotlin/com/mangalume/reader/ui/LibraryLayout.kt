@@ -190,3 +190,23 @@ internal fun librarySortPillText(sort: LibrarySort): String? =
 /** Text inside the compact sort pill on «История»; null keeps it icon-only for the default order. */
 internal fun historySortPillText(sort: HistorySort): String? =
     if (sort == HistorySort.DEFAULT) null else historySortLabel(sort)
+
+/**
+ * Whether the slim «Что почитать дальше?» AI-curator row should sit in the «Мои тайтлы» grid.
+ * Shown only when the curator is enabled (opt-in), the library has titles and no narrowing is active
+ * (search query, selected shelf, quick filter, language filter) so the compact Library top area and the
+ * first row of covers stay untouched while searching/filtering or on the «История» tab (handled by caller).
+ */
+internal fun shouldShowCuratorCard(
+    enabled: Boolean,
+    libraryCount: Int,
+    query: String,
+    shelfSelected: Boolean,
+    quickFilter: LibraryFilter,
+    languageFilterActive: Boolean,
+): Boolean = enabled &&
+    libraryCount > 0 &&
+    query.isBlank() &&
+    !shelfSelected &&
+    quickFilter == LibraryFilter.ALL &&
+    !languageFilterActive

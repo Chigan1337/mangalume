@@ -1,5 +1,8 @@
 package com.mangalume.reader.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
@@ -68,6 +72,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,7 +92,6 @@ import com.mangalume.reader.data.contentTypeLabel
 import com.mangalume.reader.data.formatChapterNumber
 import com.mangalume.reader.data.formatDate
 import com.mangalume.reader.data.friendlyMessage
-import com.mangalume.reader.data.resolvedTagLabels
 import com.mangalume.reader.data.sourceLabel
 import com.mangalume.reader.data.stateLabel
 import com.mangalume.reader.data.thumbCoverUrl
@@ -105,9 +109,10 @@ import com.mangalume.reader.ui.components.CoverImage
 import com.mangalume.reader.ui.components.ErrorCard
 import com.mangalume.reader.ui.components.LoadingShimmer
 import com.mangalume.reader.ui.components.Pill
+import com.mangalume.reader.titleGenreChips
+import com.mangalume.reader.titleShareText
 import com.mangalume.reader.ui.components.RatingBadge
 import com.mangalume.reader.ui.theme.Ml
-import com.mangalume.reader.ui.visibleTitleTags
 
 @Composable
 fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
@@ -118,6 +123,8 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     val downloads by vm.downloadsState.collectAsStateWithLifecycle()
     val categories by vm.categories.collectAsStateWithLifecycle()
     val categoryAssignments by vm.categoryAssignments.collectAsStateWithLifecycle()
+    val adult by vm.adultEnabled.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     val ui: TitleUiState = if (state.key == title.key) state else TitleUiState(key = title.key, title = title)
     val current = ui.title ?: title
@@ -128,9 +135,11 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     val inLibrary = library.any { it.key == title.key }
     val historyEntry = history.firstOrNull { it.title.key == title.key }
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
-    // Hide parser placeholders such as "Unknown" / "null" / "#" — they must never render as genre chips.
-    val resolvedTags = remember(current.key, current.tags, aliasIndex) {
-        visibleTitleTags(current.resolvedTagLabels(aliasIndex))
+    // Genre chips: canonical labels, junk placeholders such as "Unknown"/"null"/"#" hidden. A chip is
+    // clickable (opens Search filtered by that canonical tag) only when the tag resolves to a dictionary id
+    // and it is not adult-only while 18+ is off; unknown/unresolved tags stay non-clickable.
+    val resolvedGenres = remember(current.key, current.tags, aliasIndex, adult) {
+        titleGenreChips(current, aliasIndex, adult)
     }
     var descExpanded by rememberSaveable(title.key) { mutableStateOf(false) }
     var newestFirst by rememberSaveable(title.key) { mutableStateOf(true) }
@@ -270,6 +279,15 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                     containerColor = Color(0xB30B0A12),
                     tint = Color.White,
                     modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 14.dp, top = 10.dp),
+                )
+                // v0.9.0: share the title (public link → source link → source name).
+                CircleIconButton(
+                    icon = Icons.Rounded.Share,
+                    contentDescription = "Поделиться",
+                    onClick = { shareTitle(context, current) },
+                    containerColor = Color(0xB30B0A12),
+                    tint = Color.White,
+                    modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(end = 14.dp, top = 10.dp),
                 )
             }
         }
@@ -478,7 +496,7 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 12.dp)) {
                 Text("Жанры и темы", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
                 Spacer(Modifier.height(8.dp))
-                if (resolvedTags.isEmpty()) {
+                if (resolvedGenres.isEmpty()) {
                     Text(
                         text = "Жанры не указаны",
                         style = MaterialTheme.typography.bodySmall,
@@ -486,13 +504,29 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                     )
                 } else {
                     ChipFlow {
-                        resolvedTags.forEach { label ->
-                            Pill(
-                                text = label,
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                textStyle = MaterialTheme.typography.labelMedium,
-                            )
+                        resolvedGenres.forEach { genre ->
+                            val tagId = genre.tagId
+                            if (tagId != null) {
+                                // Clickable genre: opens Search filtered to this canonical tag.
+                                Pill(
+                                    text = genre.label,
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.primary,
+                                    borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                    textStyle = MaterialTheme.typography.labelMedium,
+                                    onClick = { vm.searchByTag(tagId) },
+                                )
+                            } else {
+                                // Unknown canonical id or adult-only tag while 18+ is off: disabled look, no action.
+                                Pill(
+                                    text = genre.label,
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textStyle = MaterialTheme.typography.labelMedium,
+                                )
+                            }
                         }
                     }
                 }
@@ -1135,5 +1169,23 @@ private fun ChapterRow(
                 )
             }
         }
+    }
+}
+
+/**
+ * Opens the system share sheet with [titleShareText] (`"<title> — <publicUrl | url | sourceName>"`).
+ * Never throws: a missing share target or non-Activity context is swallowed and the user stays on the screen.
+ */
+private fun shareTitle(context: Context, title: TitleDto) {
+    val text = titleShareText(title)
+    if (text.isBlank()) return
+    runCatching {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        val chooser = Intent.createChooser(send, "Поделиться тайтлом")
+        if (context !is Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(chooser)
     }
 }

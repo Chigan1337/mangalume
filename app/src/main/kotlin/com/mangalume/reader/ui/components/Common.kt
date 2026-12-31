@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,7 +56,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -102,6 +105,13 @@ val LocalAppImageLoader = staticCompositionLocalOf<ImageLoader> {
     error("LocalAppImageLoader was not provided")
 }
 
+/**
+ * Incognito cover blur switch, provided by AppRoot (`incognito && blurCovers`). When true every
+ * [CoverImage] blurs its artwork so covers stay unrecognisable in incognito mode; the rest of the UI
+ * (titles, buttons, pages) is never blurred.
+ */
+val LocalCoverBlur = compositionLocalOf { false }
+
 // ---------------------------------------------------------------------------
 // Covers, avatars, badges
 // ---------------------------------------------------------------------------
@@ -119,9 +129,19 @@ fun CoverImage(
     val colors = remember(title) { Ml.gradientFor(title.ifBlank { "?" }) }
     var failed by remember(url) { mutableStateOf(false) }
     val cleanUrl = url?.takeIf { it.isNotBlank() }
+    val blurCover = LocalCoverBlur.current
 
     Box(
-        modifier = modifier.clip(shape).background(Brush.linearGradient(colors)),
+        modifier = modifier
+            .clip(shape)
+            .background(Brush.linearGradient(colors))
+            .then(
+                if (blurCover) {
+                    Modifier.blur(14.dp, BlurredEdgeTreatment.Unbounded)
+                } else {
+                    Modifier
+                }
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Box(

@@ -119,6 +119,7 @@ import com.mangalume.reader.data.summary
 import com.mangalume.reader.enabledVisible
 import com.mangalume.reader.languageLabel
 import com.mangalume.reader.pinnedVisible
+import com.mangalume.reader.privacy.PrivacyPolicy
 import com.mangalume.reader.ui.components.ChipFlow
 import com.mangalume.reader.ui.components.CircleIconButton
 import com.mangalume.reader.ui.components.MlTopHeader
@@ -144,6 +145,7 @@ fun SearchScreen(vm: AppViewModel) {
     val saved by vm.savedSearches.collectAsStateWithLifecycle()
     val srcState by vm.sourcesState.collectAsStateWithLifecycle()
     val adult by vm.adultEnabled.collectAsStateWithLifecycle()
+    val incognito by vm.incognito.collectAsStateWithLifecycle()
     val catalog by vm.catalogIndexState.collectAsStateWithLifecycle()
     val searchRatings by vm.searchRatings.collectAsStateWithLifecycle()
 
@@ -166,7 +168,7 @@ fun SearchScreen(vm: AppViewModel) {
 
     // Every search triggered from the UI records its (non-blank) query in "Мои поиски".
     val applyFilters: (FilterDto) -> Unit = { next ->
-        recentSearches = recordRecentSearch(prefs, query)
+        recentSearches = recordRecentSearch(prefs, query, incognito)
         vm.applySearchFilter(next)
     }
 
@@ -240,7 +242,7 @@ fun SearchScreen(vm: AppViewModel) {
                 onQueryChange = { vm.searchQuery.value = it },
                 onSubmit = {
                     focusManager.clearFocus()
-                    recentSearches = recordRecentSearch(prefs, query)
+                    recentSearches = recordRecentSearch(prefs, query, incognito)
                     vm.submitSearch()
                 },
                 onClear = {
@@ -354,7 +356,7 @@ fun SearchScreen(vm: AppViewModel) {
                 borderColor = if (scope == SearchScope.PINNED) null else MaterialTheme.colorScheme.outlineVariant,
                 leadingIcon = if (scope == SearchScope.PINNED) Icons.Rounded.Check else null,
                 onClick = {
-                    recentSearches = recordRecentSearch(prefs, query)
+                    recentSearches = recordRecentSearch(prefs, query, incognito)
                     vm.setSearchScope(SearchScope.PINNED)
                 },
                 textStyle = MaterialTheme.typography.labelMedium,
@@ -367,7 +369,7 @@ fun SearchScreen(vm: AppViewModel) {
                 borderColor = if (scope == SearchScope.ALL) null else MaterialTheme.colorScheme.outlineVariant,
                 leadingIcon = if (scope == SearchScope.ALL) Icons.Rounded.Check else null,
                 onClick = {
-                    recentSearches = recordRecentSearch(prefs, query)
+                    recentSearches = recordRecentSearch(prefs, query, incognito)
                     vm.setSearchScope(SearchScope.ALL)
                 },
                 textStyle = MaterialTheme.typography.labelMedium,
@@ -517,7 +519,7 @@ fun SearchScreen(vm: AppViewModel) {
                                     containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                                     onClick = {
-                                        recentSearches = recordRecentSearch(prefs, query)
+                                        recentSearches = recordRecentSearch(prefs, query, incognito)
                                         vm.toggleQuickFilter(q)
                                     },
                                     textStyle = MaterialTheme.typography.labelLarge,
@@ -575,7 +577,7 @@ fun SearchScreen(vm: AppViewModel) {
                             saved = s,
                             tagLabels = tagLabels,
                             onApply = {
-                                recentSearches = recordRecentSearch(prefs, s.query)
+                                recentSearches = recordRecentSearch(prefs, s.query, incognito)
                                 vm.applySavedSearch(s)
                             },
                             onDelete = { vm.deleteSavedSearch(s.id) },
@@ -592,11 +594,11 @@ fun SearchScreen(vm: AppViewModel) {
                             saved = saved,
                             selectedQuick = { q -> filter.isQuickActive(q) },
                             onQuick = {
-                                recentSearches = recordRecentSearch(prefs, query)
+                                recentSearches = recordRecentSearch(prefs, query, incognito)
                                 vm.toggleQuickFilter(it)
                             },
                             onSaved = {
-                                recentSearches = recordRecentSearch(prefs, it.query)
+                                recentSearches = recordRecentSearch(prefs, it.query, incognito)
                                 vm.applySavedSearch(it)
                             },
                             showAdultOnly = adult,
@@ -690,7 +692,7 @@ fun SearchScreen(vm: AppViewModel) {
                             onBuildCatalog = { vm.refreshCatalogIndex("ru") },
                             onSearchAllVerified = if (state.scope != SearchScope.ALL) {
                                 {
-                                    recentSearches = recordRecentSearch(prefs, query)
+                                    recentSearches = recordRecentSearch(prefs, query, incognito)
                                     if (scope != SearchScope.ALL) {
                                         vm.setSearchScope(SearchScope.ALL)
                                     } else {
@@ -755,7 +757,7 @@ fun SearchScreen(vm: AppViewModel) {
             },
             onApplySaved = { s ->
                 hubOpen = false
-                recentSearches = recordRecentSearch(prefs, s.query)
+                recentSearches = recordRecentSearch(prefs, s.query, incognito)
                 vm.applySavedSearch(s)
             },
             onDeleteSaved = { s -> vm.deleteSavedSearch(s.id) },
@@ -763,16 +765,16 @@ fun SearchScreen(vm: AppViewModel) {
                 hubOpen = false
                 focusManager.clearFocus()
                 vm.searchQuery.value = text
-                recentSearches = recordRecentSearch(prefs, text)
+                recentSearches = recordRecentSearch(prefs, text, incognito)
                 vm.submitSearch()
             },
             onRemoveRecent = { text ->
                 recentSearches = recentSearches.filter { it != text }
-                saveRecentSearches(prefs, recentSearches)
+                saveRecentSearches(prefs, recentSearches, incognito)
             },
             onClearRecent = {
                 recentSearches = emptyList()
-                saveRecentSearches(prefs, emptyList())
+                saveRecentSearches(prefs, emptyList(), incognito)
             },
         )
     }
@@ -2041,19 +2043,23 @@ private fun loadRecentSearches(prefs: SharedPreferences): List<String> {
     return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_RECENT_SEARCHES)
 }
 
-private fun saveRecentSearches(prefs: SharedPreferences, items: List<String>) {
+private fun saveRecentSearches(prefs: SharedPreferences, items: List<String>, incognito: Boolean = false) {
+    // Incognito: never write the "recent_searches" preference key.
+    if (!PrivacyPolicy.shouldPersistSearch(incognito)) return
     runCatching {
         val raw = Json.encodeToString(ListSerializer(String.serializer()), items.take(MAX_RECENT_SEARCHES))
         prefs.edit().putString(KEY_RECENT_SEARCHES, raw).apply()
     }
 }
 
-private fun recordRecentSearch(prefs: SharedPreferences, rawQuery: String): List<String> {
+private fun recordRecentSearch(prefs: SharedPreferences, rawQuery: String, incognito: Boolean = false): List<String> {
     val clean = rawQuery.trim()
     if (clean.isEmpty()) return loadRecentSearches(prefs)
     val current = loadRecentSearches(prefs)
+    // Incognito: query is not remembered and the stored recent list stays untouched.
+    if (!PrivacyPolicy.shouldPersistSearch(incognito)) return current
     val updated = (listOf(clean) + current.filter { !it.equals(clean, ignoreCase = true) })
         .take(MAX_RECENT_SEARCHES)
-    saveRecentSearches(prefs, updated)
+    saveRecentSearches(prefs, updated, incognito)
     return updated
 }

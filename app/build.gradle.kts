@@ -39,8 +39,8 @@ android {
         applicationId = "com.mangalume.reader"
         minSdk = 34
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.8.1"
+        versionCode = 11
+        versionName = "0.9.0"
 
         buildConfigField("String", "AI_API_BASE", gradleString(aiApiBase))
         buildConfigField("String", "AI_API_KEY", gradleString(aiApiKey))
@@ -104,6 +104,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.work.runtime.ktx)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
