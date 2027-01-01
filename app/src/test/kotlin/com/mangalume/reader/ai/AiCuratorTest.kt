@@ -31,10 +31,11 @@ class AiCuratorTest {
         contentRating: String? = null,
         contentType: String? = null,
         tags: List<Pair<String, String>> = emptyList(),
+        sourceId: String = "SRC",
     ): TitleDto = TitleDto(
         key = key,
-        sourceId = "SRC",
-        sourceName = "SRC",
+        sourceId = sourceId,
+        sourceName = sourceId,
         title = name,
         altTitles = alt,
         rating = rating,
@@ -428,6 +429,31 @@ class AiCuratorTest {
         // Defense in depth: an adult pick is never usable while 18+ is off.
         val tainted = cache.copy(picks = listOf(CuratorPick("SRC:a", title("SRC:a", "X", contentRating = "ADULT"), "why")))
         assertFalse(isCuratorCacheUsable(tainted, false, "ru", 1_000_000L))
+    }
+
+    @Test
+    fun adultSourceTitlesAreRejectedInPicksAndCacheWhile18PlusOff() {
+        val adultSource = title("ADULTSRC:1", "Safe-looking", sourceId = "ADULTSRC")
+        val normal = title("SRC:ok", "Normal")
+        val profile = CuratorProfileInput(adultAllowed = false)
+        val candidates = listOf(adultSource to "why", normal to "why")
+        // With the adult-source catalogue loaded, the adult-source title is filtered out.
+        val safe = filterResolvedCuratorCandidates(candidates, profile, adultSourceIds = setOf("ADULTSRC"))
+        assertEquals(listOf("SRC:ok"), safe.map { it.key })
+        // Unfiltered list sanity: content-only checks alone would have allowed it.
+        assertEquals(2, filterResolvedCuratorCandidates(candidates, profile).size)
+
+        val cache = CuratorCache(
+            profileHash = "h",
+            createdAt = 1_000L,
+            adult = false,
+            language = "ru",
+            picks = listOf(CuratorPick("ADULTSRC:1", adultSource, "why")),
+        )
+        assertTrue(isCuratorCacheUsable(cache, false, "ru", 2_000L))
+        assertFalse(isCuratorCacheUsable(cache, false, "ru", 2_000L, setOf("ADULTSRC")))
+        // With 18+ on the same pick is fine.
+        assertTrue(isCuratorCacheUsable(cache.copy(adult = true), true, "ru", 2_000L, setOf("ADULTSRC")))
     }
 
     @Test

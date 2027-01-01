@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -132,6 +133,17 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     val readKeys = ui.readChapterKeys
     val readCount = remember(chapters, readKeys) { chapters.count { it.key in readKeys } }
     val allRead = chapters.isNotEmpty() && readCount >= chapters.size
+    // O(1) lookups inside the chapter rows (previously indexOfFirst / firstOrNull per row on every recomposition).
+    val chapterIndexByKey = remember(chapters) {
+        chapters.withIndex().associate { (index, chapter) -> chapter.key to index }
+    }
+    val downloadsByChapter = remember(downloads, title.key) {
+        val map = HashMap<String, DownloadTask>()
+        downloads.forEach { task ->
+            if (task.titleKey == title.key && task.chapterKey !in map) map[task.chapterKey] = task
+        }
+        map
+    }
     val inLibrary = library.any { it.key == title.key }
     val historyEntry = history.firstOrNull { it.title.key == title.key }
     val aliasIndex = remember(tags) { buildAliasIndex(tags) }
@@ -143,6 +155,10 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
     }
     var descExpanded by rememberSaveable(title.key) { mutableStateOf(false) }
     var newestFirst by rememberSaveable(title.key) { mutableStateOf(true) }
+    // Reversed chapter order is cached instead of being rebuilt on every download-progress recomposition.
+    val displayedChapters = remember(chapters, newestFirst) {
+        if (newestFirst) chapters.reversed() else chapters
+    }
     val listState = rememberLazyListState()
     // «Полки»: shelves assigned to this title, inline error for the last failed shelf action, and the
     // «Новая полка» dialog flag.
@@ -160,7 +176,7 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
     ) {
         // ----------------------------------------------------------- Header
@@ -636,14 +652,14 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
             }
         }
 
-        val displayed: List<ChapterDto> = if (newestFirst) chapters.reversed() else chapters
+        val displayed: List<ChapterDto> = displayedChapters
         items(
             count = displayed.size,
             key = { idx -> "chapter_${displayed[idx].key}" },
             contentType = { "chapter" },
         ) { idx ->
             val chapter = displayed[idx]
-            val readingIndex = chapters.indexOfFirst { it.key == chapter.key }.coerceAtLeast(0)
+            val readingIndex = chapterIndexByKey[chapter.key] ?: 0
             val isCurrent = historyEntry?.chapter?.key == chapter.key
             val isRead = chapter.key in readKeys
             ChapterRow(
@@ -652,7 +668,7 @@ fun TitleScreen(vm: AppViewModel, title: TitleDto, fromTab: MainTab) {
                 isCurrent = isCurrent,
                 isRead = isRead,
                 isHistoryFinished = isCurrent && historyEntry?.finished == true,
-                task = downloads.firstOrNull { it.titleKey == title.key && it.chapterKey == chapter.key },
+                task = downloadsByChapter[chapter.key],
                 onClick = { vm.openTitleReader(current, chapters, historyEntry, chapter.key) },
                 onDownload = { vm.enqueueDownload(current, chapter, readingIndex) },
                 onCancelDownload = { vm.cancelDownload(it) },

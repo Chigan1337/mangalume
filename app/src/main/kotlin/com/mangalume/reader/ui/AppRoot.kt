@@ -128,10 +128,11 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
     val current = stack.lastOrNull() ?: Screen.Tab(MainTab.LIBRARY)
 
     // ------------------------------------------------------------ PIN lock (on return)
-    // Locks only after the app actually went to background (ON_STOP) with "require PIN" enabled and a PIN
-    // stored, so enabling the setting in Settings never locks the user out immediately.
-    var locked by rememberSaveable { mutableStateOf(false) }
-    val lockVisible = locked && PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)
+    // Locks only after the app actually went to background (ON_STOP) with "require PIN" enabled and a valid
+    // PIN stored, so enabling the setting in Settings never locks the user out immediately. The armed flag
+    // is persisted by PrivacyStore: a fresh process / recents-swipe relaunch after backgrounding still locks.
+    val lockArmed by vm.privacyLockArmed.collectAsStateWithLifecycle()
+    val lockVisible = lockArmed && PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, requirePin, hasPin) {
         val observer = LifecycleEventObserver { _, event ->
@@ -140,14 +141,14 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
             ) {
                 // Hide the recents preview right away, before the next recomposition applies FLAG_SECURE.
                 runCatching { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
-                locked = true
+                vm.armIncognitoLock()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(requirePin, hasPin) {
-        if (!PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)) locked = false
+        if (!PrivacyPolicy.shouldLockOnBackground(requirePin, hasPin)) vm.disarmIncognitoLock()
     }
     // FLAG_SECURE blocks screenshots and the recents preview while incognito is active or the lock is shown.
     val secureWindow = PrivacyPolicy.shouldBlockScreenshots(incognito, lockVisible)
@@ -272,7 +273,7 @@ fun AppRoot(vm: AppViewModel, activity: ComponentActivity) {
                 PrivacyLockScreen(
                     onVerify = { pin ->
                         if (vm.verifyIncognitoPin(pin)) {
-                            locked = false
+                            vm.disarmIncognitoLock()
                             true
                         } else {
                             false

@@ -55,6 +55,28 @@ fun isInQuietHours(hourOfDay: Int, startHour: Int, endHour: Int): Boolean {
     return if (s < e) h in s until e else h >= s || h < e
 }
 
+/**
+ * Minutes from [hourOfDay]:[minuteOfHour] until the quiet window `[startHour, endHour)` ends, or null
+ * when the time is not inside a quiet window (equal bounds or outside the window). Used to schedule a
+ * one-off wake-up at the end of quiet hours instead of silently skipping a whole day (e.g. 24 h interval).
+ */
+fun quietHoursRemainingMinutes(
+    hourOfDay: Int,
+    minuteOfHour: Int,
+    startHour: Int,
+    endHour: Int,
+): Int? {
+    val h = ((hourOfDay % 24) + 24) % 24
+    val m = minuteOfHour.coerceIn(0, 59)
+    val s = ((startHour % 24) + 24) % 24
+    val e = ((endHour % 24) + 24) % 24
+    if (s == e) return null
+    if (!isInQuietHours(h, s, e)) return null
+    val nowMin = h * 60 + m
+    val endMin = e * 60
+    return if (nowMin < endMin) endMin - nowMin else (24 * 60 - nowMin) + endMin
+}
+
 /** Stable composite key stored in `notified_chapters_v1`: `"<titleKey>|<chapterKey>"`. */
 fun notifiedChapterKey(titleKey: String, chapterKey: String): String = "$titleKey|$chapterKey"
 
@@ -107,6 +129,7 @@ object NotificationPrefs {
     const val KEY_NOTIFIED_CHAPTERS = "notified_chapters_v1"
     const val KEY_BASELINE_DONE = "notify_baseline_done"
     const val KEY_LAST_CHECK_AT = "notify_last_check_at"
+    const val KEY_CHECK_OFFSET = "notify_check_offset"
 
     private val json = Json { ignoreUnknownKeys = true }
     private val listSerializer = ListSerializer(String.serializer())
@@ -120,7 +143,10 @@ object NotificationPrefs {
     fun setEnabled(prefs: SharedPreferences, enabled: Boolean) {
         val wasEnabled = isEnabled(prefs)
         val editor = prefs.edit().putBoolean(KEY_ENABLED, enabled)
-        if (enabled && !wasEnabled) editor.putBoolean(KEY_BASELINE_DONE, false)
+        if (enabled && !wasEnabled) {
+            editor.putBoolean(KEY_BASELINE_DONE, false)
+            editor.putInt(KEY_CHECK_OFFSET, 0)
+        }
         editor.apply()
     }
 
@@ -192,12 +218,21 @@ object NotificationPrefs {
         setBaselineDone(prefs, true)
     }
 
-    /** Forgets notified keys, the baseline marker and the last-check timestamp (manual reset / tests). */
+    /** Rotation cursor of the background library check (index into the eligible title list). */
+    fun checkOffset(prefs: SharedPreferences): Int =
+        readInt(prefs, KEY_CHECK_OFFSET, 0).coerceAtLeast(0)
+
+    fun setCheckOffset(prefs: SharedPreferences, offset: Int) {
+        prefs.edit().putInt(KEY_CHECK_OFFSET, offset.coerceAtLeast(0)).apply()
+    }
+
+    /** Forgets notified keys, the baseline marker, the rotation cursor and the last-check timestamp. */
     fun reset(prefs: SharedPreferences) {
         prefs.edit()
             .remove(KEY_NOTIFIED_CHAPTERS)
             .remove(KEY_BASELINE_DONE)
             .remove(KEY_LAST_CHECK_AT)
+            .remove(KEY_CHECK_OFFSET)
             .apply()
     }
 

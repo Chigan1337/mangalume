@@ -873,3 +873,82 @@ fn stats_overview_counts_tags_sources_read_marks_and_history() {
     assert_eq!(top_sources[1], json!({"sourceId": "SRC", "count": 2}));
     assert_eq!(top_sources[2], json!({"sourceId": "ALT", "count": 1}));
 }
+
+#[test]
+fn stats_overview_excludes_adult_content_and_adult_sources_when_gate_off() {
+    let t = TestCore::new();
+    let mut normal = title("SRC:ok", "Normal");
+    normal["tags"] = json!([tag("Action", "action"), tag("Fantasy", "fantasy")]);
+    let mut adult_rating = title("SRC:adult", "Adult Rating");
+    adult_rating["contentRating"] = json!("ADULT");
+    adult_rating["tags"] = json!([tag("Hentai", "hentai")]);
+    let mut adult_type = title("SRC:adult-type", "Adult Type");
+    adult_type["contentType"] = json!("HENTAI");
+    adult_type["tags"] = json!([tag("Hentai", "hentai")]);
+    let mut adult_source = title("ADULTSRC:src", "Adult Source");
+    adult_source["tags"] = json!([tag("Romance", "romance")]);
+
+    for item in [&normal, &adult_rating, &adult_type, &adult_source] {
+        t.ok("library.add", json!({ "title": item }));
+    }
+    // History: 4 rows, two finished (normal + adult_rating).
+    t.ok("history.update", json!({
+        "title": normal, "chapter": chapter("SRC:ok:1", "1", "One", 1.0),
+        "page": 10, "totalPages": 10, "finished": true, "readAt": 1000
+    }));
+    t.ok("history.update", json!({
+        "title": adult_rating, "chapter": chapter("SRC:adult:1", "1", "One", 1.0),
+        "page": 10, "totalPages": 10, "finished": true, "readAt": 2000
+    }));
+    t.ok("history.update", json!({
+        "title": adult_type, "chapter": chapter("SRC:adult-type:1", "1", "One", 1.0),
+        "page": 1, "totalPages": 10, "finished": false, "readAt": 3000
+    }));
+    t.ok("history.update", json!({
+        "title": adult_source, "chapter": chapter("ADULTSRC:src:1", "1", "One", 1.0),
+        "page": 1, "totalPages": 10, "finished": false, "readAt": 4000
+    }));
+    // Read marks: normal, adult rating, adult source and an unknown non-adult title outside the library.
+    t.ok("read.set", json!({"titleKey": "SRC:ok", "chapterKey": "1", "read": true, "readAt": 10}));
+    t.ok("read.set", json!({"titleKey": "SRC:adult", "chapterKey": "1", "read": true, "readAt": 20}));
+    t.ok("read.set", json!({"titleKey": "ADULTSRC:src", "chapterKey": "1", "read": true, "readAt": 30}));
+    t.ok("read.set", json!({"titleKey": "SRC:outside", "chapterKey": "9", "read": true, "readAt": 40}));
+    t.ok("saved.save", json!({"name": "One", "query": "a", "filter": {}}));
+
+    // 18+ off: only the normal source library/history/read/tags/sources are counted.
+    let safe = t.ok(
+        "stats.overview",
+        json!({"includeAdult": false, "adultSourceIds": ["ADULTSRC"]}),
+    );
+    assert_eq!(safe["libraryCount"], 1);
+    assert_eq!(safe["historyCount"], 1);
+    assert_eq!(safe["chaptersRead"], 2); // SRC:ok + SRC:outside
+    assert_eq!(safe["finishedChapters"], 1);
+    assert_eq!(safe["savedSearches"], 1);
+    assert_eq!(
+        safe["topTags"],
+        json!([{"id": "action", "count": 1}, {"id": "fantasy", "count": 1}])
+    );
+    assert_eq!(safe["topSources"], json!([{"sourceId": "SRC", "count": 1}]));
+
+    // 18+ on (and legacy empty params): everything is counted as before.
+    let full = t.ok("stats.overview", json!({}));
+    assert_eq!(full["libraryCount"], 4);
+    assert_eq!(full["historyCount"], 4);
+    assert_eq!(full["chaptersRead"], 4);
+    assert_eq!(full["finishedChapters"], 2);
+    assert_eq!(full["savedSearches"], 1);
+    let full_sources = full["topSources"].as_array().unwrap();
+    assert!(full_sources.contains(&json!({"sourceId": "ADULTSRC", "count": 1})));
+    assert!(full_sources.contains(&json!({"sourceId": "SRC", "count": 3})));
+
+    // Even without library/history rows, an adult-by-content series in the catalog hides its read marks.
+    let t2 = TestCore::new();
+    let mut catalog_adult = title("CAT:adult", "Catalog Adult");
+    catalog_adult["contentRating"] = json!("ADULT");
+    t2.ok("catalog.index", json!({"titles": [catalog_adult]}));
+    t2.ok("read.set", json!({"titleKey": "CAT:adult", "chapterKey": "1", "read": true, "readAt": 1}));
+    let filtered = t2.ok("stats.overview", json!({"includeAdult": false}));
+    assert_eq!(filtered["chaptersRead"], 0);
+    assert_eq!(t2.ok("stats.overview", json!({}))["chaptersRead"], 1);
+}

@@ -110,6 +110,8 @@ class ReaderController(
     private val prefs: SharedPreferences,
     private val prefetch: (String) -> Unit,
     private val onProgress: (TitleDto, ChapterDto, Int, Int, Boolean) -> Unit,
+    /** Incognito gate: per-title reading-mode overrides (keys contain the title key) are not persisted. */
+    private val shouldPersist: () -> Boolean = { true },
 ) {
     private val _state = MutableStateFlow(ReaderUiState())
     val state: StateFlow<ReaderUiState> = _state.asStateFlow()
@@ -630,11 +632,14 @@ class ReaderController(
             direction != null -> direction
             else -> s.direction
         }
-        runCatching {
-            prefs.edit()
-                .putString(titleModeKey(title.key), mode.name)
-                .putString(titleDirectionKey(title.key), newDirection.name)
-                .apply()
+        // Incognito: keep the chosen mode for this session only; never write title-keyed prefs.
+        if (shouldPersist()) {
+            runCatching {
+                prefs.edit()
+                    .putString(titleModeKey(title.key), mode.name)
+                    .putString(titleDirectionKey(title.key), newDirection.name)
+                    .apply()
+            }
         }
         _state.update {
             if (!it.open || it.title?.key != title.key) return@update it
@@ -653,18 +658,31 @@ class ReaderController(
     fun clearReadingModeOverride() {
         val s = _state.value
         val title = s.title ?: return
-        runCatching {
-            prefs.edit()
-                .remove(titleModeKey(title.key))
-                .remove(titleDirectionKey(title.key))
-                .apply()
+        val persist = shouldPersist()
+        if (persist) {
+            runCatching {
+                prefs.edit()
+                    .remove(titleModeKey(title.key))
+                    .remove(titleDirectionKey(title.key))
+                    .apply()
+            }
         }
-        val layout = resolveLayout(title)
+        val layoutMode: ReaderMode
+        val layoutDirection: ReadingDirection
+        if (persist) {
+            val resolved = resolveLayout(title)
+            layoutMode = resolved.mode
+            layoutDirection = resolved.direction
+        } else {
+            val global = defaultLayout()
+            layoutMode = global.mode
+            layoutDirection = global.direction
+        }
         _state.update {
             if (!it.open || it.title?.key != title.key) return@update it
             it.copy(
-                mode = layout.mode,
-                direction = layout.direction,
+                mode = layoutMode,
+                direction = layoutDirection,
                 usingDefaultLayout = true,
                 chapterListVisible = false,
                 toolbarVisible = true,

@@ -12,6 +12,7 @@ import com.mangalume.reader.ai.AiSearchState
 import com.mangalume.reader.ai.CuratorPick
 import com.mangalume.reader.ai.CuratorProfileInput
 import com.mangalume.reader.ai.curatorProfileHash
+import com.mangalume.reader.ai.isCuratorTitleVisible
 import com.mangalume.reader.catalog.CatalogIndexProgress
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
@@ -184,11 +185,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ------------------------------------------------------------- privacy mode
     /** Persisted privacy preferences + in-memory incognito session flag (not persisted across process death). */
-    val privacyStore: PrivacyStore = PrivacyStore(container.prefs)
+    val privacyStore: PrivacyStore = container.privacyStore
     val incognito: StateFlow<Boolean> = privacyStore.incognito
     val privacyBlurCovers: StateFlow<Boolean> = privacyStore.blurCovers
     val privacyRequirePin: StateFlow<Boolean> = privacyStore.requirePin
     val privacyHasPin: StateFlow<Boolean> = privacyStore.hasPinFlow
+    val privacyLockArmed: StateFlow<Boolean> = privacyStore.lockArmed
     private val isIncognito: Boolean get() = privacyStore.isIncognito
 
     // ------------------------------------------------------------ navigation
@@ -257,8 +259,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Downloads visible in the current 18+ mode; adult tasks stay on disk but are hidden when 18+ is off. */
     val downloadsState: StateFlow<List<DownloadTask>> =
-        combine(downloads.tasks, sources.adultEnabled) { tasks, adult ->
-            if (adult) tasks else tasks.filter { task -> task.title?.let { !it.isAdultContent() } ?: true }
+        combine(downloads.tasks, sources.adultEnabled, sources.state) { tasks, adult, srcState ->
+            if (adult) {
+                tasks
+            } else {
+                tasks.filter { task ->
+                    val title = task.title
+                    val contentOk = title?.let { !it.isAdultContent() } ?: true
+                    contentOk && !srcState.isAdultSource(task.sourceId) &&
+                        (title == null || !srcState.isAdultSource(title.sourceId))
+                }
+            }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val messages = Channel<UserMessage>(Channel.BUFFERED)
@@ -276,12 +287,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onProgress = { title, chapter, page, totalPages, finished ->
             recordProgress(title, chapter, page, totalPages, finished)
         },
+        shouldPersist = { !isIncognito },
     )
     val readerState: StateFlow<ReaderUiState> = reader.state
 
     private var titleJob: Job? = null
     private var updatesJob: Job? = null
     private var inboxJob: Job? = null
+    private var statsJob: Job? = null
     private var progressErrorShown = false
     private var catalogWasActive = false
     private var catalogHandledKey: Pair<Long, Int>? = null
@@ -424,6 +437,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun verifyIncognitoPin(pin: String): Boolean = privacyStore.verifyPin(pin)
 
+    /** Arms the PIN gate on ON_STOP (persisted so a fresh launch after backgrounding still asks for PIN). */
+    fun armIncognitoLock() {
+        privacyStore.armLock()
+    }
+
+    /** Clears the pending PIN gate after a successful unlock (or when PIN-on-return is disabled). */
+    fun disarmIncognitoLock() {
+        privacyStore.disarmLock()
+    }
+
     // -------------------------------------------------------------- navigation
 
     fun selectTab(tab: MainTab) {
@@ -459,10 +482,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Loads `stats.overview` on [Dispatchers.IO]; keeps the previous overview on refresh errors. */
     fun loadStats() {
-        viewModelScope.launch {
+        statsJob?.cancel()
+        statsJob = viewModelScope.launch {
             statsState.update { it.copy(loading = true, error = null) }
             try {
-                val overview = withContext(Dispatchers.IO) { core.statsOverview() }
+                // Make sure adult-source flags are known before asking the core to exclude hidden content.
+                if (!sources.state.value.loaded) {
+                    withTimeoutOrNull(2_000L) { sources.state.first { it.loaded || it.error != null } }
+                }
+                val adult = adultEnabled.value
+                val adultSourceIds = if (adult) {
+                    emptyList()
+                } else {
+                    sources.state.value.sources.filter { it.isAdult }.map { it.id }
+                }
+                val overview = withContext(Dispatchers.IO) {
+                    core.statsOverview(includeAdult = adult, adultSourceIds = adultSourceIds)
+                }
                 statsState.value = StatsUiState(loading = false, error = null, overview = overview)
             } catch (c: CancellationException) {
                 throw c
@@ -487,6 +523,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (titleKey.isEmpty()) return
             viewModelScope.launch {
                 try {
+                    // Wait (bounded) for the parser catalogue so adult-source flags are known before the
+                    // visibility check on a cold start; otherwise an adult-source title could slip through.
+                    if (!sources.state.value.loaded) {
+                        withTimeoutOrNull(5_000L) { sources.state.first { it.loaded || it.error != null } }
+                    }
                     val title = findTitleForKey(titleKey) ?: return@launch
                     val visible = adultEnabled.value ||
                         (!title.isAdultContent() && !sources.isAdultSource(title.sourceId))
@@ -602,6 +643,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { core.libraryAdd(title) }
                 indexTitlesQuietly(title)
                 if (!silent) emit("Добавлено в библиотеку")
+                syncCuratorCacheIfIdle()
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
@@ -624,6 +666,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { core.libraryRemove(title.key) }
                 // The core drops the title's shelf links together with the library row; mirror that locally.
                 categoryAssignments.update { it - title.key }
+                syncCuratorCacheIfIdle()
                 if (offerUndo) {
                     emitAction("Удалено из библиотеки", "Вернуть") { addToLibrary(title) }
                 }
@@ -715,7 +758,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            onResult(categoryMutation { core.categoryUpsert(id = null, name = name) })
+            val result = categoryMutation { core.categoryUpsert(id = null, name = name) }
+            onResult(result)
+            if (result.isSuccess) syncCuratorCacheIfIdle()
         }
     }
 
@@ -727,7 +772,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            onResult(categoryMutation { core.categoryUpsert(id = id, name = name) })
+            val result = categoryMutation { core.categoryUpsert(id = id, name = name) }
+            onResult(result)
+            if (result.isSuccess) syncCuratorCacheIfIdle()
         }
     }
 
@@ -748,6 +795,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             onResult(result)
+            if (result.isSuccess) syncCuratorCacheIfIdle()
         }
     }
 
@@ -792,6 +840,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 Result.failure(t)
             }
             onResult(result)
+            if (result.isSuccess) syncCuratorCacheIfIdle()
         }
     }
 
@@ -857,6 +906,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteHistoryEntry(titleKey: String) {
+        if (isIncognito) {
+            emit("В инкогнито история не изменяется")
+            return
+        }
         val prev = history.value
         history.value = prev.filter { it.title.key != titleKey }
         viewModelScope.launch {
@@ -872,6 +925,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearHistory() {
+        if (isIncognito) {
+            emit("В инкогнито история не изменяется")
+            return
+        }
         val prev = history.value
         history.value = emptyList()
         viewModelScope.launch {
@@ -1355,12 +1412,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      *   via [AiCurator.refresh]. Blocked in incognito and when the AI config is not configured.
      */
     fun loadCurator(force: Boolean = false) {
-        if (!_aiCuratorEnabled.value || library.value.isEmpty()) {
-            cancelCuratorJob()
-            curatorPicks.value = emptyList()
-            curatorLoading.value = false
-            curatorError.value = null
-            curatorUpdatedAt.value = 0L
+        if (!_aiCuratorEnabled.value) {
+            clearCuratorState()
             return
         }
         if (privacyStore.isIncognito) {
@@ -1372,18 +1425,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val adult = adultEnabled.value
+        val adultSourceIds = curatorAdultSourceIds(adult)
+        // Hidden 18+ titles/sources/shelves must never reach buildCuratorProfile (and thus the LLM prompt).
+        val visibleLibrary = curatorVisibleLibrary(adult, adultSourceIds)
+        if (visibleLibrary.isEmpty()) {
+            clearCuratorState()
+            return
+        }
         val language = LanguagePreferences.searchSettings(container.prefs).language
+        val visibleCategories = if (adult) {
+            categories.value
+        } else {
+            curatorVisibleShelves(visibleLibrary)
+        }
         val profile = buildCuratorProfile(
-            library = library.value,
+            library = visibleLibrary,
             history = history.value,
-            categories = categories.value,
+            categories = visibleCategories,
             adultAllowed = adult,
             language = language,
+            adultSourceIds = adultSourceIds,
         )
         if (!force) {
             // Do not disturb an in-flight explicit refresh: its result (or error) owns the state.
             if (curatorLoading.value && curatorJob?.isActive == true) return
-            val cache = runCatching { container.aiCurator.cached(adult, language) }.getOrNull()
+            val cache = runCatching { container.aiCurator.cached(adult, language, adultSourceIds) }.getOrNull()
                 ?.takeIf { it.profileHash == curatorProfileHash(profile) }
             if (cache != null) {
                 curatorPicks.value = cache.picks
@@ -1408,7 +1474,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         curatorError.value = null
         curatorJob = viewModelScope.launch {
             try {
-                val result = container.aiCurator.refresh(profile)
+                val result = container.aiCurator.refresh(profile, adultSourceIds = adultSourceIds)
                 if (seq != curatorSeq.get()) return@launch
                 val cache = result.getOrNull()
                 if (result.isSuccess && cache != null) {
@@ -1453,6 +1519,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         curatorSeq.incrementAndGet()
         curatorJob?.cancel()
         curatorJob = null
+    }
+
+    private fun clearCuratorState() {
+        cancelCuratorJob()
+        curatorPicks.value = emptyList()
+        curatorLoading.value = false
+        curatorError.value = null
+        curatorUpdatedAt.value = 0L
+    }
+
+    /** Adult source ids known from the loaded parser catalogue; empty when 18+ mode is on. */
+    private fun curatorAdultSourceIds(adultAllowed: Boolean): Set<String> =
+        if (adultAllowed) emptySet()
+        else sources.state.value.sources.asSequence().filter { it.isAdult }.map { it.id }.toSet()
+
+    private fun curatorVisibleLibrary(adultAllowed: Boolean, adultSourceIds: Set<String>): List<TitleDto> =
+        if (adultAllowed) library.value
+        else library.value.filter { isCuratorTitleVisible(it, adultAllowed = false, adultSourceIds = adultSourceIds) }
+
+    /** While 18+ is off, only shelves linked to at least one visible library title are sent to the curator. */
+    private fun curatorVisibleShelves(visibleLibrary: List<TitleDto>): List<CategoryDto> {
+        if (visibleLibrary.isEmpty()) return emptyList()
+        val visibleKeys = visibleLibrary.asSequence().map { it.key }.toSet()
+        val visibleShelfIds = categoryAssignments.value.asSequence()
+            .filter { it.key in visibleKeys }
+            .flatMap { it.value.asSequence() }
+            .toSet()
+        return categories.value.filter { it.id in visibleShelfIds }
     }
 
     /** Re-validates persisted picks against the refreshed library/history without calling the LLM. */
@@ -1585,6 +1679,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             container.aiSearch.onAdultDisabled()
             // Privacy gate: drop a curator cache created in 18+ mode (or unreadable).
             container.aiCurator.onAdultDisabled()
+            // Posted chapter notifications may contain adult titles (even neutral ones reveal activity):
+            // clear them when 18+ is turned off; the checker also excludes adult titles on future runs.
+            runCatching { ChapterNotifier.cancelAll(app) }
+            if (backStack.value.lastOrNull() is Screen.Stats) loadStats()
             val top = backStack.value.lastOrNull()
             val adultDetailOpen = (top is Screen.Title && (top.title.isAdultContent() || titleState.value.title?.isAdultContent() == true)) ||
                 (top is Screen.Reader && titleState.value.title?.isAdultContent() == true)
@@ -1787,6 +1885,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Acknowledges all new chapters of one library title and removes it from the inbox. */
     fun ackInboxItem(titleKey: String) {
+        if (isIncognito) {
+            emit("В инкогнито обновления не изменяются")
+            return
+        }
         val prev = updates.value.inbox
         if (prev.none { it.title.key == titleKey }) return
         updates.update { st -> st.copy(inbox = st.inbox.filterNot { it.title.key == titleKey }) }
@@ -2451,6 +2553,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * [Result.failure] leaves the current state untouched.
      */
     suspend fun importBackup(json: String): Result<BackupImportResult> {
+        if (!PrivacyPolicy.shouldPersistLibrary(isIncognito)) {
+            return Result.failure(IllegalStateException("В инкогнито импорт бэкапа недоступен"))
+        }
         val result = withContext(Dispatchers.IO) {
             runCatching { core.backupImport(json) }
         }
@@ -2612,7 +2717,21 @@ internal fun buildCuratorProfile(
     categories: List<CategoryDto>,
     adultAllowed: Boolean,
     language: String,
+    adultSourceIds: Set<String> = emptySet(),
 ): CuratorProfileInput {
+    // Privacy gate: while 18+ mode is off, titles hidden by the gate (adult rating/type/tags or an adult
+    // source) must never leak into the taste profile sent to the LLM (titles, tags, shelf names, hash).
+    val visibleLibrary = if (adultAllowed) {
+        library
+    } else {
+        library.filter { isCuratorTitleVisible(it, adultAllowed = false, adultSourceIds = adultSourceIds) }
+    }
+    val visibleHistory = if (adultAllowed) {
+        history
+    } else {
+        history.filter { isCuratorTitleVisible(it.title, adultAllowed = false, adultSourceIds = adultSourceIds) }
+    }
+
     // Hard-exclude list: library titles first, then history-only titles, deduped by normalized title.
     val excluded = LinkedHashMap<String, String>()
     fun addExcluded(raw: String) {
@@ -2621,13 +2740,13 @@ internal fun buildCuratorProfile(
         val key = curatorTitleKey(clean)
         if (key !in excluded) excluded[key] = clean
     }
-    library.forEach { addExcluded(it.title) }
-    history.forEach { addExcluded(it.title.title) }
+    visibleLibrary.forEach { addExcluded(it.title) }
+    visibleHistory.forEach { addExcluded(it.title.title) }
 
     // Recent titles: history is already newest-first; cap after dedupe/blanks so empty rows never eat a slot.
-    val recent = ArrayList<String>(minOf(history.size, CURATOR_RECENT_LIMIT))
+    val recent = ArrayList<String>(minOf(visibleHistory.size, CURATOR_RECENT_LIMIT))
     val seenRecent = HashSet<String>()
-    for (entry in history) {
+    for (entry in visibleHistory) {
         if (recent.size >= CURATOR_RECENT_LIMIT) break
         val clean = entry.title.title.trim()
         if (clean.isEmpty()) continue
@@ -2636,11 +2755,11 @@ internal fun buildCuratorProfile(
 
     // Favorite genres: frequency across distinct library + history titles (a tag counts once per title).
     val combined = LinkedHashMap<String, TitleDto>()
-    library.forEach { title ->
+    visibleLibrary.forEach { title ->
         val key = title.key.trim().ifEmpty { curatorTitleKey(title.title) }
         if (key.isNotEmpty() && key !in combined) combined[key] = title
     }
-    history.forEach { entry ->
+    visibleHistory.forEach { entry ->
         val title = entry.title
         val key = title.key.trim().ifEmpty { curatorTitleKey(title.title) }
         if (key.isNotEmpty() && key !in combined) combined[key] = title
@@ -2665,7 +2784,7 @@ internal fun buildCuratorProfile(
 
     // Top-rated library titles: rated first (0..1 ratings normalized by ratingValue), unrated last;
     // the sort is stable, so ties keep the library order.
-    val topRated = library
+    val topRated = visibleLibrary
         .filter { it.title.isNotBlank() }
         .sortedByDescending { ratingValue(it.rating) ?: -1f }
         .distinctBy { curatorTitleKey(it.title) }

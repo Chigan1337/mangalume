@@ -55,6 +55,7 @@ import com.mangalume.reader.data.SavedSearchDto
 import com.mangalume.reader.data.SimilarParams
 import com.mangalume.reader.data.SimilarResponse
 import com.mangalume.reader.data.StatsOverview
+import com.mangalume.reader.data.StatsOverviewParams
 import com.mangalume.reader.data.TagInfo
 import com.mangalume.reader.data.TagsResponse
 import com.mangalume.reader.data.TitleParams
@@ -450,6 +451,14 @@ class CoreRepository(
         return call("backup.import", params, BackupImportResult.serializer())
     }
 
-    suspend fun statsOverview(): StatsOverview =
-        call("stats.overview", "{}", StatsOverview.serializer())
+    suspend fun statsOverview(
+        includeAdult: Boolean = true,
+        adultSourceIds: Collection<String> = emptyList(),
+    ): StatsOverview {
+        val params = json.encodeToString(
+            StatsOverviewParams.serializer(),
+            StatsOverviewParams(includeAdult = includeAdult, adultSourceIds = adultSourceIds.toList()),
+        )
+        return call("stats.overview", params, StatsOverview.serializer())
+    }
 }

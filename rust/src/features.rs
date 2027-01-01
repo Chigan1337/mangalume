@@ -1393,16 +1393,56 @@ fn count_table(conn: &Connection, sql: &str) -> ApiResult<i64> {
         .map_err(|e| format!("Не удалось посчитать статистику: {e}"))
 }
 
+/// Mirrors the app's `TitleDto.isAdultContent()`: ADULT content rating or an adult-only content type.
+fn stats_title_is_adult_content(title: &TitleDto) -> bool {
+    let adult_rating = title
+        .content_rating
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("ADULT"))
+        .unwrap_or(false);
+    if adult_rating {
+        return true;
+    }
+    title
+        .content_type
+        .as_deref()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_uppercase().as_str(),
+                "HENTAI" | "DOUJINSHI" | "GAME_CG" | "ARTIST_CG"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Overview counters plus top canonical tags and sources of library titles.
 /// `chaptersRead` counts all `chapter_read` rows (regardless of library membership).
 pub fn stats_overview(conn: &Connection) -> ApiResult<StatsOverview> {
-    let library_count = count_table(conn, "SELECT COUNT(*) FROM library")?;
-    let history_count = count_table(conn, "SELECT COUNT(*) FROM history")?;
-    let chapters_read = count_table(conn, "SELECT COUNT(*) FROM chapter_read")?;
-    let finished_chapters = count_table(conn, "SELECT COUNT(*) FROM history WHERE finished != 0")?;
-    let saved_searches = count_table(conn, "SELECT COUNT(*) FROM saved_searches")?;
+    stats_overview_filtered(conn, true, &[])
+}
 
-    let mut titles: Vec<TitleDto> = Vec::new();
+/// Stats with the 18+ gate: when `include_adult` is false, titles that are adult by content (rating/type)
+/// or come from an `adult_source_ids` source are excluded from every counter, top tag/source and read mark.
+/// Passing `include_adult = true` (or calling [`stats_overview`]) keeps the unfiltered behaviour.
+pub fn stats_overview_filtered(
+    conn: &Connection,
+    include_adult: bool,
+    adult_source_ids: &[String],
+) -> ApiResult<StatsOverview> {
+    let adult_sources: HashSet<String> = adult_source_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_visible = |title: &TitleDto| -> bool {
+        if include_adult {
+            return true;
+        }
+        !stats_title_is_adult_content(title) && !adult_sources.contains(&title.source_id.trim().to_ascii_uppercase())
+    };
+
+    // Library rows (parsed once; used for the count, top tags/sources and the hidden-key set).
+    let mut library_titles: Vec<TitleDto> = Vec::new();
     {
         let mut stmt = conn
             .prepare("SELECT title_json FROM library")
@@ -1412,13 +1452,90 @@ pub fn stats_overview(conn: &Connection) -> ApiResult<StatsOverview> {
             .map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
         for row in rows {
             let json = row.map_err(|e| format!("Не удалось прочитать библиотеку: {e}"))?;
-            titles.push(parse_title_json(&json, "library")?);
+            library_titles.push(parse_title_json(&json, "library")?);
         }
     }
+    let visible_library: Vec<&TitleDto> = library_titles.iter().filter(|t| is_visible(t)).collect();
+    let library_count = visible_library.len() as i64;
+
+    // History rows: visible entries and finished visible entries.
+    let mut history_titles: Vec<TitleDto> = Vec::new();
+    let mut visible_history_count: i64 = 0;
+    let mut visible_finished_count: i64 = 0;
+    {
+        let mut stmt = conn
+            .prepare("SELECT title_json, finished FROM history")
+            .map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+        for row in rows {
+            let (json, finished) = row.map_err(|e| format!("Не удалось прочитать историю: {e}"))?;
+            let title = parse_title_json(&json, "history")?;
+            if is_visible(&title) {
+                visible_history_count += 1;
+                if finished != 0 {
+                    visible_finished_count += 1;
+                }
+            }
+            history_titles.push(title);
+        }
+    }
+    let history_count = visible_history_count;
+    let finished_chapters = visible_finished_count;
+    let saved_searches = count_table(conn, "SELECT COUNT(*) FROM saved_searches")?;
+
+    // Hidden title keys for read-mark counting: adult content/source titles from library/history plus
+    // adult-by-content rows in the local catalog (covers marks for titles since removed from history).
+    let mut hidden_keys: HashSet<String> = HashSet::new();
+    if !include_adult {
+        for title in library_titles.iter().chain(history_titles.iter()) {
+            if !is_visible(title) && !title.key.trim().is_empty() {
+                hidden_keys.insert(title.key.trim().to_string());
+            }
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT key, title_json FROM series
+                 WHERE content_rating_norm = 'ADULT'
+                    OR content_type_norm IN ('HENTAI','DOUJINSHI','GAME_CG','ARTIST_CG')",
+            )
+            .map_err(|e| format!("Не удалось прочитать каталог: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Не удалось прочитать каталог: {e}"))?;
+        for row in rows {
+            let (key, json) = row.map_err(|e| format!("Не удалось прочитать каталог: {e}"))?;
+            let adult_source = parse_title_json(&json, "catalog")
+                .map(|t| !is_visible(&t))
+                .unwrap_or(true);
+            if adult_source {
+                hidden_keys.insert(key);
+            }
+        }
+    }
+    let chapters_read = if include_adult {
+        count_table(conn, "SELECT COUNT(*) FROM chapter_read")?
+    } else {
+        let mut stmt = conn
+            .prepare("SELECT title_key FROM chapter_read")
+            .map_err(|e| format!("Не удалось посчитать статистику: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Не удалось посчитать статистику: {e}"))?;
+        let mut count: i64 = 0;
+        for row in rows {
+            let key = row.map_err(|e| format!("Не удалось посчитать статистику: {e}"))?;
+            if !hidden_keys.contains(key.trim()) {
+                count += 1;
+            }
+        }
+        count
+    };
 
     let mut tag_counts: HashMap<String, i64> = HashMap::new();
     let mut source_counts: HashMap<String, i64> = HashMap::new();
-    for title in &titles {
+    for title in &visible_library {
         for tag_id in item_canonical_tags(title) {
             *tag_counts.entry(tag_id).or_insert(0) += 1;
         }

@@ -12,6 +12,7 @@ import androidx.work.Operation
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import java.time.LocalDateTime
 import java.util.concurrent.TimeUnit
 
 /**
@@ -28,6 +29,7 @@ import java.util.concurrent.TimeUnit
 object ChapterCheckScheduler {
     const val WORK_PERIODIC = "chapter_check_periodic"
     const val WORK_NOW = "chapter_check_now"
+    const val WORK_QUIET_WAKE = "chapter_check_quiet_wake"
     const val WORK_TAG = "chapter_check"
 
     /** Flex window of the periodic work: the system may run it up to 15 minutes early (must be >= 5 min). */
@@ -82,11 +84,46 @@ object ChapterCheckScheduler {
         return runNow(context)
     }
 
-    /** Settings toggle OFF: turns notifications off, cancels the periodic work and clears posted notifications. */
+    /**
+     * Settings toggle OFF: turns notifications off, cancels the periodic work plus any queued manual or
+     * quiet-hours wake-up check, and clears posted notifications. A worker that is already running
+     * re-checks `isEnabled` before publishing anything, so it cannot post after this returns.
+     */
     fun disable(context: Context, prefs: SharedPreferences) {
         NotificationPrefs.setEnabled(prefs, false)
-        cancel(context)
+        val wm = WorkManager.getInstance(context.applicationContext)
+        wm.cancelUniqueWork(WORK_PERIODIC)
+        wm.cancelUniqueWork(WORK_NOW)
+        wm.cancelUniqueWork(WORK_QUIET_WAKE)
         ChapterNotifier.cancelAll(context)
+    }
+
+    /**
+     * Quiet hours skip: enqueues a one-off non-manual check at the end of the current quiet window so a
+     * 24 h periodic schedule started inside quiet hours does not stay silent for days. No-op when not
+     * currently inside quiet hours or quiet hours are disabled. Uses REPLACE to keep a single wake-up.
+     */
+    fun scheduleQuietWake(
+        context: Context,
+        prefs: SharedPreferences,
+        now: LocalDateTime = LocalDateTime.now(),
+    ) {
+        if (!NotificationPrefs.quietEnabled(prefs)) return
+        val remaining = quietHoursRemainingMinutes(
+            hourOfDay = now.hour,
+            minuteOfHour = now.minute,
+            startHour = NotificationPrefs.quietStartHour(prefs),
+            endHour = NotificationPrefs.quietEndHour(prefs),
+        ) ?: return
+        val request = OneTimeWorkRequestBuilder<ChapterCheckWorker>()
+            .setInitialDelay(remaining.coerceAtLeast(1).toLong(), TimeUnit.MINUTES)
+            .setConstraints(networkConstraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
+            .setInputData(workDataOf(ChapterCheckWorker.KEY_MANUAL to false))
+            .addTag(WORK_TAG)
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork(WORK_QUIET_WAKE, ExistingWorkPolicy.REPLACE, request)
     }
 
     /**

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -40,7 +41,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mangalume.reader.AppViewModel
 import com.mangalume.reader.data.StatsOverview
+import com.mangalume.reader.data.StatsTopSource
+import com.mangalume.reader.data.StatsTopTag
 import com.mangalume.reader.data.buildTagLabelMap
+import com.mangalume.reader.sources.SourceDto
 import com.mangalume.reader.ui.components.EmptyState
 import com.mangalume.reader.ui.components.ErrorCard
 import com.mangalume.reader.ui.components.LoadingShimmer
@@ -69,6 +73,45 @@ internal fun statsTagLabel(id: String, labels: Map<String, String>): String =
 internal fun statsSourceLabel(sourceId: String, names: Map<String, String>): String =
     names[sourceId]?.takeIf { it.isNotBlank() } ?: sourceId.trim().ifBlank { "Источник" }
 
+/**
+ * Source id -> human-readable source name for the stats screen. Prefers the parser's display title
+ * («XComic (Russian)») over the internal parser id/class name («XCOMIC_RU»), falling back to the
+ * name and finally the id when the title is blank.
+ */
+internal fun statsSourceNameMap(sources: List<SourceDto>): Map<String, String> =
+    sources.associate { source ->
+        source.id to source.title.trim().ifBlank { source.name.trim() }.ifBlank { source.id }
+    }
+
+/** Top-tag bar rows: positive counts only, human labels, capped to [limit] (non-positive limit -> none). */
+internal fun statsTopTagRows(
+    topTags: List<StatsTopTag>,
+    labels: Map<String, String>,
+    limit: Int = 10,
+): List<Pair<String, Int>> {
+    if (limit <= 0) return emptyList()
+    return topTags.asSequence()
+        .filter { it.count > 0 }
+        .map { statsTagLabel(it.id, labels) to it.count }
+        .filter { (label, _) -> label.isNotBlank() }
+        .take(limit)
+        .toList()
+}
+
+/** Top-source bar rows: positive counts only, human names, capped to [limit] (non-positive limit -> none). */
+internal fun statsTopSourceRows(
+    topSources: List<StatsTopSource>,
+    names: Map<String, String>,
+    limit: Int = 10,
+): List<Pair<String, Int>> {
+    if (limit <= 0) return emptyList()
+    return topSources.asSequence()
+        .filter { it.count > 0 }
+        .map { statsSourceLabel(it.sourceId, names) to it.count }
+        .take(limit)
+        .toList()
+}
+
 // ---------------------------------------------------------------------------
 // «Статистика чтения» screen (v0.9.0 MVP, driven by core `stats.overview`)
 // ---------------------------------------------------------------------------
@@ -79,15 +122,23 @@ fun StatsScreen(vm: AppViewModel) {
     val tags by vm.tags.collectAsStateWithLifecycle()
     val sourcesState by vm.sourcesState.collectAsStateWithLifecycle()
     val tagLabels = remember(tags) { buildTagLabelMap(tags) }
-    val sourceNames = remember(sourcesState.sources) {
-        sourcesState.sources.associate { it.id to it.name.ifBlank { it.title.ifBlank { it.id } } }
+    // Display titles («XComic (Russian)»), never raw parser ids such as «XCOMIC_RU».
+    val sourceNames = remember(sourcesState.sources) { statsSourceNameMap(sourcesState.sources) }
+    val overview = state.overview
+    val error = state.error
+    val tagRows = remember(overview?.topTags, tagLabels) {
+        overview?.let { statsTopTagRows(it.topTags, tagLabels, STATS_TOP_LIMIT) }.orEmpty()
+    }
+    val sourceRows = remember(overview?.topSources, sourceNames) {
+        overview?.let { statsTopSourceRows(it.topSources, sourceNames, STATS_TOP_LIMIT) }.orEmpty()
     }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
     ) {
         item(key = "stats_header") {
@@ -99,8 +150,22 @@ fun StatsScreen(vm: AppViewModel) {
             )
         }
 
-        val overview = state.overview
-        val error = state.error
+        // Refreshing an already loaded overview: keep the data visible and show a slim progress line.
+        if (overview != null && state.loading) {
+            item(key = "stats_refreshing") {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(top = 6.dp)
+                        .height(3.dp)
+                        .clip(CircleShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                )
+            }
+        }
+
         if (overview == null) {
             if (error != null) {
                 item(key = "stats_error") {
@@ -159,33 +224,20 @@ fun StatsScreen(vm: AppViewModel) {
                 StatsHeroGrid(overview = overview)
             }
             item(key = "stats_top_tags") {
-                val rows = overview.topTags
-                    .asSequence()
-                    .filter { it.count > 0 }
-                    .map { statsTagLabel(it.id, tagLabels) to it.count }
-                    .filter { (label, _) -> label.isNotBlank() }
-                    .take(STATS_TOP_LIMIT)
-                    .toList()
                 StatsBarSection(
                     title = "Топ жанров",
                     icon = Icons.Rounded.Star,
                     accent = Ml.Lavender,
-                    rows = rows,
+                    rows = tagRows,
                     emptyText = "Жанры появятся, когда в библиотеке и истории будут тайтлы с тегами.",
                 )
             }
             item(key = "stats_top_sources") {
-                val rows = overview.topSources
-                    .asSequence()
-                    .filter { it.count > 0 }
-                    .map { statsSourceLabel(it.sourceId, sourceNames) to it.count }
-                    .take(STATS_TOP_LIMIT)
-                    .toList()
                 StatsBarSection(
                     title = "Топ источников",
                     icon = Icons.Rounded.Hub,
                     accent = Ml.Mint,
-                    rows = rows,
+                    rows = sourceRows,
                     emptyText = "Источники появятся после первого прочитанного тайтла.",
                 )
             }

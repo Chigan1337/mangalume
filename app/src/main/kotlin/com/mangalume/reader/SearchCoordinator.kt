@@ -369,6 +369,8 @@ class SearchCoordinator(
     private val core: CoreRepository,
     private val sources: SourceRepository,
     private val healthStore: SourceHealthStore = sources.healthStore,
+    /** Incognito gate: while false (at search start or at write time) live results are not indexed. */
+    private val canPersistCatalog: () -> Boolean = { true },
 ) {
     private val _state = MutableStateFlow(SearchState())
     val state: StateFlow<SearchState> = _state.asStateFlow()
@@ -399,7 +401,10 @@ class SearchCoordinator(
             finished = false,
             startedAt = System.currentTimeMillis(),
         )
-        searchJob = this.scope.launch { runSearch(id, q, safeFilter, scope) }
+        // Snapshot the privacy gate at search start: a search begun in incognito must not write to the
+        // catalog even if the user exits incognito before the live sources answer.
+        val allowCatalogIndex = canPersistCatalog()
+        searchJob = this.scope.launch { runSearch(id, q, safeFilter, scope, allowCatalogIndex) }
     }
 
     /**
@@ -427,7 +432,13 @@ class SearchCoordinator(
         }
     }
 
-    private suspend fun runSearch(id: Long, query: String, filter: FilterDto, scopeSel: SearchScope) {
+    private suspend fun runSearch(
+        id: Long,
+        query: String,
+        filter: FilterDto,
+        scopeSel: SearchScope,
+        allowCatalogIndex: Boolean,
+    ) {
         try {
             // 1) Instant deep matches from the local index (up to the catalog limit, offset 0).
             val langSettings = LanguagePreferences.searchSettings(sources.prefs)
@@ -639,6 +650,7 @@ class SearchCoordinator(
                                             rejectedTotal = rejectedTotal,
                                             unverifiedTotal = unverifiedTotal,
                                             resultsSink = resultsBySource,
+                                            allowCatalogIndex = allowCatalogIndex,
                                         )
                                     }
                                 } catch (c: CancellationException) {
@@ -746,6 +758,7 @@ class SearchCoordinator(
         rejectedTotal: AtomicInteger,
         unverifiedTotal: AtomicInteger,
         resultsSink: ConcurrentHashMap<String, List<TitleDto>>,
+        allowCatalogIndex: Boolean,
     ): SourceSearchState {
         val name = src.name.ifBlank { src.id }
         val candidates = LinkedHashMap<String, TitleDto>()
@@ -813,14 +826,18 @@ class SearchCoordinator(
         }
 
         // Grow the local index in the background; never blocks results and never runs for a stale request.
-        scope.launch(Dispatchers.IO) {
-            if (id != requestCounter) return@launch
-            try {
-                // Live cards are sparse (2-3 tags, often no rating): preserve previously enriched catalog data.
-                core.catalogIndex(all, preserveEnriched = true)
-            } catch (c: CancellationException) {
-                throw c
-            } catch (_: Throwable) {
+        // Incognito: neither a search started in incognito nor one still running after entering incognito writes.
+        if (allowCatalogIndex && canPersistCatalog()) {
+            scope.launch(Dispatchers.IO) {
+                if (id != requestCounter) return@launch
+                if (!canPersistCatalog()) return@launch
+                try {
+                    // Live cards are sparse (2-3 tags, often no rating): preserve previously enriched catalog data.
+                    core.catalogIndex(all, preserveEnriched = true)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                }
             }
         }
 

@@ -65,6 +65,13 @@ data class BackupImportResult(
     val read: Int = 0,
 )
 
+/** Params of `stats.overview`: when [includeAdult] is false, adult titles/sources are excluded. */
+@Serializable
+internal data class StatsOverviewParams(
+    val includeAdult: Boolean = true,
+    val adultSourceIds: List<String> = emptyList(),
+)
+
 @Serializable
 data class StatsTopTag(
     val id: String = "",

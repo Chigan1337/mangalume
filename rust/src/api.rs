@@ -321,8 +321,12 @@ fn dispatch_with_conn(
             to_json(&outcome)
         }
         "stats.overview" => {
-            let _: EmptyParams = parse_params(params_json)?;
-            let overview = features::stats_overview(conn)?;
+            let p: StatsOverviewParams = parse_params(params_json)?;
+            let overview = features::stats_overview_filtered(
+                conn,
+                p.include_adult.unwrap_or(true),
+                &p.adult_source_ids,
+            )?;
             to_json(&overview)
         }
         "catalog.index" => {
@@ -465,6 +469,16 @@ fn require_non_empty(value: &str, field: &str) -> ApiResult<()> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct EmptyParams {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct StatsOverviewParams {
+    /// `Some(false)` excludes adult titles/sources from all counters and top lists.
+    #[serde(default)]
+    include_adult: Option<bool>,
+    #[serde(default)]
+    adult_source_ids: Vec<String>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

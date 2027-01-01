@@ -224,7 +224,10 @@ class AiSearchController(
         val previous = searchJob
         val id = requestCounter.incrementAndGet()
         previous?.cancel()
-        if (!privateMode) {
+        // Snapshot the incognito gate for the whole job: a search started in incognito must not write
+        // history, plan cache or catalog entries even if the user exits incognito before it finishes.
+        val privateSearch = privateMode
+        if (!privateSearch) {
             _history.value = AiConfigStore.recordHistory(prefs, clean)
             if (adultAllowed) AiAdultHistory.markAdult(prefs, clean)
         }
@@ -246,6 +249,7 @@ class AiSearchController(
                 config = cfg,
                 forcePlanRefresh = forcePlanRefresh,
                 providedTags = providedTags,
+                privateSearch = privateSearch,
             )
         }
     }
@@ -342,6 +346,7 @@ class AiSearchController(
         config: AiConfig,
         forcePlanRefresh: Boolean,
         providedTags: List<TagInfo>,
+        privateSearch: Boolean,
     ) {
         try {
             val tags = resolveTags(providedTags)
@@ -380,7 +385,7 @@ class AiSearchController(
                 )
                 if (!isCurrent(id)) return
                 plan = AiIntentParser.parsePlan(result.content, rawQuery, tags, adultAllowed)
-                putCachedPlan(cacheKey, plan)
+                putCachedPlan(cacheKey, plan, privateSearch)
             }
             if (!isCurrent(id)) return
 
@@ -495,7 +500,9 @@ class AiSearchController(
                 }
                 if (updated.isEmpty()) return
                 val toIndex = updated.filter { isTitleVisible(it, adultAllowed, adultSourceIds) }
-                if (toIndex.isNotEmpty() && isCurrent(id)) {
+                // Incognito: enriched titles are never persisted into the local catalog (neither when the
+                // search started in incognito nor when incognito was entered while it was running).
+                if (!privateSearch && !privateMode && toIndex.isNotEmpty() && isCurrent(id)) {
                     try {
                         withContext(Dispatchers.IO) { core.catalogIndex(toIndex, preserveEnriched = true) }
                     } catch (c: CancellationException) {
@@ -1451,9 +1458,10 @@ class AiSearchController(
         return stored
     }
 
-    private fun putCachedPlan(key: String, plan: AiSearchPlan) {
+    private fun putCachedPlan(key: String, plan: AiSearchPlan, privateSearch: Boolean) {
         // Incognito: never remember the generated plan (neither in memory nor in SharedPreferences).
-        if (privateMode) return
+        // privateSearch covers a search started in incognito that finishes after the user exits it.
+        if (privateSearch || privateMode) return
         synchronized(planMemoryLock) {
             planMemory.remove(key)
             planMemory[key] = plan

@@ -6,6 +6,7 @@ import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.TitleDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -59,6 +60,24 @@ class NotificationHelpersTest {
         assertEquals(8, normalizeQuietHour(-1, 8))
         assertEquals(8, normalizeQuietHour(99, 8))
         assertEquals(23, normalizeQuietHour(99, 99))
+    }
+
+    @Test
+    fun quietHoursRemainingMinutesUntilWindowEnds() {
+        // Wrap-around window 23..8.
+        assertEquals(510, quietHoursRemainingMinutes(23, 30, 23, 8)) // 8.5 h
+        assertEquals(360, quietHoursRemainingMinutes(2, 0, 23, 8)) // 6 h
+        assertEquals(1, quietHoursRemainingMinutes(7, 59, 23, 8))
+        assertNull(quietHoursRemainingMinutes(8, 0, 23, 8)) // already outside
+        assertNull(quietHoursRemainingMinutes(22, 59, 23, 8))
+        // Same-day window 13..15.
+        assertEquals(50, quietHoursRemainingMinutes(14, 10, 13, 15))
+        assertEquals(120, quietHoursRemainingMinutes(13, 0, 13, 15))
+        assertNull(quietHoursRemainingMinutes(15, 0, 13, 15))
+        // Equal bounds disable quiet hours entirely.
+        assertNull(quietHoursRemainingMinutes(12, 0, 8, 8))
+        // Out-of-range hours are normalized like isInQuietHours.
+        assertEquals(360, quietHoursRemainingMinutes(26, 0, 23, 8)) // 02:00
     }
 
     // ----------------------------------------------------------------------------- interval
@@ -228,6 +247,27 @@ class NotificationHelpersTest {
         assertEquals(0L, NotificationPrefs.lastCheckAt(prefs))
         assertFalse(NotificationPrefs.baselineDone(prefs))
         assertTrue(NotificationPrefs.notifiedKeys(prefs).isEmpty())
+    }
+
+    @Test
+    fun checkOffsetRoundTripResetsOnReEnableAndNeverNegative() {
+        val prefs = FakePrefs()
+        assertEquals(0, NotificationPrefs.checkOffset(prefs))
+        NotificationPrefs.setCheckOffset(prefs, 40)
+        assertEquals(40, NotificationPrefs.checkOffset(prefs))
+        NotificationPrefs.setCheckOffset(prefs, -5)
+        assertEquals(0, NotificationPrefs.checkOffset(prefs))
+
+        NotificationPrefs.setEnabled(prefs, true)
+        NotificationPrefs.setCheckOffset(prefs, 40)
+        NotificationPrefs.setEnabled(prefs, true) // already on: cursor kept
+        assertEquals(40, NotificationPrefs.checkOffset(prefs))
+        NotificationPrefs.setEnabled(prefs, false)
+        NotificationPrefs.setEnabled(prefs, true) // off -> on: baseline + cursor restart
+        assertEquals(0, NotificationPrefs.checkOffset(prefs))
+        NotificationPrefs.setCheckOffset(prefs, 12)
+        NotificationPrefs.reset(prefs)
+        assertEquals(0, NotificationPrefs.checkOffset(prefs))
     }
 
     // ----------------------------------------------------------------------------- notifier wording

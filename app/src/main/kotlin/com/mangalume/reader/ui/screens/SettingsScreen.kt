@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -241,7 +242,7 @@ fun SettingsScreen(vm: AppViewModel) {
     var notifyLastCheck by remember { mutableStateOf(NotificationPrefs.lastCheckAt(prefs)) }
     var notifyPermissionDenied by remember { mutableStateOf(false) }
     var notificationsAllowed by remember { mutableStateOf(ChapterNotifier.areNotificationsEnabled(context)) }
-    var notifyStatus by remember { mutableStateOf<String?>(null) }
+    var notifyStatus by remember { mutableStateOf<NotifyStatus?>(null) }
 
     // Toggle ON when POST_NOTIFICATIONS is already granted: enable prefs + channel + periodic work + silent baseline.
     val enableNotifications: () -> Unit = {
@@ -252,14 +253,14 @@ fun SettingsScreen(vm: AppViewModel) {
         if (result.isSuccess) {
             notifyPermissionDenied = !notificationsAllowed
             notifyStatus = if (notificationsAllowed) {
-                "Уведомления включены: первая проверка запомнит текущие главы без уведомлений"
+                NotifyStatus("Уведомления включены: первая проверка запомнит текущие главы без уведомлений")
             } else {
-                "Уведомления включены, но отключены в настройках Android"
+                NotifyStatus("Уведомления включены, но отключены в настройках Android", NotifyStatusTone.Warning)
             }
         } else {
             notificationsEnabled = false
             notifyPermissionDenied = true
-            notifyStatus = "Не удалось включить уведомления"
+            notifyStatus = NotifyStatus("Не удалось включить уведомления", NotifyStatusTone.Error)
         }
     }
 
@@ -318,6 +319,12 @@ fun SettingsScreen(vm: AppViewModel) {
                 notificationsAllowed = ChapterNotifier.areNotificationsEnabled(context)
                 notifyLastCheck = NotificationPrefs.lastCheckAt(prefs)
                 notificationsEnabled = NotificationPrefs.isEnabled(prefs)
+                // Permission granted in system settings: drop the stale "denied" hint.
+                if (notifyPermissionDenied && Build.VERSION.SDK_INT >= 33 &&
+                    ChapterNotifier.hasPostNotificationsPermission(context)
+                ) {
+                    notifyPermissionDenied = false
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -485,6 +492,7 @@ fun SettingsScreen(vm: AppViewModel) {
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
+            .navigationBarsPadding()
             .imePadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
     ) {
@@ -626,7 +634,7 @@ fun SettingsScreen(vm: AppViewModel) {
                                         NotificationPrefs.setIntervalHours(prefs, hours)
                                         notifyInterval = NotificationPrefs.intervalHours(prefs)
                                         runCatching { ChapterCheckScheduler.schedule(context, prefs) }
-                                        notifyStatus = "Интервал проверки: $notifyInterval ч"
+                                        notifyStatus = NotifyStatus("Интервал проверки: $notifyInterval ч")
                                     },
                                     textStyle = MaterialTheme.typography.labelLarge,
                                     isSelected = selected,
@@ -701,9 +709,9 @@ fun SettingsScreen(vm: AppViewModel) {
                                     val result = runCatching { ChapterCheckScheduler.runNow(context) }
                                     notifyLastCheck = NotificationPrefs.lastCheckAt(prefs)
                                     notifyStatus = if (result.isSuccess) {
-                                        "Проверка запущена — новые главы появятся в «Обновлениях»"
+                                        NotifyStatus("Проверка запущена — новые главы появятся в «Обновлениях»")
                                     } else {
-                                        "Не удалось запустить проверку"
+                                        NotifyStatus("Не удалось запустить проверку", NotifyStatusTone.Error)
                                     }
                                 },
                                 shape = RoundedCornerShape(16.dp),
@@ -717,9 +725,13 @@ fun SettingsScreen(vm: AppViewModel) {
                         val status = notifyStatus
                         if (status != null) {
                             Text(
-                                text = status,
+                                text = status.text,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Ml.Mint,
+                                color = when (status.tone) {
+                                    NotifyStatusTone.Success -> Ml.Mint
+                                    NotifyStatusTone.Warning -> Ml.AmberSoft
+                                    NotifyStatusTone.Error -> MaterialTheme.colorScheme.error
+                                },
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -1017,7 +1029,8 @@ fun SettingsScreen(vm: AppViewModel) {
                     title = "Кэш обложек",
                     subtitle = cacheBytes?.let { formatBytes(it) } ?: "Считаю размер…",
                     actionLabel = "Очистить",
-                    actionEnabled = cacheBytes != 0L,
+                    // Disabled until the cache size is known and non-zero (null means "still counting").
+                    actionEnabled = (cacheBytes ?: 0L) > 0L,
                     onAction = {
                         vm.clearImageCache()
                         cacheBytes = 0L
@@ -1068,7 +1081,8 @@ fun SettingsScreen(vm: AppViewModel) {
                             backupStatus = BackupStatus.Idle
                             importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                         },
-                        enabled = !backupBusy,
+                        // Incognito is read-only: importing would overwrite persisted library/history/shelves.
+                        enabled = !backupBusy && !incognito,
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
@@ -1385,6 +1399,14 @@ private sealed interface BackupStatus {
     data class Success(val message: String) : BackupStatus
     data class Error(val message: String) : BackupStatus
 }
+
+/** Semantic tone of the notifications section status line (errors must not look like success). */
+private enum class NotifyStatusTone { Success, Warning, Error }
+
+private data class NotifyStatus(
+    val text: String,
+    val tone: NotifyStatusTone = NotifyStatusTone.Success,
+)
 
 /** Upper bound for an imported backup file: guards against OOM from a wrong or huge file. */
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024

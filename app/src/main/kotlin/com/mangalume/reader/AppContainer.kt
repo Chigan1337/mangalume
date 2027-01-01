@@ -14,6 +14,7 @@ import com.mangalume.reader.ai.AiSearchController
 import com.mangalume.reader.catalog.CatalogIndexer
 import com.mangalume.reader.core.CoreRepository
 import com.mangalume.reader.data.friendlyMessage
+import com.mangalume.reader.privacy.PrivacyStore
 import com.mangalume.reader.sources.ChapterDto
 import com.mangalume.reader.sources.FilterOptionsDto
 import com.mangalume.reader.sources.KotatsuSourcesFacade
@@ -39,6 +40,8 @@ class AppContainer(app: Application) {
     val application: Application = app
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val prefs: SharedPreferences = app.getSharedPreferences("mangalume_prefs", Context.MODE_PRIVATE)
+    /** Shared privacy session (in-memory incognito + persisted PIN settings); read by search/reader gates. */
+    val privacyStore: PrivacyStore = PrivacyStore(prefs)
 
     @OptIn(ExperimentalSerializationApi::class)
     val json: Json = Json {
@@ -94,7 +97,14 @@ class AppContainer(app: Application) {
         healthStore = sourceRepository.healthStore
         catalogIndexer = CatalogIndexer(appScope, facade, core)
         downloadManager = DownloadManager(app, facade, appScope, json)
-        searchCoordinator = SearchCoordinator(appScope, facade, core, sourceRepository, healthStore)
+        searchCoordinator = SearchCoordinator(
+            scope = appScope,
+            facade = facade,
+            core = core,
+            sources = sourceRepository,
+            healthStore = healthStore,
+            canPersistCatalog = { !privacyStore.isIncognito },
+        )
         aiSearch = AiSearchController(
             scope = appScope,
             core = core,

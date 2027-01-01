@@ -68,7 +68,8 @@ data class NewChapter(
  * [checkedTitles] — library titles processed (snapshot attempt finished, success or not);
  * [errors] — failed/timeout titles plus failed source-load / library / inbox reads;
  * [isBaseline] — this run only recorded the current inbox as seen and must not notify;
- * [timedOut] — the overall budget cut the chapter snapshot short.
+ * [timedOut] — the overall budget cut the chapter snapshot short;
+ * [loadedTitles] — titles whose chapter list was actually fetched and synced (≤ [checkedTitles]).
  */
 data class NewChaptersResult(
     val newChapters: List<NewChapter> = emptyList(),
@@ -77,6 +78,7 @@ data class NewChaptersResult(
     val errors: Int = 0,
     val isBaseline: Boolean = false,
     val timedOut: Boolean = false,
+    val loadedTitles: Int = 0,
 )
 
 // -------------------------------------------------------------------------------------------------
@@ -95,15 +97,34 @@ fun selectLibraryTitlesForCheck(
     adultSourceLookup: (String) -> Boolean = { false },
     maxTitles: Int = DEFAULT_MAX_INBOX_TITLES,
     isSourceSearchable: (String) -> Boolean = { true },
+    offset: Int = 0,
 ): List<TitleDto> {
     if (maxTitles <= 0) return emptyList()
+    val all = eligibleLibraryTitlesForCheck(library, adultEnabled, adultSourceLookup, isSourceSearchable)
+    if (all.isEmpty()) return emptyList()
+    val start = ((offset % all.size) + all.size) % all.size
+    val rotated = if (start == 0) all else all.drop(start) + all.take(start)
+    return rotated.take(maxTitles)
+}
+
+/**
+ * All library titles eligible for a background/foreground inbox check, ordered ongoing-first and
+ * stable within each group. Shared with [selectLibraryTitlesForCheck] so the caller can rotate the
+ * window across checks without starving titles beyond the per-run cap.
+ */
+fun eligibleLibraryTitlesForCheck(
+    library: List<TitleDto>,
+    adultEnabled: Boolean,
+    adultSourceLookup: (String) -> Boolean = { false },
+    isSourceSearchable: (String) -> Boolean = { true },
+): List<TitleDto> {
     val visible = library.asSequence()
         .filter { it.key.isNotBlank() && it.sourceId.isNotBlank() }
         .filter { adultEnabled || (!it.isAdultContent() && !adultSourceLookup(it.sourceId)) }
         .filter { isSourceSearchable(it.sourceId) }
         .distinctBy { it.key }
         .toList()
-    return visible.sortedBy { if (it.state.equals("ONGOING", ignoreCase = true)) 0 else 1 }.take(maxTitles)
+    return visible.sortedBy { if (it.state.equals("ONGOING", ignoreCase = true)) 0 else 1 }
 }
 
 /** Same visibility rule as AppViewModel.filterInboxItems(): non-empty title key/chapters and 18+ gating. */
@@ -214,18 +235,28 @@ class ChapterInboxChecker(
         } catch (_: Throwable) {
             return NewChaptersResult(errors = errors + 1)
         }
+        val eligible = eligibleLibraryTitlesForCheck(
+            library = library,
+            adultEnabled = adult,
+            adultSourceLookup = adultSourceLookup,
+            isSourceSearchable = { healthStore.isSearchable(it) },
+        )
+        // Cursor is reset to 0 when notifications are switched ON, so baseline starts from the top.
+        val offset = NotificationPrefs.checkOffset(prefs)
         val snapshot = selectLibraryTitlesForCheck(
             library = library,
             adultEnabled = adult,
             adultSourceLookup = adultSourceLookup,
             maxTitles = maxTitles,
             isSourceSearchable = { healthStore.isSearchable(it) },
+            offset = offset,
         )
 
         // 3) Snapshot chapters per title (bounded concurrency + per-call timeout + total budget) and record newly
         //    appeared chapters in the core inbox. One broken source must never abort the whole check.
         val checked = AtomicInteger(0)
         val titleErrors = AtomicInteger(0)
+        val loadedTitles = AtomicInteger(0)
         val timedOut: Boolean = if (snapshot.isEmpty()) {
             false
         } else {
@@ -252,6 +283,7 @@ class ChapterInboxChecker(
                                         withContext(Dispatchers.IO) {
                                             core.updatesSync(title, readingOrderChapters(raw))
                                         }
+                                        loadedTitles.incrementAndGet()
                                     }
                                 } catch (c: CancellationException) {
                                     // Real cancellation (budget/timeout/worker stop) must propagate; a stray
@@ -272,15 +304,31 @@ class ChapterInboxChecker(
         }
         val checkedTitles = if (timedOut) checked.get().coerceAtMost(snapshot.size) else snapshot.size
         errors += titleErrors.get()
+        val loaded = loadedTitles.get()
+        // Rotate the window across checks so libraries larger than maxTitles are fully covered over time
+        // (baseline starts at offset 0 and advances too, continuing on the next run if it timed out).
+        if (eligible.isNotEmpty() && snapshot.isNotEmpty()) {
+            NotificationPrefs.setCheckOffset(prefs, (offset + snapshot.size) % eligible.size)
+        }
 
         // 4) Read the inbox and work out which visible chapters have not been announced yet.
         val allItems = try {
             withContext(Dispatchers.IO) { core.updatesList() }
         } catch (c: CancellationException) {
             currentCoroutineContext().ensureActive()
-            return NewChaptersResult(checkedTitles = checkedTitles, errors = errors + 1, timedOut = timedOut)
+            return NewChaptersResult(
+                checkedTitles = checkedTitles,
+                errors = errors + 1,
+                timedOut = timedOut,
+                loadedTitles = loaded,
+            )
         } catch (_: Throwable) {
-            return NewChaptersResult(checkedTitles = checkedTitles, errors = errors + 1, timedOut = timedOut)
+            return NewChaptersResult(
+                checkedTitles = checkedTitles,
+                errors = errors + 1,
+                timedOut = timedOut,
+                loadedTitles = loaded,
+            )
         }
         val visibleItems = filterVisibleInboxItems(allItems, adult, adultSourceLookup)
         val visibleKeys = inboxChapterKeys(visibleItems)
@@ -289,7 +337,10 @@ class ChapterInboxChecker(
         if (!NotificationPrefs.baselineDone(prefs)) {
             // First run after enabling: silently remember everything currently in the inbox (adult titles too,
             // so turning 18+ on later never replays the old backlog as a "new chapter" notification).
-            NotificationPrefs.markInboxSeen(prefs, allItems)
+            // Hold the baseline open when the budget cut the snapshot short or every title failed: the next
+            // run continues with the rotated window and only then finalizes the silent baseline.
+            val baselineComplete = !timedOut && (titleErrors.get() == 0 || loaded > 0)
+            if (baselineComplete) NotificationPrefs.markInboxSeen(prefs, allItems)
             return NewChaptersResult(
                 newChapters = emptyList(),
                 inboxCount = inboxCount,
@@ -297,6 +348,7 @@ class ChapterInboxChecker(
                 errors = errors,
                 isBaseline = true,
                 timedOut = timedOut,
+                loadedTitles = loaded,
             )
         }
 
@@ -314,6 +366,7 @@ class ChapterInboxChecker(
             errors = errors,
             isBaseline = false,
             timedOut = timedOut,
+            loadedTitles = loaded,
         )
     }
 }

@@ -534,11 +534,12 @@ private fun LibraryGrid(
                 )
             }
         }
-        if (error != null && library.isEmpty()) {
+        // Errors are surfaced even when cached titles are still on screen (a failed refresh must not be silent).
+        if (error != null) {
             item(key = "library_error", span = { GridItemSpan(maxLineSpan) }) {
                 ErrorCard(
                     message = error,
-                    title = "Библиотека недоступна",
+                    title = if (library.isEmpty()) "Библиотека недоступна" else "Не удалось обновить библиотеку",
                     onRetry = onRetry,
                 )
             }
@@ -700,7 +701,7 @@ private fun LibrarySearchField(
                 if (value.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(role = Role.Button) { onValueChange("") },
                         contentAlignment = Alignment.Center,
@@ -992,9 +993,10 @@ private fun CuratorCard(
                             Spacer(Modifier.width(4.dp))
                             Text("Обновить", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
+                        // Decorative: the header row already exposes the expand/collapse click action.
                         Icon(
                             imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (expanded) "Свернуть подборку" else "Развернуть подборку",
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(22.dp),
                         )

@@ -139,9 +139,13 @@ class AiCurator private constructor(
      * The taste profile hash is intentionally NOT checked here: the caller compares
      * `cache.profileHash == curatorProfileHash(profile)` and calls [refresh] when it differs.
      */
-    fun cached(adultAllowed: Boolean, language: String): CuratorCache? {
+    fun cached(
+        adultAllowed: Boolean,
+        language: String,
+        adultSourceIds: Set<String> = emptySet(),
+    ): CuratorCache? {
         val cache = readCache() ?: return null
-        return cache.takeIf { isCuratorCacheUsable(it, adultAllowed, language, clock()) }
+        return cache.takeIf { isCuratorCacheUsable(it, adultAllowed, language, clock(), adultSourceIds) }
     }
 
     /**
@@ -153,7 +157,11 @@ class AiCurator private constructor(
      * resolved). Missing AI config, timeouts, network/HTTP errors and total catalog failure return
      * `Result.failure` with a readable Russian message; coroutine cancellation is rethrown.
      */
-    suspend fun refresh(profile: CuratorProfileInput, config: AiConfig = configProvider()): Result<CuratorCache> {
+    suspend fun refresh(
+        profile: CuratorProfileInput,
+        config: AiConfig = configProvider(),
+        adultSourceIds: Set<String> = emptySet(),
+    ): Result<CuratorCache> {
         if (!config.isConfigured) {
             return Result.failure(IllegalStateException("ИИ не настроен: укажите API-ключ в настройках ИИ."))
         }
@@ -192,7 +200,7 @@ class AiCurator private constructor(
         }
         val rawPicks = parseCuratorResponse(content)
         val picks = try {
-            resolveCuratorPicks(rawPicks, profile)
+            resolveCuratorPicks(rawPicks, profile, adultSourceIds)
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {
@@ -237,6 +245,7 @@ class AiCurator private constructor(
     internal suspend fun resolveCuratorPicks(
         picks: List<RawCuratorPick>,
         profile: CuratorProfileInput,
+        adultSourceIds: Set<String> = emptySet(),
     ): List<CuratorPick> {
         if (picks.isEmpty()) return emptyList()
         val library = profile.libraryTitles.map { it.trim() }.filter { it.isNotEmpty() }
@@ -284,7 +293,7 @@ class AiCurator private constructor(
         if (searchCalls > 0 && searchFailures == searchCalls) {
             throw lastFailure ?: IllegalStateException("Каталог недоступен")
         }
-        return filterResolvedCuratorCandidates(resolved, profile)
+        return filterResolvedCuratorCandidates(resolved, profile, adultSourceIds = adultSourceIds)
     }
 
     private suspend fun searchCatalog(query: String, includeAdult: Boolean): List<TitleDto> {
@@ -545,6 +554,17 @@ internal fun isCuratorAdultTitle(title: TitleDto): Boolean {
 }
 
 /**
+ * Visibility gate for curator data while 18+ mode is off: adult content/tags OR a title coming from an
+ * adult-marked source (source flags loaded from the parser catalogue). When [adultAllowed] is true nothing
+ * is hidden.
+ */
+internal fun isCuratorTitleVisible(
+    title: TitleDto,
+    adultAllowed: Boolean,
+    adultSourceIds: Set<String> = emptySet(),
+): Boolean = adultAllowed || (!isCuratorAdultTitle(title) && title.sourceId !in adultSourceIds)
+
+/**
  * Pure final filter applied to catalog-resolved `(title, why)` pairs in the LLM's order:
  * drops blank keys, duplicates by [TitleDto.key], adult titles while `!profile.adultAllowed`,
  * titles already in [CuratorProfileInput.libraryTitles] (fuzzy match on title + altTitles via
@@ -554,6 +574,7 @@ internal fun filterResolvedCuratorCandidates(
     candidates: List<Pair<TitleDto, String>>,
     profile: CuratorProfileInput,
     maxPicks: Int = AiCurator.MAX_PICKS,
+    adultSourceIds: Set<String> = emptySet(),
 ): List<CuratorPick> {
     if (candidates.isEmpty() || maxPicks <= 0) return emptyList()
     val library = profile.libraryTitles.map { it.trim() }.filter { it.isNotEmpty() }
@@ -563,7 +584,7 @@ internal fun filterResolvedCuratorCandidates(
         if (out.size >= maxPicks) break
         val key = title.key.trim()
         if (key.isEmpty() || !seenKeys.add(key)) continue
-        if (!profile.adultAllowed && isCuratorAdultTitle(title)) continue
+        if (!isCuratorTitleVisible(title, profile.adultAllowed, adultSourceIds)) continue
         if (library.isNotEmpty() && titleMatchesAnyName(title, library)) continue
         out.add(CuratorPick(key = title.key, title = title, why = sanitizeCuratorWhy(rawWhy)))
     }
@@ -577,11 +598,17 @@ internal fun filterResolvedCuratorCandidates(
  * (a clock moved backwards keeps the cache valid). Defense-in-depth: a non-adult view never accepts
  * a cache containing an adult pick.
  */
-internal fun isCuratorCacheUsable(cache: CuratorCache?, adultAllowed: Boolean, language: String, now: Long): Boolean {
+internal fun isCuratorCacheUsable(
+    cache: CuratorCache?,
+    adultAllowed: Boolean,
+    language: String,
+    now: Long,
+    adultSourceIds: Set<String> = emptySet(),
+): Boolean {
     if (cache == null) return false
     if (cache.adult != adultAllowed) return false
     if (normalizeCuratorLanguage(cache.language) != normalizeCuratorLanguage(language)) return false
     if (cache.createdAt <= 0L) return false
-    if (!adultAllowed && cache.picks.any { isCuratorAdultTitle(it.title) }) return false
+    if (!adultAllowed && cache.picks.any { !isCuratorTitleVisible(it.title, false, adultSourceIds) }) return false
     return now - cache.createdAt <= AiCurator.CACHE_TTL_MS
 }

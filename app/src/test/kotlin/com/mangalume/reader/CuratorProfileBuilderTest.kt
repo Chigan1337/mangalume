@@ -27,15 +27,20 @@ class CuratorProfileBuilderTest {
         publicUrl: String = "",
         url: String = "",
         sourceName: String = "Source",
+        sourceId: String = "SRC",
+        contentRating: String? = null,
+        contentType: String? = null,
         tags: List<Pair<String, String>> = emptyList(),
     ): TitleDto = TitleDto(
         key = key,
-        sourceId = "SRC",
+        sourceId = sourceId,
         sourceName = sourceName,
         title = name,
         publicUrl = publicUrl,
         url = url,
         rating = rating,
+        contentRating = contentRating,
+        contentType = contentType,
         tags = tags.map { RawTagDto(key = it.first, title = it.second) },
     )
 
@@ -156,6 +161,51 @@ class CuratorProfileBuilderTest {
         assertTrue(profile.shelfNames.isEmpty())
         assertFalse(profile.adultAllowed)
         assertEquals("ru", profile.language)
+    }
+
+    @Test
+    fun profileHidesAdultTitlesTagsAndAdultSourceTitlesWhen18PlusOff() {
+        val visible = title("ok", "Visible", rating = 9f, tags = listOf("fantasy" to "Фэнтези"))
+        val adultRating = title(
+            "adult", "Hidden Adult", rating = 10f, contentRating = "ADULT",
+            tags = listOf("hentai" to "Хентай"),
+        )
+        val adultSource = title(
+            "src", "Adult Source", sourceId = "ADULT_SRC", rating = 9.5f,
+            tags = listOf("romance" to "Романтика"),
+        )
+        val adultTag = title("tag", "Tagged", tags = listOf("hentai" to "Хентай"))
+        val library = listOf(visible, adultRating, adultSource, adultTag)
+        val history = listOf(historyEntry(adultRating), historyEntry(adultSource), historyEntry(visible))
+        val categories = listOf(CategoryDto(id = "s1", name = "Полка"))
+
+        val safe = buildCuratorProfile(
+            library = library,
+            history = history,
+            categories = categories,
+            adultAllowed = false,
+            language = "ru",
+            adultSourceIds = setOf("ADULT_SRC"),
+        )
+        assertEquals(listOf("Visible"), safe.libraryTitles)
+        assertEquals(listOf("Visible"), safe.recentTitles)
+        assertEquals(listOf("Фэнтези"), safe.topTags)
+        assertEquals(listOf("Visible"), safe.topRatedTitles)
+
+        // With 18+ on nothing is hidden by the gate (adultSourceIds is ignored).
+        val adult = buildCuratorProfile(
+            library = library,
+            history = history,
+            categories = categories,
+            adultAllowed = true,
+            language = "ru",
+            adultSourceIds = setOf("ADULT_SRC"),
+        )
+        assertEquals(4, adult.libraryTitles.size)
+        assertEquals("Hidden Adult", adult.recentTitles.first())
+        assertTrue(adult.topTags.contains("Хентай"))
+        assertEquals(4, adult.topRatedTitles.size)
+        assertTrue(adult.recentTitles.contains("Adult Source"))
     }
 
     // ------------------------------------------------------------ share text

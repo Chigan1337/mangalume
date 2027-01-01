@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 const val KEY_INCOGNITO_BLUR_COVERS = "incognito_blur_covers"
 const val KEY_INCOGNITO_REQUIRE_PIN = "incognito_require_pin"
 const val KEY_INCOGNITO_PIN_HASH = "incognito_pin_hash"
+const val KEY_INCOGNITO_LOCK_ARMED = "incognito_lock_armed"
 
 /**
  * Pure privacy rules + JVM-testable PIN hashing. No Android runtime dependencies are touched here,
@@ -112,14 +113,27 @@ object PrivacyPolicy {
      * wrong version, wrong PIN or non-4-digit PIN returns false (never throws).
      */
     fun verifyPin(pin: String, stored: String?): Boolean {
-        if (stored.isNullOrBlank() || !isValidPin(pin)) return false
-        val parts = stored.split('$')
-        if (parts.size != 3 || parts[0] != PIN_HASH_VERSION) return false
-        val salt = decodeOrNull(parts[1]) ?: return false
-        val expected = decodeOrNull(parts[2]) ?: return false
-        if (salt.isEmpty() || expected.isEmpty()) return false
+        if (!isValidPin(pin)) return false
+        val (salt, expected) = parseStoredPin(stored) ?: return false
         val actual = deriveKey(pin, salt, PIN_HASH_ITERATIONS)
         return MessageDigest.isEqual(expected, actual)
+    }
+
+    /**
+     * True only for a well-formed stored hash of our exact format (`v1$<salt>$<hash>` with a
+     * [PIN_SALT_BYTES]-byte salt and a [PIN_HASH_BITS]/8-byte derived key). A corrupt or future-version
+     * value is treated as "no PIN", so it can never enable a lock that no PIN can open.
+     */
+    fun isValidStoredPin(stored: String?): Boolean = parseStoredPin(stored) != null
+
+    private fun parseStoredPin(stored: String?): Pair<ByteArray, ByteArray>? {
+        if (stored.isNullOrBlank()) return null
+        val parts = stored.split('$')
+        if (parts.size != 3 || parts[0] != PIN_HASH_VERSION) return null
+        val salt = decodeOrNull(parts[1]) ?: return null
+        val expected = decodeOrNull(parts[2]) ?: return null
+        if (salt.size != PIN_SALT_BYTES || expected.size != PIN_HASH_BITS / 8) return null
+        return salt to expected
     }
 
     private fun deriveKey(pin: String, salt: ByteArray, iterations: Int): ByteArray {
@@ -163,6 +177,15 @@ class PrivacyStore(private val prefs: SharedPreferences) {
     /** Observable form of [hasPin] for Compose. */
     val hasPinFlow: StateFlow<Boolean> = _hasPinFlow.asStateFlow()
 
+    /**
+     * Persisted "lock armed" flag: set when the app goes to background with PIN-on-return active, cleared
+     * on successful unlock / PIN removal. Survives process death and recents-swipe so a fresh launch after
+     * backgrounding still asks for the PIN; it is never set on a normal foreground launch.
+     */
+    private val _lockArmed = MutableStateFlow(readLockArmed())
+    val lockArmed: StateFlow<Boolean> = _lockArmed.asStateFlow()
+    val isLockArmed: Boolean get() = _lockArmed.value
+
     // ------------------------------------------------------------ incognito session (in-memory)
 
     fun enterIncognito() {
@@ -183,12 +206,38 @@ class PrivacyStore(private val prefs: SharedPreferences) {
     fun setRequirePin(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_INCOGNITO_REQUIRE_PIN, enabled).apply()
         _requirePin.value = enabled
+        if (!enabled) disarmLock()
     }
+
+    // ------------------------------------------------------------ lock armed (persisted)
+
+    /** Arms the PIN gate (called on ON_STOP); no-op unless PIN-on-return is active with a valid PIN. */
+    fun armLock() {
+        if (!PrivacyPolicy.shouldLockOnBackground(_requirePin.value, hasPin())) return
+        prefs.edit().putBoolean(KEY_INCOGNITO_LOCK_ARMED, true).apply()
+        _lockArmed.value = true
+    }
+
+    /** Clears a pending lock (successful PIN entry, PIN removed, PIN requirement disabled). */
+    fun disarmLock() {
+        if (_lockArmed.value) {
+            prefs.edit().putBoolean(KEY_INCOGNITO_LOCK_ARMED, false).apply()
+            _lockArmed.value = false
+        } else {
+            runCatching { prefs.edit().putBoolean(KEY_INCOGNITO_LOCK_ARMED, false).apply() }
+        }
+    }
+
+    private fun readLockArmed(): Boolean =
+        readBoolean(KEY_INCOGNITO_LOCK_ARMED, false) &&
+            PrivacyPolicy.shouldLockOnBackground(readBoolean(KEY_INCOGNITO_REQUIRE_PIN, false), hasPin())
 
     // ------------------------------------------------------------ PIN
 
-    fun hasPin(): Boolean =
-        !runCatching { prefs.getString(KEY_INCOGNITO_PIN_HASH, null) }.getOrNull().isNullOrBlank()
+    fun hasPin(): Boolean {
+        val stored = runCatching { prefs.getString(KEY_INCOGNITO_PIN_HASH, null) }.getOrNull()
+        return PrivacyPolicy.isValidStoredPin(stored)
+    }
 
     /**
      * Validates and stores a new PIN (4 digits). Returns false without writing anything when [pin]
@@ -213,9 +262,11 @@ class PrivacyStore(private val prefs: SharedPreferences) {
         prefs.edit()
             .remove(KEY_INCOGNITO_PIN_HASH)
             .putBoolean(KEY_INCOGNITO_REQUIRE_PIN, false)
+            .putBoolean(KEY_INCOGNITO_LOCK_ARMED, false)
             .apply()
         _hasPinFlow.value = false
         _requirePin.value = false
+        _lockArmed.value = false
     }
 
     private fun readBoolean(key: String, default: Boolean): Boolean =

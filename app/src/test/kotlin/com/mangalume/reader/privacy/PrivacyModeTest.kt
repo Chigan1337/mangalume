@@ -238,4 +238,76 @@ class PrivacyModeTest {
         assertNull(prefs.getString("incognito_pin_hash", null))
         assertFalse(prefs.getBoolean("incognito_require_pin", false))
     }
+
+    @Test
+    fun corruptStoredHashIsNotTreatedAsAConfiguredPin() {
+        val prefs = FakePrefs()
+        val salt = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(16) { 3 })
+        val wrongHash = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { 4 })
+        for (bad in listOf("garbage", "v1\$$salt", "v2\$$salt\$$wrongHash", "v1\$\$", "v1\$$salt\$!!!")) {
+            prefs.edit().putString("incognito_pin_hash", bad).apply()
+            assertFalse(PrivacyPolicy.isValidStoredPin(bad))
+            val store = PrivacyStore(prefs)
+            assertFalse("corrupt hash must count as no PIN: $bad", store.hasPin())
+            assertFalse(store.hasPinFlow.value)
+            assertFalse(store.verifyPin("1234"))
+        }
+        // A valid stored hash is recognized.
+        val valid = PrivacyPolicy.hashPin("1234", PrivacyPolicy.generateSalt())
+        assertTrue(PrivacyPolicy.isValidStoredPin(valid))
+        prefs.edit().putString("incognito_pin_hash", valid).apply()
+        assertTrue(PrivacyStore(prefs).hasPin())
+    }
+
+    @Test
+    fun lockArmedPersistsAcrossProcessDeathAndClearsOnDisarm() {
+        val prefs = FakePrefs()
+        val store = PrivacyStore(prefs)
+        assertFalse(store.isLockArmed)
+        // Cannot arm without a PIN / requirePin.
+        store.armLock()
+        assertFalse(store.isLockArmed)
+
+        assertTrue(store.setPin("1357"))
+        store.armLock()
+        assertFalse("requirePin off => not armed", store.isLockArmed)
+        store.setRequirePin(true)
+        assertFalse("enabling requirePin does not lock immediately", store.isLockArmed)
+
+        store.enterIncognito()
+        store.armLock()
+        assertTrue(store.lockArmed.value)
+        // A new process (same prefs) starts locked; incognito itself stays in-memory only.
+        val relaunched = PrivacyStore(prefs)
+        assertFalse(relaunched.isIncognito)
+        assertTrue(relaunched.lockArmed.value)
+        relaunched.disarmLock()
+        assertFalse(relaunched.isLockArmed)
+        assertFalse(PrivacyStore(prefs).isLockArmed)
+
+        // Disabling PIN-on-return disarms, and clearPin removes everything.
+        relaunched.armLock()
+        assertTrue(relaunched.isLockArmed)
+        relaunched.setRequirePin(false)
+        assertFalse(relaunched.isLockArmed)
+        relaunched.setRequirePin(true)
+        relaunched.armLock()
+        assertTrue(relaunched.isLockArmed)
+        relaunched.clearPin()
+        assertFalse(relaunched.isLockArmed)
+        assertFalse(PrivacyStore(prefs).isLockArmed)
+    }
+
+    @Test
+    fun corruptHashNeverArmsTheLockEvenIfPrefsFlagIsStale() {
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putString("incognito_pin_hash", "corrupt")
+            .putBoolean("incognito_require_pin", true)
+            .putBoolean("incognito_lock_armed", true)
+            .apply()
+        val store = PrivacyStore(prefs)
+        assertFalse(store.hasPin())
+        assertFalse(store.isLockArmed)
+    }
 }

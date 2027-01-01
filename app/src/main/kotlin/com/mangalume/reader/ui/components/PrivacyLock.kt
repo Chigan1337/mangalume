@@ -17,13 +17,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -44,8 +47,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -71,7 +76,10 @@ fun IncognitoBanner(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                // 48dp content height: keeps the «Выйти» touch target inside the banner instead of
+                // overlapping the content underneath it.
+                .heightIn(min = 48.dp)
+                .padding(start = 14.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -90,8 +98,8 @@ fun IncognitoBanner(
             )
             TextButton(
                 onClick = onExit,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 40.dp),
             ) {
                 Text(
                     text = "Выйти",
@@ -153,124 +161,127 @@ fun PrivacyLockScreen(
     }
 
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                // Swallow every touch on the background so nothing underneath reacts while locked.
-                .pointerInput(Unit) { detectTapGestures { } }
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(
+        NoOverscroll {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 380.dp)
-                    .padding(horizontal = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .fillMaxSize()
+                    // Swallow every touch on the background so nothing underneath reacts while locked.
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    // Scrollable so the keypad and hint stay reachable on short/landscape windows and
+                    // at large font scales; centred whenever everything fits.
+                    .verticalScroll(rememberScrollState()),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
+                Column(
                     modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
+                        .widthIn(max = 380.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 28.dp, vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(30.dp),
-                    )
-                }
-                Spacer(Modifier.height(18.dp))
-                Text(
-                    text = "Введите PIN",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Приложение защищено PIN-кодом",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(22.dp))
-                Row(
-                    modifier = Modifier.graphicsLayer { translationX = shakeX },
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    repeat(4) { index ->
-                        val filled = index < pin.length
-                        Box(
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clip(CircleShape)
-                                .background(if (filled) MaterialTheme.colorScheme.primary else Color.Transparent)
-                                .border(
-                                    width = 2.dp,
-                                    color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
-                                    shape = CircleShape,
-                                ),
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(30.dp),
                         )
                     }
-                }
-                Spacer(Modifier.height(10.dp))
-                AnimatedVisibility(visible = error) {
+                    Spacer(Modifier.height(18.dp))
                     Text(
-                        text = "Неверный PIN",
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "Введите PIN",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
                     )
-                }
-                Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Приложение защищено PIN-кодом",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(22.dp))
+                    Row(
+                        modifier = Modifier
+                            .graphicsLayer { translationX = shakeX }
+                            .semantics { contentDescription = "Введено ${pin.length} из 4 цифр" },
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        repeat(4) { index ->
+                            val filled = index < pin.length
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(if (filled) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                    .border(
+                                        width = 2.dp,
+                                        color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                                        shape = CircleShape,
+                                    ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    AnimatedVisibility(visible = error) {
+                        Text(
+                            text = "Неверный PIN",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive },
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
 
-                val rows = listOf("123", "456", "789")
-                rows.forEach { row ->
+                    val rows = listOf("123", "456", "789")
+                    rows.forEach { row ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.padding(vertical = 5.dp),
+                        ) {
+                            row.forEach { ch ->
+                                KeypadButton(label = ch.toString(), onClick = { appendDigit(ch) })
+                            }
+                        }
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.padding(vertical = 5.dp),
                     ) {
-                        row.forEach { ch ->
-                            KeypadButton(label = ch.toString(), onClick = { appendDigit(ch) })
-                        }
+                        Spacer(Modifier.size(KeypadButtonSize))
+                        KeypadButton(label = "0", onClick = { appendDigit('0') })
+                        KeypadButton(
+                            label = "⌫",
+                            contentDescription = "Удалить цифру",
+                            onClick = {
+                                if (pin.isNotEmpty()) {
+                                    pin = pin.dropLast(1)
+                                    error = false
+                                }
+                            },
+                        )
                     }
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.padding(vertical = 5.dp),
-                ) {
-                    Spacer(Modifier.size(KeypadButtonSize))
-                    KeypadButton(label = "0", onClick = { appendDigit('0') })
-                    KeypadButton(
-                        label = "⌫",
-                        contentDescription = "Удалить цифру",
-                        onClick = {
-                            if (pin.isNotEmpty()) {
-                                pin = pin.dropLast(1)
-                                error = false
-                            }
-                        },
+
+                    // The PIN is submitted automatically as soon as the 4th digit is entered, so a separate
+                    // «Разблокировать» button could never become enabled; only the hint stays below the keypad.
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = "Забыли PIN? Данные можно очистить только в настройках Android.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
                 }
-
-                Spacer(Modifier.height(12.dp))
-                TextButton(
-                    onClick = { submitIfComplete(pin) },
-                    enabled = pin.length == 4,
-                ) {
-                    Text("Разблокировать", fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Забыли PIN? Данные можно очистить только в настройках Android.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
             }
         }
     }

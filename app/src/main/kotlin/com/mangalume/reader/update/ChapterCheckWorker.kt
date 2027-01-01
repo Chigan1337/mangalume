@@ -36,7 +36,9 @@ class ChapterCheckWorker(
             }
             val manual = inputData.getBoolean(KEY_MANUAL, false)
             if (!manual && NotificationPrefs.isQuietNow(prefs, currentLocalHour())) {
-                // Quiet hours: skip this run entirely (no network, no notifications); the next run checks again.
+                // Quiet hours: skip this run entirely (no network, no notifications) and wake up once at
+                // the end of the quiet window, so a periodic run inside the window is not lost for a day.
+                ChapterCheckScheduler.scheduleQuietWake(context, prefs)
                 return Result.success()
             }
             val checker = ChapterInboxChecker(
@@ -46,19 +48,26 @@ class ChapterCheckWorker(
                 healthStore = container.healthStore,
                 prefs = prefs,
             )
-            val result = checker.check(markNewAsNotified = true)
+            // Persist announced keys in the Worker right before posting (at-most-once), after re-checking that
+            // notifications are still enabled and quiet hours have not started while the check was running.
+            val result = checker.check(markNewAsNotified = false)
+            if (!NotificationPrefs.isEnabled(prefs)) return Result.success()
             NotificationPrefs.setLastCheckAt(prefs, System.currentTimeMillis())
             if (!result.isBaseline && result.newChapters.isNotEmpty()) {
-                ChapterNotifier.notifyNewChapters(context, result.newChapters, result.inboxCount)
-                // The checker already persisted these keys before returning (at-most-once); this idempotent call
-                // keeps the Worker contract explicit even if notification posting was skipped (no permission).
-                NotificationPrefs.addNotified(
-                    prefs,
-                    result.newChapters.map { notifiedChapterKey(it.titleKey, it.chapterKey) },
-                )
+                val quietNow = !manual && NotificationPrefs.isQuietNow(prefs, currentLocalHour())
+                if (quietNow) {
+                    // The check crossed into quiet hours: leave the keys unannounced and retry after quiet ends.
+                    ChapterCheckScheduler.scheduleQuietWake(context, prefs)
+                } else {
+                    NotificationPrefs.addNotified(
+                        prefs,
+                        result.newChapters.map { notifiedChapterKey(it.titleKey, it.chapterKey) },
+                    )
+                    ChapterNotifier.notifyNewChapters(context, result.newChapters, result.inboxCount)
+                }
             }
-            val nothingChecked = result.checkedTitles == 0 && result.errors > 0 && !result.isBaseline
-            if (nothingChecked && runAttemptCount < MAX_RETRY_ATTEMPTS) {
+            val nothingLoaded = result.loadedTitles == 0 && result.errors > 0 && !result.isBaseline
+            if (nothingLoaded && runAttemptCount < MAX_RETRY_ATTEMPTS) {
                 Result.retry()
             } else {
                 Result.success()

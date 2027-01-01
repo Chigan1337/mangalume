@@ -82,6 +82,23 @@ class ChapterInboxCheckerTest {
         assertEquals("t40", limited.last().key)
     }
 
+    @Test
+    fun selectionRotatesWindowWithOffsetSoLargeLibrariesAreCovered() {
+        val many = (1..45).map { title("t$it", state = "ONGOING") }
+        val first = selectLibraryTitlesForCheck(many, adultEnabled = false)
+        val next = selectLibraryTitlesForCheck(many, adultEnabled = false, offset = 40)
+        assertEquals("t1", first.first().key)
+        assertEquals(40, first.size)
+        // A rotated window starts at t41, wraps around and still fills up to the 40-title cap.
+        assertEquals(40, next.size)
+        assertEquals(listOf("t41", "t42", "t43", "t44", "t45", "t1"), next.take(6).map { it.key })
+        assertFalse(next.map { it.key }.contains("t40"))
+        // Wrapping around the end returns to the start; negative offsets are normalized too.
+        assertEquals(first.map { it.key }, selectLibraryTitlesForCheck(many, adultEnabled = false, offset = 45).map { it.key })
+        assertEquals(first.map { it.key }, selectLibraryTitlesForCheck(many, adultEnabled = false, offset = -45).map { it.key })
+        assertEquals(45, eligibleLibraryTitlesForCheck(many, adultEnabled = false).size)
+    }
+
     // ----------------------------------------------------------------------------- inbox visibility / keys
 
     @Test

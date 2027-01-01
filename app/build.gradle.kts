@@ -39,8 +39,8 @@ android {
         applicationId = "com.mangalume.reader"
         minSdk = 34
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.9.0"
+        versionCode = 12
+        versionName = "0.9.1"
 
         buildConfigField("String", "AI_API_BASE", gradleString(aiApiBase))
         buildConfigField("String", "AI_API_KEY", gradleString(aiApiKey))
